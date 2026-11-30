@@ -587,6 +587,14 @@ XALB_ROUTE53_AUTOMATION="${XALB_ROUTE53_AUTOMATION:-}"
 # dns-zone) creates the public Route53 zone of --custom-domain and the API gateway's ACM certificate with its validation record. The NS
 # record in the parent zone stays manual: the phase prints it and waits until DNS shows it. Remembered; never destroyed by teardown.
 CREATE_ZONE="${CREATE_ZONE:-}"
+# --dns-mode public|private. public (default, and what every existing install is): the console is reached through the public DNS
+# of --custom-domain, as before. private: Route 53 PRIVATE hosted zone + internal load balancer, no public endpoint. It implies
+# --edge-type alb, a customer-supplied --alb-certificate-arn (a public CA cannot validate a private name), and an internal
+# gateway. The zone is one of: created here (--create-zone, attached to the cluster's VPC), an existing one in this account
+# (--private-zone-id, associated with the cluster's VPC), or neither (the zone is in another account: the installer prints the
+# records and the association commands for its owner). Remembered; first-run-only like the edge type.
+DNS_MODE="${DNS_MODE:-}"
+PRIVATE_ZONE_ID="${PRIVATE_ZONE_ID:-}"
 # Optional, only used when EDGE_TYPE=alb — charts/straiker-edge's
 # alb.subnets. Comma-separated subnet IDs; blank means rely on the AWS Load
 # Balancer Controller's subnet auto-discovery
@@ -637,6 +645,8 @@ FORCE_RERUN=false
 # One-off action, not part of the normal phase pipeline — see
 # update_alb_certificate()'s own comment.
 UPDATE_ALB_CERTIFICATE=false
+# --check-dns: print the DNS records still to add and test, from a pod, that the console names resolve (--dns-mode private installs).
+CHECK_DNS=false
 ALB_CERT_FILE="${ALB_CERT_FILE:-}"
 ALB_KEY_FILE="${ALB_KEY_FILE:-}"
 ALB_CHAIN_FILE="${ALB_CHAIN_FILE:-}"
@@ -1024,7 +1034,20 @@ Options:
                                    name servers and the NS record to add in the parent zone (a manual step: another account,
                                    Cloudflare or a registrar), then waits before any cost until `dig +short NS <domain>` returns
                                    them. Remembered. The zone is never deleted by the teardown.
-  --xalb-route53                  Only used with --edge-type xalb. Opt-in convenience for the
+                                   With --dns-mode private it creates a PRIVATE zone attached to the cluster's VPC instead.
+  --dns-mode <public|private>     public (default): public DNS, as before. private: no public endpoint. Route 53 private hosted
+                                   zone + internal ALB; implies --edge-type alb, needs --alb-certificate-arn (your own certificate,
+                                   imported into ACM, covering the console hosts) and makes the gateway internal. Not combinable
+                                   with --alb-route53/--xalb-route53. Zone: --create-zone (new private zone, this VPC) or
+                                   --private-zone-id (existing, this account); with neither, the zone is elsewhere and the installer
+                                   prints the records to add and, for a zone in another account, the VPC-association commands.
+                                   Remembered; cannot change after the first run.
+  --check-dns                     With --dns-mode private, after the install: print what is left for the owner of the DNS zone
+                                   (records, VPC association) and test from a pod that the console names resolve. Changes nothing.
+  --private-zone-id <id>          With --dns-mode private: an existing private hosted zone IN THIS ACCOUNT whose name is the
+                                   --custom-domain; the cluster's VPC is associated with it and ExternalDNS writes the records.
+                                   Never modified or deleted otherwise (teardown removes only the association).
+  --xalb-route53                 Only used with --edge-type xalb. Opt-in convenience for the
                                    common case where the domain's Route53 zone is in this same
                                    AWS account: auto-issues+DNS-validates a real ACM
                                    certificate (--alb-certificate-arn no longer needed) and
@@ -1803,6 +1826,10 @@ parse_args() {
         UPDATE_ALB_CERTIFICATE=true
         shift
         ;;
+      --check-dns)
+        CHECK_DNS=true
+        shift
+        ;;
       --alb-cert-file)
         ALB_CERT_FILE=${2:-}
         shift 2
@@ -2216,6 +2243,18 @@ parse_args() {
         CREATE_ZONE=true
         shift
         ;;
+      --dns-mode)
+        DNS_MODE=${2:-}
+        if [[ "${DNS_MODE}" != "public" && "${DNS_MODE}" != "private" ]]; then
+          echo "ERROR: --dns-mode must be 'public' or 'private' (got '${DNS_MODE}')." >&2
+          exit 1
+        fi
+        shift 2
+        ;;
+      --private-zone-id)
+        PRIVATE_ZONE_ID=${2:-}
+        shift 2
+        ;;
       --alb-certificate-arn)
         ALB_CERTIFICATE_ARN=${2:-}
         shift 2
@@ -2264,14 +2303,38 @@ parse_args() {
     esac
   done
 
-  # Bring-your-own-VPC: --vpc-id/--private-subnet-ids/--public-subnet-ids
-  # must be given together or not at all — a partial set almost certainly
-  # means a typo'd/forgotten flag, not a deliberate half-BYO configuration.
+  # Bring-your-own-VPC: --vpc-id and --private-subnet-ids must be given together or not at all — a partial set almost
+  # certainly means a typo'd/forgotten flag, not a deliberate half-BYO configuration. --public-subnet-ids is optional: leave
+  # it out for a VPC with private subnets only (internal load balancers need no public subnet).
   if [[ -n "${VPC_ID}" || -n "${PRIVATE_SUBNET_IDS}" || -n "${PUBLIC_SUBNET_IDS}" ]]; then
-    if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" || -z "${PUBLIC_SUBNET_IDS}" ]]; then
-      echo "ERROR: --vpc-id, --private-subnet-ids, and --public-subnet-ids must all be given together, or not at all." >&2
+    if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" ]]; then
+      echo "ERROR: --vpc-id and --private-subnet-ids must be given together (--public-subnet-ids is optional), or none of them." >&2
       exit 1
     fi
+  fi
+
+  # --dns-mode private: the options that only make sense together. Checked here, before anything is built.
+  if [[ "${DNS_MODE}" == "private" ]]; then
+    if [[ -n "${EDGE_TYPE}" && "${EDGE_TYPE}" != "alb" ]]; then
+      echo "ERROR: --dns-mode private needs --edge-type alb (an internal load balancer), not '${EDGE_TYPE}'." >&2
+      exit 1
+    fi
+    EDGE_TYPE="alb"
+    if [[ "${ALB_ROUTE53_AUTOMATION}" == "true" || "${XALB_ROUTE53_AUTOMATION}" == "true" ]]; then
+      echo "ERROR: --alb-route53/--xalb-route53 cannot be used with --dns-mode private: they request a public ACM certificate, and a public CA cannot validate a private name. Import your own certificate and pass --alb-certificate-arn." >&2
+      exit 1
+    fi
+    if [[ -n "${CREATE_ZONE}" && -n "${PRIVATE_ZONE_ID}" ]]; then
+      echo "ERROR: --create-zone and --private-zone-id are alternatives (a new private zone, or an existing one): pass only one." >&2
+      exit 1
+    fi
+    if [[ -n "${GATEWAY_EXPOSURE}" && "${GATEWAY_EXPOSURE}" == "public" ]]; then
+      echo "ERROR: --dns-mode private has no public endpoint: use --gateway-exposure internal (the default in this mode) or none." >&2
+      exit 1
+    fi
+  elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then
+    echo "ERROR: --private-zone-id only applies with --dns-mode private." >&2
+    exit 1
   fi
 
   # --vpc-cidr: the range of the NEW VPC. A private IPv4 /16 (or /17): the installer cuts /24 (/25) subnets out of it.
@@ -2715,7 +2778,8 @@ write_eks_tfvars() {
   if [[ -n "${VPC_ID}" ]]; then
     local priv_json pub_json
     priv_json="$(echo "${PRIVATE_SUBNET_IDS}" | sed 's/,/", "/g; s/^/["/; s/$/"]/')"
-    pub_json="$(echo "${PUBLIC_SUBNET_IDS}" | sed 's/,/", "/g; s/^/["/; s/$/"]/')"
+    pub_json="[]"
+    [[ -n "${PUBLIC_SUBNET_IDS}" ]] && pub_json="$(echo "${PUBLIC_SUBNET_IDS}" | sed 's/,/", "/g; s/^/["/; s/$/"]/')"
     cat > "${EKS_DIR}/terraform.auto.tfvars" <<EOF
 # Generated by scripts/install-straiker.sh — safe to delete between runs.
 region             = "${AWS_REGION}"
@@ -3033,7 +3097,7 @@ phase_eks_cluster() {
     local byo_priv_ids byo_pub_ids
     IFS=',' read -r -a byo_priv_ids <<< "${PRIVATE_SUBNET_IDS}"
     IFS=',' read -r -a byo_pub_ids <<< "${PUBLIC_SUBNET_IDS}"
-    if ! aws ec2 describe-subnets --subnet-ids "${byo_priv_ids[@]}" "${byo_pub_ids[@]}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+    if ! aws ec2 describe-subnets --subnet-ids "${byo_priv_ids[@]}" ${byo_pub_ids[@]+"${byo_pub_ids[@]}"} --region "${AWS_REGION}" >/dev/null 2>&1; then
       mark_phase_blocked "Could not describe one or more of the supplied subnet IDs in ${AWS_REGION} — either an ID is wrong, or your AWS credentials lack ec2:DescribeSubnets."
       return
     fi
@@ -5007,7 +5071,8 @@ phase_ingest() {
 # internet without TLS.
 remember_gateway_settings() {
   local mode="${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}"
-  mode="${mode:-public}"
+  # No public endpoint in private DNS mode: the gateway is internal unless told otherwise (public is rejected at flag parsing).
+  if dns_private; then mode="${mode:-internal}"; else mode="${mode:-public}"; fi
   case "${mode}" in internal | public | none) ;; *)
     mark_phase_blocked "--gateway-exposure must be internal, public or none (got '${mode}')."
     return 1
@@ -5259,6 +5324,13 @@ dns_zone_delegated() {
 }
 
 phase_dns_zone() {
+  # Private mode: the zone is a PRIVATE one and needs the cluster's VPC, which does not exist yet at this point; it is created or
+  # associated by the edge-infra phase (terraform/aws/edge/private_zone.tf). Nothing public is managed here.
+  if dns_private; then
+    log "--dns-mode private: no public zone is managed; the private zone is handled by phase edge-infra."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "--dns-mode private."
+    return
+  fi
   local create="${CREATE_ZONE:-$(get_metadata "create_zone")}"
   if [[ "${create}" != "true" ]]; then
     log "--create-zone not set: the base domain's DNS zone is not managed by this installer."
@@ -6591,9 +6663,9 @@ elif "config" in m:
     # start (image pull, node scale-up) and a single-node domain can answer late. Retry before calling it a failure.
     for os_try in 1 2 3 4; do
     kubectl delete pod verify-opensearch -n "${INFRA_NAMESPACE}" --ignore-not-found >/dev/null 2>&1 || true
-    result="$(probe_run verify-opensearch -n "${INFRA_NAMESPACE}" --image="curlimages/curl:8.11.0" \
+    result="$(probe_run verify-opensearch -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" \
       --restart=Never --rm -i --quiet \
-      --overrides='{"spec":{"containers":[{"name":"verify-opensearch","image":"curlimages/curl:8.11.0","command":["sh","-c","curl -s --max-time 20 -u \"$OS_USER:$OS_PASS\" https://'"${os_host}"'/_cluster/health"],"env":[{"name":"OS_USER","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"username"}}},{"name":"OS_PASS","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"password"}}}],"stdin":true}]}}' \
+      --overrides='{"spec":{"containers":[{"name":"verify-opensearch","image":"'"${registry_prefixed}"'/library/postgres:16-alpine","command":["sh","-c","wget -qO- -T 20 --header \"Authorization: Basic $(printf %s:%s \"$OS_USER\" \"$OS_PASS\" | base64 | tr -d \"\\n\")\" https://'"${os_host}"'/_cluster/health"],"env":[{"name":"OS_USER","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"username"}}},{"name":"OS_PASS","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"password"}}}],"stdin":true}]}}' \
       </dev/null 2>&1 || true)"
       printf '%s' "${result}" | grep -qE '"status":"(green|yellow)"' && break
       [[ ${os_try} -lt 4 ]] && sleep 20
@@ -6611,9 +6683,9 @@ elif "config" in m:
   cg_issuer="$(get_metadata "cognito_issuer")"
   if [[ -n "${cg_issuer}" ]]; then
     kubectl delete pod verify-cognito -n "${INFRA_NAMESPACE}" --ignore-not-found >/dev/null 2>&1 || true
-    result="$(probe_run verify-cognito -n "${INFRA_NAMESPACE}" --image="curlimages/curl:8.11.0" \
+    result="$(probe_run verify-cognito -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" \
       --restart=Never --rm -i --quiet \
-      --overrides='{"spec":{"containers":[{"name":"verify-cognito","image":"curlimages/curl:8.11.0","command":["curl","-s","--max-time","20","'"${cg_issuer}"'/.well-known/openid-configuration"],"stdin":true}]}}' \
+      --overrides='{"spec":{"containers":[{"name":"verify-cognito","image":"'"${registry_prefixed}"'/library/postgres:16-alpine","command":["wget","-qO-","-T","20","'"${cg_issuer}"'/.well-known/openid-configuration"],"stdin":true}]}}' \
       </dev/null 2>&1 || true)"
     if printf '%s' "${result}" | grep -q "\"issuer\":\"${cg_issuer}\""; then
       log "PASS  Cognito OIDC discovery answers with issuer ${cg_issuer}."
@@ -7211,6 +7283,29 @@ custom_domain_hostname() {
   local domain
   domain="$(get_metadata "custom_domain")"
   printf '%s.%s' "${subdomain}" "${domain}"
+}
+
+# --dns-mode private (see DNS_MODE's declaration). The flag wins on a first run; afterwards the remembered value. Installs that
+# predate the flag have no remembered value and read as public, so nothing changes for them.
+dns_private() {
+  [[ "${DNS_MODE:-$(get_metadata "dns_mode")}" == "private" ]]
+}
+
+# How the private zone is provided: create (new zone, attached to the cluster's VPC), existing (a zone of this account is
+# associated with it), or external (the zone belongs to someone else, in another account or another DNS system: the installer
+# prints the records and the association commands). Empty outside private mode.
+private_zone_mode() {
+  dns_private || return 0
+  get_metadata "private_zone_mode"
+}
+
+# The hostnames the console and APIs are served under in private mode: what the certificate must cover and what the records name.
+private_dns_hosts() {
+  local h
+  for h in straiker straiker-ascend straiker-defend api; do
+    custom_domain_hostname "${h}"
+    printf '\n'
+  done
 }
 
 # Application layer — frontend/bifrost/dex/caddy (charts/straiker-core,
@@ -9279,8 +9374,10 @@ phase_alb_controller() {
 # run, or a pre-existing one managing other DNS on this cluster that a
 # second, differently-configured instance would conflict with.
 phase_external_dns() {
-  if [[ "${EDGE_TYPE}" != "xalb" || "$(get_metadata "xalb_route53_automation")" != "true" ]]; then
-    log "Skipping ExternalDNS — only needed for edge type 'xalb' with Route53 automation enabled."
+  local private_dns=false
+  case "$(private_zone_mode)" in create | existing) [[ "${EDGE_TYPE}" == "alb" ]] && private_dns=true ;; esac
+  if [[ "${private_dns}" != "true" && ( "${EDGE_TYPE}" != "xalb" || "$(get_metadata "xalb_route53_automation")" != "true" ) ]]; then
+    log "Skipping ExternalDNS — only needed for edge type 'xalb' with Route53 automation enabled, or --dns-mode private with a zone in this account."
     set_phase_status "${CURRENT_PHASE}" "skipped" "Not applicable for this edge type/Route53 choice."
     return
   fi
@@ -9310,7 +9407,14 @@ phase_external_dns() {
   helm repo add --force-update "${EXTERNAL_DNS_HELM_REPO_NAME}" "${EXTERNAL_DNS_HELM_REPO_URL}" >/dev/null
   helm repo update "${EXTERNAL_DNS_HELM_REPO_NAME}" >/dev/null
 
+  # Private DNS mode: only look at private zones, and only at ours (a customer may have other zones in the account).
+  local zone_args=()
+  if [[ "${private_dns}" == "true" ]]; then
+    zone_args=(--set "extraArgs[0]=--aws-zone-type=private" --set "extraArgs[1]=--zone-id-filter=$(get_metadata "private_zone_id")")
+  fi
+
   helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${EXTERNAL_DNS_HELM_REPO_NAME}/external-dns" \
+    ${zone_args[@]+"${zone_args[@]}"} \
     --version "${EXTERNAL_DNS_VERSION}" \
     --namespace "${EXTERNAL_DNS_NAMESPACE}" \
     --create-namespace \
@@ -9379,7 +9483,8 @@ phase_edge_infra() {
     alb)
       enable_alb_controller=true
       enable_route53="$([[ "$(get_metadata "alb_route53_automation")" == "true" ]] && echo true || echo false)"
-      enable_external_dns=false
+      # Private DNS mode: ExternalDNS writes the records into the private zone (alb otherwise has none to manage).
+      case "$(private_zone_mode)" in create | existing) enable_external_dns=true ;; *) enable_external_dns=false ;; esac
       enable_cert_manager=false
       domain="$(get_metadata "custom_domain")"
       ;;
@@ -9435,8 +9540,18 @@ print(json.dumps(out))
     fi
   fi
 
+  # Private zone (terraform/aws/edge/private_zone.tf): created or associated here, because the cluster's VPC exists by now.
+  # A zone of another account (private_zone_mode external) is not touched: show_access_info prints what its owner has to do.
+  local pz_mode pz_id
+  pz_mode="$(private_zone_mode)"
+  case "${pz_mode}" in create | existing) ;; *) pz_mode=none ;; esac
+  pz_id=""
+  [[ "${pz_mode}" == "existing" ]] && pz_id="$(get_metadata "private_zone_id")"
+
   tofu_init "${EDGE_INFRA_DIR}" -upgrade -input=false -migrate-state -force-copy
   tofu -chdir="${EDGE_INFRA_DIR}" apply -auto-approve -input=false \
+    -var="private_zone_mode=${pz_mode}" \
+    -var="private_zone_id=${pz_id}" \
     -var="region=${AWS_REGION}" \
     -var="prefix=${TF_PREFIX}" \
     -var="cluster_name=${CLUSTER_NAME}" \
@@ -9457,6 +9572,12 @@ print(json.dumps(out))
     -var="waf_host_allowlists=${waf_hosts_json}" \
     ${waf_args[@]+"${waf_args[@]}"}
 
+  if [[ "${pz_mode}" != "none" ]]; then
+    set_metadata "private_zone_id" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw private_zone_id)"
+  fi
+  if dns_private; then
+    set_metadata "private_zone_vpc_id" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw private_zone_vpc_id 2>/dev/null || true)"
+  fi
   set_metadata "waf_web_acl_arn" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw waf_web_acl_arn 2>/dev/null || true)"
   set_metadata "waf_log_group" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw waf_log_group_name 2>/dev/null || true)"
   [[ -n "$(get_metadata "waf_web_acl_arn")" ]] && log "AWS WAF Web ACL: $(get_metadata "waf_web_acl_arn") (logs: CloudWatch $(get_metadata "waf_log_group"))."
@@ -9897,6 +10018,162 @@ print(json.dumps(sorted(i for i in ids if i == c or i.startswith(c + "-"))))
 # state rather than assuming anything was just installed, so it prints
 # correctly whether this run did real work or everything was already up from
 # a previous one.
+# --dns-mode private: refuse early, before anything costly is built, what would otherwise only show up as a browser warning or
+# a console name that does not resolve. Checks the customer's certificate (issued, not expired, same region, covers every host
+# the console and APIs are served under) and, for --private-zone-id, that the zone is a private zone of this account with the
+# install's domain as its name.
+check_private_dns_inputs() {
+  local arn="$1" domain hosts cert_json
+  domain="$(get_metadata "custom_domain")"
+  require_command aws
+  require_command python3
+
+  if [[ ! "${arn}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
+    echo "ERROR: --alb-certificate-arn must be an ACM certificate ARN (got '${arn}')." >&2
+    return 1
+  fi
+  if [[ "${arn}" != *":acm:${AWS_REGION}:"* ]]; then
+    echo "ERROR: the certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region." >&2
+    return 1
+  fi
+  if ! cert_json="$(aws acm describe-certificate --certificate-arn "${arn}" --region "${AWS_REGION}" --output json 2>&1)"; then
+    echo "ERROR: cannot read the certificate ${arn} (wrong ARN, or no acm:DescribeCertificate): ${cert_json}" >&2
+    return 1
+  fi
+  hosts="$(private_dns_hosts)"
+  if ! CERT_JSON="${cert_json}" HOSTS="${hosts}" python3 - <<'PYEOF'
+import json, os, sys, datetime
+c = json.loads(os.environ["CERT_JSON"])["Certificate"]
+problems = []
+if c.get("Status") != "ISSUED":
+    problems.append("its status is %s, not ISSUED" % c.get("Status"))
+na = c.get("NotAfter")
+if na:
+    if isinstance(na, (int, float)):
+        end = datetime.datetime.fromtimestamp(na, datetime.timezone.utc)
+    else:
+        end = datetime.datetime.fromisoformat(str(na).replace("Z", "+00:00"))
+    if end < datetime.datetime.now(datetime.timezone.utc):
+        problems.append("it expired on %s" % end.date())
+sans = [s.lower() for s in c.get("SubjectAlternativeNames", [])] or [c.get("DomainName", "").lower()]
+def covers(host):
+    for s in sans:
+        if s == host:
+            return True
+        if s.startswith("*.") and host.split(".", 1)[-1] == s[2:] and host.count(".") == s.count("."):
+            return True
+    return False
+missing = [h for h in os.environ["HOSTS"].split() if not covers(h)]
+if missing:
+    problems.append("it does not cover: " + ", ".join(missing) + " (its names: " + ", ".join(sans) + ")")
+if problems:
+    print("ERROR: the certificate is not usable for this install: " + "; ".join(problems) + ".", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+  then
+    return 1
+  fi
+  log "Certificate ${arn##*/} is issued and covers: $(echo "${hosts}" | tr '\n' ' ')"
+
+  local zid
+  zid="$(get_metadata "private_zone_id")"
+  if [[ "$(get_metadata "private_zone_mode")" == "existing" && -n "${zid}" ]]; then
+    local zinfo zname zprivate
+    if ! zinfo="$(aws route53 get-hosted-zone --id "${zid}" --query '[HostedZone.Name, HostedZone.Config.PrivateZone]' --output text 2>&1)"; then
+      echo "ERROR: hosted zone ${zid} not found in this account (${zinfo}). A zone of another account cannot be associated by the installer: leave out --private-zone-id and the installer prints the records and the association commands for the zone's owner." >&2
+      return 1
+    fi
+    zname="$(echo "${zinfo}" | awk '{print $1}')"
+    zprivate="$(echo "${zinfo}" | awk '{print $2}')"
+    if [[ "${zprivate}" != "True" ]]; then
+      echo "ERROR: hosted zone ${zid} is a public zone; --private-zone-id needs a private one." >&2
+      return 1
+    fi
+    if [[ "${zname%.}" != "${domain}" ]]; then
+      echo "ERROR: hosted zone ${zid} is named '${zname%.}', not '${domain}': the console hosts would not resolve from it." >&2
+      return 1
+    fi
+    log "Private zone ${zid} (${zname%.}) is in this account; the cluster's VPC will be associated with it."
+  fi
+}
+
+# --dns-mode private: what is left for the people who run the customer's DNS, and whether the names resolve from INSIDE the
+# cluster. The second part matters most: SSO callbacks and the gateway call the console's own URL from pods, which use the
+# cluster's DNS, not the DNS of an administrator's laptop. A failed check is reported, never fatal: the install itself is
+# complete, the name just is not reachable yet (records not added, zone not associated).
+private_dns_report() {
+  local zmode zid vpc alb_host host hosts unresolved=0 out
+  zmode="$(private_zone_mode)"
+  zid="$(get_metadata "private_zone_id")"
+  hosts="$(private_dns_hosts)"
+  alb_host="$(kubectl get ingress -n "${INFRA_NAMESPACE}" -o jsonpath='{range .items[*]}{.status.loadBalancer.ingress[0].hostname}{"\n"}{end}' 2>/dev/null | awk 'NF {print; exit}')"
+  vpc="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+
+  log ""
+  log "Private DNS (--dns-mode private): internal load balancer ${alb_host:-<not ready yet: kubectl get ingress -n ${INFRA_NAMESPACE}>}"
+  case "${zmode}" in
+    create | existing)
+      log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
+      ;;
+    *)
+      log "The zone for ${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")} is not managed by this installer. Its owner has to add these records (type CNAME, or an alias A record to the load balancer if the zone is in Route 53):"
+      local h
+      for h in ${hosts}; do
+        log "  ${h}  ->  ${alb_host:-<load balancer DNS name>}"
+      done
+      log ""
+      log "The cluster's VPC (${vpc:-<vpc id>}) must also be able to resolve that zone. Either associate the zone with it:"
+      log "  1. in the account that owns the zone:"
+      log "       aws route53 create-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${AWS_REGION},VPCId=${vpc:-<vpc id>}"
+      log "  2. in this account:"
+      log "       aws route53 associate-vpc-with-hosted-zone --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${AWS_REGION},VPCId=${vpc:-<vpc id>}"
+      log "  3. in the zone's account, once associated (the authorization is no longer needed):"
+      log "       aws route53 delete-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${AWS_REGION},VPCId=${vpc:-<vpc id>}"
+      log "or forward queries for the domain to the customer's DNS servers (a Route 53 Resolver outbound endpoint and rule, or a CoreDNS forwarder)."
+      ;;
+  esac
+
+  # From a pod: the path SSO callbacks and the gateway use. Resolution only (busybox nslookup in the postgres image the installer
+  # already mirrors into the customer's ECR: a Docker Hub image would not pull on a network without that egress).
+  local registry_prefixed
+  registry_prefixed="$(docker_registry_with_prefix "$(get_metadata "ecr_registry")")"
+  log ""
+  log "Checking that the names resolve from inside the cluster..."
+  for host in ${hosts}; do
+    out="$(probe_run "dns-check" -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" --restart=Never --command \
+      -- sh -c 'r=$(nslookup "$1" 2>&1); ip=$(printf "%s\n" "$r" | sed -n "/^Name:/,\$p" | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" | head -n 1); if [ -n "$ip" ]; then echo "$ip"; else printf "%s\n" "$r" | tail -n 2 | tr "\n" " "; fi' _ "${host}" 2>/dev/null | tail -n 1)"
+    if [[ "${out}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      log "  PASS  ${host} -> ${out}"
+    else
+      log "  FAIL  ${host}: ${out:-no answer}"
+      unresolved=$((unresolved + 1))
+    fi
+  done
+  if (( unresolved > 0 )); then
+    log ""
+    log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
+    log "the records exist and the zone is visible to the cluster's VPC. Re-run only this check any time with:"
+    log "  ./install-straiker.sh --cluster-name ${CLUSTER_NAME} --check-dns   (plus the same --aws-profile/--aws-region as the install)"
+  else
+    log "All names resolve from inside the cluster."
+  fi
+}
+
+# --check-dns: only the DNS records/association hints and the in-cluster resolution test, for after the customer has added the
+# records. Reads everything from the install's state.
+check_private_dns_only() {
+  require_command kubectl
+  require_command aws
+  if ! dns_private; then
+    echo "ERROR: --check-dns is for installs made with --dns-mode private (this one is not)." >&2
+    exit 1
+  fi
+  [[ -n "${CLUSTER_NAME}" ]] || CLUSTER_NAME="$(get_metadata "cluster_name")"
+  [[ -n "${INFRA_NAMESPACE}" ]] || INFRA_NAMESPACE="$(get_metadata "namespace")"
+  ensure_k8s_ready_for_charts || exit 1
+  private_dns_report
+}
+
 show_access_info() {
   if [[ "${EDGE_TYPE}" == "none" ]]; then
     local custom_domain
@@ -9930,14 +10207,18 @@ show_access_info() {
     if [[ "$(get_metadata "alb_route53_automation")" == "true" ]]; then
       log "Certificate is real and DNS-validated — no browser trust warning."
     fi
-    log "Find the ALB's DNS name with:"
-    log "  kubectl get ingress -n ${INFRA_NAMESPACE} ${EDGE_RELEASE}-alb"
-    log "then point ${custom_domain}'s DNS at it (Route53 ALIAS record, or however"
-    log "you manage that zone — this installer doesn't sync it automatically for"
-    log "alb, unlike xalb with --xalb-route53, since alb has no public DNS record"
-    log "for ExternalDNS to manage). Reachability from WorkSpaces Secure Browser (or"
-    log "whatever's on the other end) depends on its network having a path to this"
-    log "ALB's subnets — confirm that separately."
+    if dns_private; then
+      private_dns_report
+    else
+      log "Find the ALB's DNS name with:"
+      log "  kubectl get ingress -n ${INFRA_NAMESPACE} ${EDGE_RELEASE}-alb"
+      log "then point ${custom_domain}'s DNS at it (Route53 ALIAS record, or however"
+      log "you manage that zone — this installer doesn't sync it automatically for"
+      log "alb, unlike xalb with --xalb-route53, since alb has no public DNS record"
+      log "for ExternalDNS to manage). Reachability from WorkSpaces Secure Browser (or"
+      log "whatever's on the other end) depends on its network having a path to this"
+      log "ALB's subnets — confirm that separately."
+    fi
     local bastion_id
     bastion_id="$(get_metadata "alb_bastion_instance_id")"
     if [[ -n "${bastion_id}" ]]; then
@@ -10320,6 +10601,35 @@ EOF
     fi
     set_metadata "custom_domain" "${CUSTOM_ORIGIN_DOMAIN}"
 
+    # --dns-mode: first-run-only, like the edge type. An install that already ran without it is a public one.
+    local remembered_dns_mode
+    remembered_dns_mode="$(get_metadata "dns_mode")"
+    if [[ -z "${remembered_dns_mode}" && -n "$(get_metadata "alb_route53_automation")" ]]; then
+      remembered_dns_mode="public"
+    fi
+    if [[ -n "${DNS_MODE}" && -n "${remembered_dns_mode}" && "${DNS_MODE}" != "${remembered_dns_mode}" ]]; then
+      echo "ERROR: this install is '--dns-mode ${remembered_dns_mode}'; the DNS mode cannot change after the first run. Use a new install name (--cluster-name) to try the other mode." >&2
+      exit 1
+    fi
+    [[ -n "${DNS_MODE}" && -z "$(get_metadata "dns_mode")" ]] && set_metadata "dns_mode" "${DNS_MODE}"
+    if dns_private; then
+      if [[ ! "${CUSTOM_ORIGIN_DOMAIN}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+        echo "ERROR: --custom-domain must be a lower-case DNS name such as valley.internal (got '${CUSTOM_ORIGIN_DOMAIN}')." >&2
+        exit 1
+      fi
+      if [[ -z "$(get_metadata "private_zone_mode")" ]]; then
+        if [[ -n "${CREATE_ZONE}" ]]; then
+          set_metadata "private_zone_mode" "create"
+        elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then
+          set_metadata "private_zone_mode" "existing"
+          set_metadata "private_zone_id" "${PRIVATE_ZONE_ID}"
+        else
+          set_metadata "private_zone_mode" "external"
+        fi
+      fi
+      log "DNS mode: private (internal ALB, Route 53 private zone: $(get_metadata "private_zone_mode"))."
+    fi
+
     # No question asked here either — Route53 automation (a real
     # DNS-validated certificate, no --alb-certificate-arn needed) is opt-in
     # via --alb-route53, off by default. Off is what works regardless of
@@ -10637,9 +10947,9 @@ EOF
         if [[ "${vpc_answer}" == "existing" ]]; then
           VPC_ID="$(prompt_line 'Existing VPC ID: ' || true)"
           PRIVATE_SUBNET_IDS="$(prompt_line 'Private subnet IDs, comma-separated (>=2, one per AZ; order matters under provision_strategy=min — only the first is used): ' || true)"
-          PUBLIC_SUBNET_IDS="$(prompt_line 'Public subnet IDs, comma-separated: ' || true)"
-          if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" || -z "${PUBLIC_SUBNET_IDS}" ]]; then
-            echo "ERROR: bring-your-own-VPC needs a VPC ID and both subnet ID lists." >&2
+          PUBLIC_SUBNET_IDS="$(prompt_line 'Public subnet IDs, comma-separated (blank if the VPC has none; only an internet-facing load balancer needs them): ' || true)"
+          if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" ]]; then
+            echo "ERROR: bring-your-own-VPC needs a VPC ID and the private subnet IDs." >&2
             exit 1
           fi
         fi
@@ -10660,7 +10970,7 @@ EOF
     # resource instead of a clear error at input-resolution time.
     if [[ -n "${VPC_ID}" ]]; then
       PRIVATE_SUBNET_IDS="$(normalize_subnet_ids "${PRIVATE_SUBNET_IDS}" "--private-subnet-ids")"
-      PUBLIC_SUBNET_IDS="$(normalize_subnet_ids "${PUBLIC_SUBNET_IDS}" "--public-subnet-ids")"
+      [[ -n "${PUBLIC_SUBNET_IDS}" ]] && PUBLIC_SUBNET_IDS="$(normalize_subnet_ids "${PUBLIC_SUBNET_IDS}" "--public-subnet-ids")"
       set_metadata "private_subnet_ids" "${PRIVATE_SUBNET_IDS}"
       set_metadata "public_subnet_ids" "${PUBLIC_SUBNET_IDS}"
     fi
@@ -10948,6 +11258,12 @@ EOF
     esac
   fi
 
+  # Private DNS mode: check the certificate and zone now, with the region and credentials known, before anything is built.
+  # Runs on every invocation (not only the first): a certificate can expire between runs.
+  if dns_private; then
+    check_private_dns_inputs "$(get_metadata "alb_certificate_arn")" || exit 1
+  fi
+
   set_metadata "config_captured" "true"
 
   log "Config in use: aws_profile=${AWS_PROFILE_OPT:-<default>} aws_region=${AWS_REGION} install_eks=${INSTALL_EKS} cluster_name=${CLUSTER_NAME} namespace=${INFRA_NAMESPACE} products=${PRODUCTS_OPT:-<none>} ai_provider_mode=${AI_PROVIDER_MODE:-<n/a>} straiker_customer_name=${STRAIKER_CUSTOMER_NAME}"
@@ -11141,6 +11457,11 @@ main() {
 
   if [[ "${UPDATE_ALB_CERTIFICATE}" == true ]]; then
     update_alb_certificate
+    exit 0
+  fi
+
+  if [[ "${CHECK_DNS}" == true ]]; then
+    check_private_dns_only
     exit 0
   fi
 
