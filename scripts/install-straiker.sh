@@ -10153,7 +10153,7 @@ private_dns_report() {
     log ""
     log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
     log "the records exist and the zone is visible to the cluster's VPC. Re-run only this check any time with:"
-    log "  ./install-straiker.sh --cluster-name ${CLUSTER_NAME} --check-dns   (plus the same --aws-profile/--aws-region as the install)"
+    log "  scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${AWS_REGION} --check-dns   (plus --profile if the install used one)"
   else
     log "All names resolve from inside the cluster."
   fi
