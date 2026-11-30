@@ -798,7 +798,7 @@ resolve_destroy_inputs() {
     if [[ -z "${AWS_PROFILE:-}" ]]; then
       local recorded_profile
       recorded_profile="$(get_install_metadata "aws_profile")"
-      [[ -n "${recorded_profile}" ]] && export AWS_PROFILE="${recorded_profile}"
+      if [[ -n "${recorded_profile}" ]]; then export AWS_PROFILE="${recorded_profile}"; fi # not "&&": an empty profile (instance role) must not make the function return 1 and end the script silently
     fi
   fi
 }
