@@ -115,6 +115,11 @@ frontend:
   # Defaults to charts/straiker-system's own postgres (platform database),
   # in global.infraNamespace. Override host/name/user for external RDS/Cloud
   # SQL, or a differently-configured postgres.
+  # The customer's own CA certificate(s), PEM (installer --ca-bundle-file, passed with --set-file). Added to what the pod trusts, next
+  # to the public CAs and the RDS bundle, so a call to the console's own https name works when the load balancer's certificate comes
+  # from a CA no pod trusts by default (private DNS). Empty: nothing changes.
+  customCa:
+    pem: ""
   db:
     host: ""
     port: 5432

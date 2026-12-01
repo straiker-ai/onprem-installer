@@ -1,0 +1,13 @@
+# Clusters the uninstaller and nuke-eks.sh must NEVER act on (Straiker's own SaaS clusters). One name per line; # comments allowed.
+# Straiker-internal: this file is not part of the customer bundle, and the guard is simply skipped when it is absent.
+# Also read: ~/.straiker/protected-clusters and the comma-separated env STRAIKER_PROTECTED_CLUSTERS.
+prod-use1-be
+prod-euc1-be
+prod-aps1-be
+prod-apne2-be
+prod-usw2-be
+prod-mgmt-use1
+stage-use2-be
+dev-use1-be
+test-use1-be
+pt-use1-be

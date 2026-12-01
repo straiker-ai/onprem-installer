@@ -595,6 +595,10 @@ CREATE_ZONE="${CREATE_ZONE:-}"
 # records and the association commands for its owner). Remembered; first-run-only like the edge type.
 DNS_MODE="${DNS_MODE:-}"
 PRIVATE_ZONE_ID="${PRIVATE_ZONE_ID:-}"
+# --ca-bundle-file FILE: the customer's own CA certificate(s), PEM. With --dns-mode private and the customer's own certificate on the load
+# balancer, no pod trusts the certificate's CA by default; a pod that calls the console's own https name would fail with "certificate verify
+# failed". The frontend pod is given this CA (charts/straiker-frontend customCa) in addition to the public CAs. Remembered in the install state.
+CA_BUNDLE_FILE="${CA_BUNDLE_FILE:-}"
 # Optional, only used when EDGE_TYPE=alb — charts/straiker-edge's
 # alb.subnets. Comma-separated subnet IDs; blank means rely on the AWS Load
 # Balancer Controller's subnet auto-discovery
@@ -1042,6 +1046,10 @@ Options:
                                    --private-zone-id (existing, this account); with neither, the zone is elsewhere and the installer
                                    prints the records to add and, for a zone in another account, the VPC-association commands.
                                    Remembered; cannot change after the first run.
+  --ca-bundle-file <file>         PEM file with the CA certificate(s) that signed your load balancer certificate (the customer's own CA).
+                                   Pods trust only public CAs by default, so one that calls the console's own https name would fail with
+                                   "certificate verify failed". The frontend pod is given this CA on top of the public ones. Public CA
+                                   certificates only: a file holding a private key is refused. Remembered; re-pass it to replace it.
   --check-dns                     With --dns-mode private, after the install: print what is left for the owner of the DNS zone
                                    (records, VPC association) and test from a pod that the console names resolve. Changes nothing.
   --private-zone-id <id>          With --dns-mode private: an existing private hosted zone IN THIS ACCOUNT whose name is the
@@ -2253,6 +2261,10 @@ parse_args() {
         ;;
       --private-zone-id)
         PRIVATE_ZONE_ID=${2:-}
+        shift 2
+        ;;
+      --ca-bundle-file)
+        CA_BUNDLE_FILE=${2:-}
         shift 2
         ;;
       --alb-certificate-arn)
@@ -7521,6 +7533,13 @@ phase_straiker_core() {
     )
   fi
 
+  # The customer's own CA (--ca-bundle-file): the frontend pod trusts it on top of the public CAs.
+  local customer_ca
+  customer_ca="$(customer_ca_file)"
+  if [[ -n "${customer_ca}" ]]; then
+    cmd+=(--set-file "straiker-frontend.frontend.customCa.pem=${customer_ca}")
+  fi
+
   # Same reasoning for 'ascend' — charts/straiker-ascend's control-plane
   # Service (frontend calls this to start/pause/stream assessment runs).
   # IRIS_ADMIN_API_KEY is unconditional like internalApiKey above (it's
@@ -10018,6 +10037,57 @@ print(json.dumps(sorted(i for i in ids if i == c or i.startswith(c + "-"))))
 # state rather than assuming anything was just installed, so it prints
 # correctly whether this run did real work or everything was already up from
 # a previous one.
+# --ca-bundle-file: a PEM file of CA certificates, nothing else. A private key in it is refused (it would end up in a ConfigMap and in the
+# install state). Every certificate must parse; expired ones are refused. The PEM is kept in the install state and written to a file by
+# customer_ca_file for helm's --set-file.
+store_customer_ca_bundle() {
+  local file="$1"
+  require_command openssl
+  require_command python3
+  if [[ ! -r "${file}" ]]; then
+    echo "ERROR: cannot read --ca-bundle-file ${file}." >&2
+    return 1
+  fi
+  local pem
+  if ! pem="$(python3 - "${file}" <<'PYEOF'
+import re, subprocess, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+if "PRIVATE KEY" in text:
+    print("ERROR: the file contains a private key; --ca-bundle-file takes CA certificates only.", file=sys.stderr)
+    sys.exit(1)
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+if not blocks:
+    print("ERROR: no PEM certificate (-----BEGIN CERTIFICATE-----) found in the file.", file=sys.stderr)
+    sys.exit(1)
+for i, b in enumerate(blocks, 1):
+    r = subprocess.run(["openssl", "x509", "-noout", "-subject", "-enddate"], input=b, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("ERROR: certificate %d in the file does not parse: %s" % (i, r.stderr.strip()), file=sys.stderr)
+        sys.exit(1)
+    if subprocess.run(["openssl", "x509", "-noout", "-checkend", "0"], input=b, capture_output=True, text=True).returncode != 0:
+        print("ERROR: certificate %d in the file has expired (%s)." % (i, " ".join(r.stdout.split())), file=sys.stderr)
+        sys.exit(1)
+    print("# " + " ".join(r.stdout.split()), file=sys.stderr)
+print("\n".join(blocks))
+PYEOF
+  )"; then
+    return 1
+  fi
+  set_metadata "customer_ca_pem" "${pem}"
+  log "Customer CA bundle stored ($(printf '%s\n' "${pem}" | grep -c 'BEGIN CERTIFICATE') certificate(s)); the frontend pod will trust it."
+}
+
+# Writes the stored customer CA to a file and prints its path ('' when none is stored): helm --set-file reads a file, and a multi-line PEM
+# cannot go through --set.
+customer_ca_file() {
+  local pem
+  pem="$(get_metadata "customer_ca_pem")"
+  [[ -n "${pem}" ]] || return 0
+  local f="${STATE_DIR}/customer-ca-${CLUSTER_NAME}.pem"
+  printf '%s\n' "${pem}" > "${f}"
+  echo "${f}"
+}
+
 # --dns-mode private: refuse early, before anything costly is built, what would otherwise only show up as a browser warning or
 # a console name that does not resolve. Checks the customer's certificate (issued, not expired, same region, covers every host
 # the console and APIs are served under) and, for --private-zone-id, that the zone is a private zone of this account with the
@@ -10149,6 +10219,21 @@ private_dns_report() {
       unresolved=$((unresolved + 1))
     fi
   done
+  # TLS from the frontend pod itself: a server-side call to the console's own name has to accept the customer's certificate. Uses the
+  # pod's own Node and its NODE_EXTRA_CA_CERTS, so it tests exactly what the application sees. Only when the name resolves.
+  if (( unresolved == 0 )) && kubectl get deploy straiker-frontend -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    local fe_host tls
+    fe_host="$(custom_domain_hostname straiker)"
+    tls="$(kubectl exec -n "${INFRA_NAMESPACE}" deploy/straiker-frontend -- node -e \
+      "require('https').get('https://'+process.argv[1]+'/',r=>{console.log('TLS_OK '+r.statusCode);process.exit(0)}).on('error',e=>{console.log('TLS_FAIL '+(e.code||e.message));process.exit(1)})" \
+      "${fe_host}" 2>&1 | tail -n 1)"
+    if [[ "${tls}" == TLS_OK* ]]; then
+      log "  PASS  the frontend pod accepts the certificate of https://${fe_host}/ (${tls})"
+    else
+      log "  FAIL  the frontend pod does not accept the certificate of https://${fe_host}/: ${tls:-no answer}"
+      log "        If this is a certificate error, give the installer the CA that signed it: --ca-bundle-file <ca.pem> (re-run phase straiker-core)."
+    fi
+  fi
   if (( unresolved > 0 )); then
     log ""
     log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
@@ -11256,6 +11341,11 @@ EOF
         fi
         ;;
     esac
+  fi
+
+  # Customer CA for the pods: validated and stored in the state, so later runs keep it without the flag.
+  if [[ -n "${CA_BUNDLE_FILE}" ]]; then
+    store_customer_ca_bundle "${CA_BUNDLE_FILE}" || exit 1
   fi
 
   # Private DNS mode: check the certificate and zone now, with the region and credentials known, before anything is built.

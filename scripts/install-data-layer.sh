@@ -108,6 +108,9 @@ Options:
                              prints the records to add and the VPC-association commands, then checks resolution from a pod).
                              The mode cannot change after the first run. The gateway is internal. Email uses Cognito's built-in
                              sender unless you pass --ses-identity-arn/--ses-from (a public domain is needed for --ses-domain).
+  --ca-bundle-file FILE      PEM file with the CA certificate(s) that signed your --certificate-arn certificate. Pods trust only public CAs
+                             by default; one that calls the console's own https name would fail with "certificate verify failed". The
+                             frontend pod is given this CA on top of the public ones. CA certificates only (a private key is refused).
   --private-zone-id ID       with --dns-mode private: an existing private hosted zone in this account named like --domain
   --check-dns                after a --dns-mode private install: print what is left for the owner of the DNS zone and test, from
                              a pod, that the console names resolve. Changes nothing. Needs --region and --cluster-name.
@@ -204,7 +207,7 @@ while [[ $# -gt 0 ]]; do
     --no-iris-grader-mint) NO_IRIS_GRADER_MINT=true; shift ;;
     --ses-domain | --ses-route53-zone-id | --ses-identity-arn | --ses-from | --ses-configuration-set | --sso-name | --sso-domains \
       | --sso-client-id | --sso-oidc-issuer | --sso-oidc-client-id | --sso-saml-metadata-url | --sso-saml-metadata-file | --sso-email-claim \
-      | --sso-apple-team-id | --sso-apple-key-id | --sso-apple-private-key-file) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
+      | --sso-apple-team-id | --sso-apple-key-id | --sso-apple-private-key-file | --ca-bundle-file) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --sso-type) SSO_TYPE="${2:-}"; EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --gpu-capacity-reservation) GPU_CAPACITY_RESERVATION="${2:-}"; shift 2 ;;
     --defend-engine) DEFEND_ENGINE="${2:-}"; shift 2 ;;
