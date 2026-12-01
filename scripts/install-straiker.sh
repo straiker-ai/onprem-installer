@@ -980,6 +980,8 @@ Options:
                                    private, encrypted S3 bucket <cluster>-<account>-cloudtrail (365-day expiry). Skip it when the account or
                                    AWS Organization already has a trail: a second trail is billed. --cloudtrail-multi-region records every
                                    region. Remembered. Empty the bucket before an --destroy-eks teardown (audit logs are kept).
+  --no-gpu-zone-fallback           Do not let Karpenter use the cluster's other private zones when AWS has no GPU capacity in the first one
+                                   (default: after 5 minutes of capacity failures their private subnets are tagged karpenter.sh/discovery).
   --skip-capacity-probe            Skip the pre-build GPU zone probe (a brief real launch of the fleet's GPU instances in a temporary
                                    VPC, one zone at a time, to start the cluster in a zone that has capacity). Needs
                                    ec2:RunInstances/TerminateInstances. It never blocks: with no capacity anywhere the install
@@ -2172,6 +2174,10 @@ parse_args() {
         ;;
       --skip-capacity-probe)
         SKIP_CAPACITY_PROBE=true
+        shift
+        ;;
+      --no-gpu-zone-fallback)
+        GPU_ZONE_FALLBACK=false
         shift
         ;;
       --production-sizing)
@@ -8304,6 +8310,37 @@ for line in sys.stdin:
 print(ice, hard, pool)'
 }
 
+# When AWS has no GPU capacity in the one zone Karpenter may use (--provision-strategy min tags only the first zone's private subnet),
+# let it use the cluster's other private zones: tag their private subnets karpenter.sh/discovery=<cluster>. Karpenter then launches the
+# missing nodes where AWS has capacity; nodes already running stay put. Tags only; needs ec2:CreateTags (already required for
+# an existing VPC). Runs once per install, after GPU_ZONE_FALLBACK_AFTER seconds of capacity failures. --no-gpu-zone-fallback
+# (GPU_ZONE_FALLBACK=false) turns it off, for a customer who wants every node in one zone.
+GPU_ZONE_FALLBACK="${GPU_ZONE_FALLBACK:-true}"
+GPU_ZONE_FALLBACK_AFTER="${GPU_ZONE_FALLBACK_AFTER:-300}"
+widen_gpu_zones() {
+  [[ "${GPU_ZONE_FALLBACK}" == true && "${CLOUD_PROVIDER}" != "gke" ]] || return 0
+  [[ -z "$(get_metadata "gpu_zone_fallback")" ]] || return 0
+  local subnets sid tagged="" zones=""
+  subnets="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --query 'cluster.resourcesVpcConfig.subnetIds' --output text 2>/dev/null | tr '\t' ' ')" || return 0
+  [[ -n "${subnets}" ]] || return 0
+  # shellcheck disable=SC2086
+  while read -r sid az disc role; do
+    [[ -n "${sid}" && "${disc}" != "${CLUSTER_NAME}" && "${role}" == "1" ]] || continue
+    aws ec2 create-tags --region "${AWS_REGION}" --resources "${sid}" --tags "Key=karpenter.sh/discovery,Value=${CLUSTER_NAME}" >/dev/null 2>&1 || continue
+    tagged="${tagged} ${sid}"; zones="${zones} ${az}"
+  done < <(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids ${subnets} --output json 2>/dev/null | python3 -c '
+import json, sys
+for s in json.load(sys.stdin)["Subnets"]:
+    t = {x["Key"]: x["Value"] for x in s.get("Tags", [])}
+    print(s["SubnetId"], s["AvailabilityZone"], t.get("karpenter.sh/discovery", "-"), t.get("kubernetes.io/role/internal-elb", "-"))')
+  set_metadata "gpu_zone_fallback" "done"
+  if [[ -n "${tagged}" ]]; then
+    log "GPU capacity: AWS has none in the current zone. Karpenter may now also use:${zones} (private subnet(s)${tagged} tagged karpenter.sh/discovery=${CLUSTER_NAME}). Turn this off with --no-gpu-zone-fallback."
+  else
+    log "GPU capacity: AWS has none in the current zone and the cluster has no other private zone to use."
+  fi
+}
+
 watch_gpu_capacity() {
   local verdict=$1 needed=$2; shift 2
   local interval=${GPU_WATCH_INTERVAL:-20}
@@ -8328,6 +8365,7 @@ watch_gpu_capacity() {
       for pid in "$@"; do pkill -TERM -P "${pid}" 2>/dev/null || true; kill -TERM "${pid}" 2>/dev/null || true; done
       return 0
     fi
+    if (( ice > 0 && nodes < needed && elapsed >= GPU_ZONE_FALLBACK_AFTER )); then widen_gpu_zones || true; fi
     if (( SECONDS - last_note >= 120 )); then
       last_note=${SECONDS}
       if (( nodes >= needed )); then
