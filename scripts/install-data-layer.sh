@@ -102,7 +102,7 @@ Options:
                              Never deleted by teardown. --check only reports whether the zone exists and is delegated.
   --dns-mode public|private  public (default): as above. private: no public endpoint. Route 53 PRIVATE hosted zone + internal ALB
                              (implies --edge-type alb); needs --domain and --certificate-arn (your own certificate, imported into
-                             ACM, covering straiker./straiker-ascend./straiker-defend./api.D); not combinable with --route53.
+                             ACM, covering straiker. and straiker-ascend. under D); not combinable with --route53.
                              Zone: --create-zone (a new private zone attached to the cluster's VPC), --private-zone-id (an
                              existing private zone in this account), or neither (the zone is in another account: the installer
                              prints the records to add and the VPC-association commands, then checks resolution from a pod).
@@ -258,7 +258,7 @@ if [[ "${DNS_MODE}" == "private" ]]; then
   if [[ "${EDGE_TYPE_EXPLICIT}" == true && "${EDGE_TYPE}" != "alb" ]]; then die "--dns-mode private needs --edge-type alb (an internal load balancer), not ${EDGE_TYPE}"; fi
   EDGE_TYPE="alb"
   [[ "${ROUTE53}" != true ]] || die "--route53 cannot be used with --dns-mode private: it requests a public certificate, and a public CA cannot validate a private name. Import your own certificate and pass --certificate-arn"
-  [[ -n "${CERT_ARN}" ]] || die "--dns-mode private needs --certificate-arn: your own ACM certificate (this region) covering straiker., straiker-ascend., straiker-defend. and api. under --domain"
+  [[ -n "${CERT_ARN}" ]] || die "--dns-mode private needs --certificate-arn: your own ACM certificate (this region) covering straiker. and straiker-ascend. under --domain"
   [[ "${CREATE_ZONE}" != true || -z "${PRIVATE_ZONE_ID}" ]] || die "--create-zone and --private-zone-id are alternatives (a new private zone, or an existing one): pass only one"
 elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then
   die "--private-zone-id only applies with --dns-mode private"

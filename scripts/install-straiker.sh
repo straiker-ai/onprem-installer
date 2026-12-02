@@ -7329,10 +7329,12 @@ private_zone_mode() {
   get_metadata "private_zone_mode"
 }
 
-# The hostnames the console and APIs are served under in private mode: what the certificate must cover and what the records name.
+# The hostnames this install serves in private mode: what the certificate must cover and what the records name. Only the two the
+# edge ingress carries (the console and Ascend): Defend has no hostname of its own, and the platform api-gateway name exists only
+# when --gateway-domain was given (a certificate that also covers api.<domain> is fine, it is just not required).
 private_dns_hosts() {
   local h
-  for h in straiker straiker-ascend straiker-defend api; do
+  for h in straiker straiker-ascend; do
     custom_domain_hostname "${h}"
     printf '\n'
   done
@@ -10264,7 +10266,7 @@ private_dns_report() {
   log "Checking that the names resolve from inside the cluster..."
   for host in ${hosts}; do
     out="$(probe_run "dns-check" -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" --restart=Never --command \
-      -- sh -c 'r=$(nslookup "$1" 2>&1); ip=$(printf "%s\n" "$r" | sed -n "/^Name:/,\$p" | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" | head -n 1); if [ -n "$ip" ]; then echo "$ip"; else printf "%s\n" "$r" | tail -n 2 | tr "\n" " "; fi' _ "${host}" 2>/dev/null | tail -n 1)"
+      -- sh -c 'r=$(nslookup "$1." 2>&1); ip=$(printf "%s\n" "$r" | grep -E "^Address( [0-9]+)?: +[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+( |$)" | head -n 1 | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"); if [ -n "$ip" ]; then echo "$ip"; else printf "%s\n" "$r" | grep -v "^$" | tail -n 4 | tr "\n" " "; fi' _ "${host}" 2>/dev/null | tail -n 1)"
     if [[ "${out}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       log "  PASS  ${host} -> ${out}"
     else
@@ -10277,10 +10279,18 @@ private_dns_report() {
   if (( unresolved == 0 )) && kubectl get deploy straiker-frontend -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
     local fe_host tls
     fe_host="$(custom_domain_hostname straiker)"
-    tls="$(kubectl exec -n "${INFRA_NAMESPACE}" deploy/straiker-frontend -- node -e \
-      "require('https').get('https://'+process.argv[1]+'/',r=>{console.log('TLS_OK '+r.statusCode);process.exit(0)}).on('error',e=>{console.log('TLS_FAIL '+(e.code||e.message));process.exit(1)})" \
-      "${fe_host}" 2>&1 | tail -n 1)"
-    if [[ "${tls}" == TLS_OK* ]]; then
+    local node_bin tls_js
+    tls_js="require('https').get('https://'+process.argv[1]+'/',r=>{console.log('TLS_OK '+r.statusCode);process.exit(0)}).on('error',e=>{console.log('TLS_FAIL '+(e.code||e.message));process.exit(1)})"
+    tls=""
+    # The image is distroless: node is at /nodejs/bin/node and not on PATH for kubectl exec.
+    for node_bin in node /nodejs/bin/node /usr/local/bin/node /usr/bin/node; do
+      tls="$(kubectl exec -n "${INFRA_NAMESPACE}" deploy/straiker-frontend -- "${node_bin}" -e "${tls_js}" "${fe_host}" 2>&1 | tail -n 1)"
+      [[ "${tls}" == TLS_* ]] && break
+    done
+    if [[ "${tls}" != TLS_* ]]; then
+      log "  SKIP  could not run a TLS check inside the frontend pod (no node binary found: ${tls:-no answer}). Check from a machine in the VPC:"
+      log "          curl --cacert <your-ca.pem> https://${fe_host}/"
+    elif [[ "${tls}" == TLS_OK* ]]; then
       log "  PASS  the frontend pod accepts the certificate of https://${fe_host}/ (${tls})"
     else
       log "  FAIL  the frontend pod does not accept the certificate of https://${fe_host}/: ${tls:-no answer}"
