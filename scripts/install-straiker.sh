@@ -3857,6 +3857,10 @@ EOF
   if [[ "${cog_role_exists}" == true && "${cog_in_state}" != true ]]; then cog_slr=false; else cog_slr=true; fi
   set_metadata "cognito_create_email_slr" "${cog_slr}"
 
+  # Without SES the console invites through Cognito, whose invitation text needs the console link; with SES nothing changes.
+  local invite_url=""
+  ses_configured || invite_url="$(app_origin)"
+
   # $1 = cognito_use_ses (true once the SES identity is verified).
   data_apply() {
     tofu -chdir="${DATA_DIR}" apply -auto-approve -input=false \
@@ -3870,6 +3874,7 @@ EOF
       -var="kms_layout=${KMS_LAYOUT}" \
       -var="aurora_clusters=${aurora_clusters_var}" \
       -var="cognito_use_ses=$1" \
+      -var="cognito_invite_url=${invite_url}" \
       -var="cognito_callback_urls=[\"$(app_origin)/login/oidc/callback\"]" \
       -var="aurora={engine_version=\"${aurora_ver}\",parameter_group_family=\"aurora-postgresql${aurora_ver%%.*}\"}"
   }
@@ -7303,6 +7308,13 @@ custom_domain_hostname() {
   printf '%s.%s' "${subdomain}" "${domain}"
 }
 
+# True when this install has an SES identity (created here with --ses-domain, or the customer's own). Then the console sends its
+# invitations with SES as it always has; otherwise it lets Cognito send them (INVITATION_DELIVERY=cognito, and the user pool's
+# invitation template carries the console link: terraform/aws/data cognito_invite_url).
+ses_configured() {
+  [[ -n "$(get_metadata "ses_domain")" || -n "$(get_metadata "ses_existing_arn")" || -n "${SES_DOMAIN:-}" || -n "${SES_IDENTITY_ARN:-}" ]]
+}
+
 # --dns-mode private (see DNS_MODE's declaration). The flag wins on a first run; afterwards the remembered value. Installs that
 # predate the flag have no remembered value and read as public, so nothing changes for them.
 dns_private() {
@@ -7508,6 +7520,9 @@ phase_straiker_core() {
       local ses_from
       ses_from="$(get_metadata "ses_sender")"
       [[ -n "${ses_from}" ]] && cmd+=(--set-string "straiker-frontend.frontend.email.sourceEmail=Straiker <${ses_from}>")
+      # No SES identity at all: the console must not try SES (its own default sender is only valid in Straiker's account);
+      # Cognito sends the invitations from the user pool (default sender, 50 a day, or whatever the pool is given).
+      ses_configured || cmd+=(--set-string "straiker-frontend.frontend.email.invitationDelivery=cognito")
       # "Sign in with SSO": the customer's provider (federated into the pool). Its users are created as viewers on
       # first sign-in, limited to the allowed email domains plus the first admin's own domain.
       local sso_name sso_domains

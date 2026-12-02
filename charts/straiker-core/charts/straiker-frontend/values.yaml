@@ -205,6 +205,9 @@ frontend:
   # empty = the frontend's built-in default (only valid on Straiker's own SES account).
   email:
     sourceEmail: ""
+    # "cognito": the install has no SES identity, so the console creates users without sending anything itself and Cognito mails
+    # the invitation from the user pool. Empty (default): the console sends it with SES, as before.
+    invitationDelivery: ""
   # Cognito user pool the console manages users in (set by the installer when Cognito is the login).
   cognito:
     userPoolId: ""

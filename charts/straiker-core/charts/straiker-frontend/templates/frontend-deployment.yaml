@@ -77,6 +77,11 @@ spec:
             - name: SES_SOURCE_EMAIL
               value: {{ .Values.frontend.email.sourceEmail | quote }}
             {{- end }}
+            {{- if eq .Values.frontend.email.invitationDelivery "cognito" }}
+            # No SES: Cognito sends the invitation (the app creates the user without suppressing Cognito's email).
+            - name: INVITATION_DELIVERY
+              value: "cognito"
+            {{- end }}
             {{- if .Values.frontend.cognito.userPoolId }}
             # Console user management (invite, SSO providers) calls Cognito admin APIs on this pool.
             - name: COGNITO_USER_POOL_ID
