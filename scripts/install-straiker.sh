@@ -10318,6 +10318,11 @@ check_private_dns_only() {
   fi
   [[ -n "${CLUSTER_NAME}" ]] || CLUSTER_NAME="$(get_metadata "cluster_name")"
   [[ -n "${INFRA_NAMESPACE}" ]] || INFRA_NAMESPACE="$(get_metadata "namespace")"
+  # The probe pulls its image from this install's ECR path (<registry>/<tf prefix>/...): the prefix the install was made with, not
+  # the built-in default, which a bare --check-dns would otherwise use.
+  local saved_prefix
+  saved_prefix="$(get_metadata "tf_prefix")"
+  [[ -z "${saved_prefix}" ]] || TF_PREFIX="${saved_prefix}"
   ensure_k8s_ready_for_charts || exit 1
   private_dns_report
 }
