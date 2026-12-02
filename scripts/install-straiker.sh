@@ -10284,7 +10284,7 @@ private_dns_report() {
     tls=""
     # The image is distroless: node is at /nodejs/bin/node and not on PATH for kubectl exec.
     for node_bin in node /nodejs/bin/node /usr/local/bin/node /usr/bin/node; do
-      tls="$(kubectl exec -n "${INFRA_NAMESPACE}" deploy/straiker-frontend -- "${node_bin}" -e "${tls_js}" "${fe_host}" 2>&1 | tail -n 1)"
+      tls="$(kubectl exec -n "${INFRA_NAMESPACE}" deploy/straiker-frontend -- "${node_bin}" -e "${tls_js}" "${fe_host}" 2>&1 | tail -n 1)" || true   # a failing exec (no such binary, TLS error) must not end the script (set -e + pipefail)
       [[ "${tls}" == TLS_* ]] && break
     done
     if [[ "${tls}" != TLS_* ]]; then
