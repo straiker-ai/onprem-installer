@@ -10338,6 +10338,16 @@ private_dns_report() {
     fi
   fi
   if (( unresolved > 0 )); then
+    # A zone in this account that the cluster's VPC is no longer (or not yet) associated with: say so, with the fix.
+    if [[ "${zmode}" == "existing" && -n "${zid}" && -n "${vpc}" ]]; then
+      local zone_vpcs
+      zone_vpcs="$(aws route53 get-hosted-zone --id "${zid}" --query 'VPCs[].VPCId' --output text 2>/dev/null || true)"
+      if [[ " ${zone_vpcs//$'\t'/ } " != *" ${vpc} "* ]]; then
+        log ""
+        log "The cluster's VPC ${vpc} is NOT associated with private zone ${zid}: that is why the names do not resolve. Associate it:"
+        log "  aws route53 associate-vpc-with-hosted-zone --hosted-zone-id ${zid} --vpc VPCRegion=${AWS_REGION},VPCId=${vpc}"
+      fi
+    fi
     log ""
     log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
     log "the records exist and the zone is visible to the cluster's VPC. Re-run only this check any time with:"
