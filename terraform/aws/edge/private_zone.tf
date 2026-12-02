@@ -37,6 +37,12 @@ variable "private_zone_id" {
   default     = ""
 }
 
+variable "private_zone_associate" {
+  description = "With private_zone_mode=existing: false when the cluster's VPC is already associated with the zone (the customer did it), so this stack neither creates nor, at teardown, removes an association it does not own. The installer sets it."
+  type        = bool
+  default     = true
+}
+
 data "aws_route53_zone" "private_existing" {
   count = var.private_zone_mode == "existing" ? 1 : 0
 
@@ -64,7 +70,7 @@ resource "aws_route53_zone" "private" {
 }
 
 resource "aws_route53_zone_association" "private_existing" {
-  count = var.private_zone_mode == "existing" ? 1 : 0
+  count = var.private_zone_mode == "existing" && var.private_zone_associate ? 1 : 0
 
   zone_id = var.private_zone_id
   vpc_id  = data.aws_eks_cluster.this.vpc_config[0].vpc_id

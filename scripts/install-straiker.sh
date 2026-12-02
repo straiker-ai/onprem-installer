@@ -9642,11 +9642,30 @@ print(json.dumps(out))
   case "${pz_mode}" in create | existing) ;; *) pz_mode=none ;; esac
   pz_id=""
   [[ "${pz_mode}" == "existing" ]] && pz_id="$(get_metadata "private_zone_id")"
-
+  # The state has to be readable for the check below.
   tofu_init "${EDGE_INFRA_DIR}" -upgrade -input=false -migrate-state -force-copy
+  # An existing zone the cluster's VPC is already associated with (the customer did it, or an earlier run): associating again fails
+  # with ConflictingDomainExists. Skip the association then, unless this stack already owns it (it is in the state): keeping it
+  # there is what lets teardown remove it, and not removing one that is the customer's own.
+  local pz_associate=true
+  if [[ "${pz_mode}" == "existing" ]]; then
+    local pz_vpc pz_vpcs
+    pz_vpc="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+    pz_vpcs="$(aws route53 get-hosted-zone --id "${pz_id}" --query 'VPCs[].VPCId' --output text 2>/dev/null || true)"
+    if [[ -n "${pz_vpc}" && " ${pz_vpcs//$'\t'/ } " == *" ${pz_vpc} "* ]]; then
+      if tofu -chdir="${EDGE_INFRA_DIR}" state list 2>/dev/null | grep -q 'aws_route53_zone_association.private_existing'; then
+        log "The cluster's VPC ${pz_vpc} is associated with zone ${pz_id} by this install: keeping it."
+      else
+        pz_associate=false
+        log "The cluster's VPC ${pz_vpc} is already associated with zone ${pz_id} (not by this install): leaving that association as it is."
+      fi
+    fi
+  fi
+
   tofu -chdir="${EDGE_INFRA_DIR}" apply -auto-approve -input=false \
     -var="private_zone_mode=${pz_mode}" \
     -var="private_zone_id=${pz_id}" \
+    -var="private_zone_associate=${pz_associate}" \
     -var="region=${AWS_REGION}" \
     -var="prefix=${TF_PREFIX}" \
     -var="cluster_name=${CLUSTER_NAME}" \
