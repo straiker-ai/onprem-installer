@@ -1396,6 +1396,15 @@ cleanup_dns_and_certificates() {
   domain="$(get_install_metadata "custom_domain")"
   [[ -n "${domain}" ]] || return 0
   zone="$(get_install_metadata "ses_zone_id")"
+  # --dns-mode private: ExternalDNS wrote the records into the private zone the installer recorded (or, failing that, the private zone
+  # of this name), never into a public one.
+  if [[ -z "${zone}" && "$(get_install_metadata "dns_mode")" == "private" ]]; then
+    zone="$(get_install_metadata "private_zone_id")"
+    if [[ -z "${zone}" ]]; then
+      zone="$(aws route53 list-hosted-zones-by-name --dns-name "${domain}" --query "HostedZones[?Name=='${domain}.' && Config.PrivateZone].Id | [0]" --output text 2>/dev/null || true)"
+      [[ "${zone}" == "None" ]] && zone=""
+    fi
+  fi
   if [[ -z "${zone}" ]]; then
     zone="$(aws route53 list-hosted-zones-by-name --dns-name "${domain}" --query "HostedZones[?Name=='${domain}.' && !Config.PrivateZone].Id | [0]" --output text 2>/dev/null || true)"
     [[ "${zone}" == "None" ]] && zone=""
