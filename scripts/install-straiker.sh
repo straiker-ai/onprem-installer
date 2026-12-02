@@ -5108,6 +5108,20 @@ remember_gateway_settings() {
   local source
   source="$(get_metadata "gateway_cert_source")"
   [[ -n "${GATEWAY_CERT_ARN}" ]] && source="own"
+  # Private DNS mode, internal gateway: it is served at api.<domain> with the customer's own certificate (the one on the console's
+  # load balancer, which has to cover that name), TLS ending at its internal NLB. Explicit --gateway-domain / --gateway-cert-arn win.
+  if dns_private && [[ "${mode}" == "internal" ]]; then
+    local base_domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
+    if [[ -z "${domain}" && -n "${base_domain}" ]]; then domain="api.${base_domain}"; fi
+    if [[ -z "${cert}" ]]; then cert="${ALB_CERTIFICATE_ARN:-$(get_metadata "alb_certificate_arn")}"; fi
+    if [[ -n "${cert}" ]]; then
+      if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
+        mark_phase_blocked "The gateway certificate must be in the cluster's region (${AWS_REGION}): ${cert}"
+        return 1
+      fi
+      source="own"
+    fi
+  fi
   if [[ -n "${domain}" && ! "${domain}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
     mark_phase_blocked "--gateway-domain must be a lower-case host name such as api.customer.com (got '${domain}')."
     return 1
@@ -5281,6 +5295,11 @@ except Exception: pass')
       --set-string 'straiker.apiGateway.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway'
       --set-string 'straiker.apiGateway.topologySpreadConstraints[0].labelSelector.matchLabels.app\.straiker\.io/app=api-gateway')
   fi
+  # Private DNS mode: ExternalDNS writes api.<domain> into the private zone from this annotation.
+  local -a gateway_dns_args=()
+  if dns_private && [[ "${service_exposure}" == "internal" && -n "$(get_metadata "gateway_domain")" ]]; then
+    gateway_dns_args=(--set-string "straiker.apiGateway.service.dnsName=$(get_metadata "gateway_domain")")
+  fi
   helm upgrade --install api-gateway "${chart}" \
     --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
     -f "${chart}/values-onprem.yaml" \
@@ -5289,6 +5308,7 @@ except Exception: pass')
     --set-string straiker.apiGateway.service.exposure="${service_exposure}" \
     --set-string straiker.apiGateway.service.awsLoadBalancerController="${gateway_lbc}" \
     --set-string straiker.apiGateway.service.certificateArn="$(get_metadata "gateway_cert_arn")" \
+    ${gateway_dns_args[@]+"${gateway_dns_args[@]}"} \
     ${gateway_cidr_args[@]+"${gateway_cidr_args[@]}"} \
     ${ha_gw_args[@]+"${ha_gw_args[@]}"} \
     --set-file straiker.apiGateway.oauth.inmemory.signingKey="${key_file}" \
@@ -7329,15 +7349,16 @@ private_zone_mode() {
   get_metadata "private_zone_mode"
 }
 
-# The hostnames this install serves in private mode: what the certificate must cover and what the records name. Only the two the
-# edge ingress carries (the console and Ascend): Defend has no hostname of its own, and the platform api-gateway name exists only
-# when --gateway-domain was given (a certificate that also covers api.<domain> is fine, it is just not required).
+# The hostnames this install serves in private mode: what the certificate must cover and what the records name: the console and
+# Ascend (edge ingress) and api (the platform api-gateway's own internal load balancer). Defend has no hostname of its own.
 private_dns_hosts() {
   local h
   for h in straiker straiker-ascend; do
     custom_domain_hostname "${h}"
     printf '\n'
   done
+  # The platform api-gateway (SDKs, agents) is served at api.<domain> on its own internal load balancer, unless it is switched off.
+  [[ "${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}" == "none" ]] || { custom_domain_hostname api; printf '\n'; }
 }
 
 # Application layer — frontend/bifrost/dex/caddy (charts/straiker-core,

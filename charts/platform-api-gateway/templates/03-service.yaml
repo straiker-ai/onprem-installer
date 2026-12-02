@@ -31,10 +31,16 @@ metadata:
     {{- end }}
     {{- end }}
     {{- end }}
-    {{- if eq $exposure "public" }}
+    {{- if and (ne $exposure "none") (or (eq $exposure "public") $svc.certificateArn) }}
+    # TLS ends at the NLB. Public always has a certificate (required above); internal has one when the customer gives it
+    # (private DNS mode: their own ACM certificate), otherwise port 443 is plain TCP to the HTTP backend as before.
     service.beta.kubernetes.io/aws-load-balancer-ssl-cert: {{ $svc.certificateArn | quote }}
     service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
     service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    {{- end }}
+    {{- if and $svc.dnsName (ne $exposure "none") }}
+    # ExternalDNS (private zone in --dns-mode private) points this name at the load balancer.
+    external-dns.alpha.kubernetes.io/hostname: {{ $svc.dnsName | quote }}
     {{- end }}
     {{- with $svc.annotations }}
     {{- toYaml . | nindent 4 }}
