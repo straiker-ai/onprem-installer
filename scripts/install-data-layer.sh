@@ -231,6 +231,8 @@ done
 installer_base_args() {
   local a=(--aws-region "${REGION}" --cluster-name "${CLUSTER_NAME}" --namespace "${NAMESPACE}")
   [[ -n "${PROFILE}" ]] && a+=(--aws-profile "${PROFILE}")
+  # --status and --check-dns reach the installer through here: without the prefix they would look for the images under the default one.
+  [[ -n "${TF_PREFIX}" ]] && a+=(--tf-prefix "${TF_PREFIX}")
   printf '%s\n' "${a[@]}"
 }
 
