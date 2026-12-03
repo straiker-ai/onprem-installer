@@ -10611,71 +10611,120 @@ PYEOF
 # cluster. The second part matters most: SSO callbacks and the gateway call the console's own URL from pods, which use the
 # cluster's DNS, not the DNS of an administrator's laptop. A failed check is reported, never fatal: the install itself is
 # complete, the name just is not reachable yet (records not added, zone not associated).
-# --dns-mode private with a zone this installer does not manage (a zone in another AWS account, or on the customer's own DNS): a
-# self-contained set of steps for whoever owns the DNS, printed as a clearly separated block and saved as a file to hand over.
+# --dns-mode private with a zone this installer does not manage (a zone in another AWS account, or on the customer's own DNS): the
+# steps for whoever owns the DNS, in plain language, as a separate block (no log prefix, short lines) and as a file to hand over.
 # $1 = console ALB hostname, $2 = cluster VPC id, $3 = host names (one per line).
 private_dns_handover() {
   local alb_host=$1 vpc=$2 hosts=$3 domain region gw_lb h file value line
   domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
   region="${AWS_REGION}"
   gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
-  [[ -n "${alb_host}" ]] || alb_host="<not ready yet: kubectl get ingress -n ${INFRA_NAMESPACE}>"
-  [[ -n "${gw_lb}" ]] || gw_lb="<not ready yet: kubectl get svc api-gateway -n ${INFRA_NAMESPACE}>"
-  [[ -n "${vpc}" ]] || vpc="<cluster VPC id>"
+  [[ -n "${alb_host}" ]] || alb_host="(not ready yet: run  kubectl get ingress -n ${INFRA_NAMESPACE})"
+  [[ -n "${gw_lb}" ]] || gw_lb="(not ready yet: run  kubectl get svc api-gateway -n ${INFRA_NAMESPACE})"
+  [[ -n "${vpc}" ]] || vpc="(the cluster's VPC id)"
   file="${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt"
   mkdir -p "${HOME}/.straiker"
-  {
-    echo "ACTION REQUIRED BY THE OWNER OF THE DNS ZONE FOR ${domain}"
-    echo "Straiker is installed (cluster ${CLUSTER_NAME}, region ${region}). The console is not reachable until the two steps below are done."
-    echo "The installer changed no DNS: the zone is not managed by it."
+
+  # The text, once for the screen and once, with the command-line version of step 1 added, for the file.
+  private_dns_handover_text() {
+    local full=$1 sep=""
+    echo "ACTION NEEDED: DNS for ${domain}"
     echo
-    echo "STEP 1 - Add these 3 records to the zone ${domain} (type CNAME, TTL 60; in Route 53: Hosted zones > the zone > Create record):"
+    echo "Straiker is installed, but its web address will not open until your"
+    echo "DNS team completes the 2 steps below. The installer changed nothing"
+    echo "in your DNS."
+    echo
+    echo "------------------------------------------------------------------"
+    echo "STEP 1 of 2: Add 3 DNS records"
+    echo "------------------------------------------------------------------"
+    echo "Where: your DNS zone \"${domain}\""
+    echo "       (in Route 53: Hosted zones > open the zone > Create record)"
+    echo "Type:  CNAME (for all three)      TTL: 60"
     for h in ${hosts}; do
       if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
-      printf '    %-42s CNAME  %s\n' "${h}" "${value}"
+      echo
+      echo "  Name:   ${h}"
+      echo "  Value:  ${value}"
     done
     echo
-    echo "  The same with the AWS CLI (in the zone's account; replace <ZONE_ID> with the zone's ID):"
-    echo "cat > straiker-dns-records.json <<'EOF'"
-    echo '{"Changes": ['
-    local sep=""
-    for h in ${hosts}; do
-      if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
-      echo "${sep}{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {\"Name\": \"${h}\", \"Type\": \"CNAME\", \"TTL\": 60, \"ResourceRecords\": [{\"Value\": \"${value}\"}]}}"
-      sep=","
-    done
-    echo ']}'
-    echo "EOF"
-    echo "aws route53 change-resource-record-sets --hosted-zone-id <ZONE_ID> --change-batch file://straiker-dns-records.json"
+    echo "------------------------------------------------------------------"
+    echo "STEP 2 of 2: Let the cluster look up those names"
+    echo "------------------------------------------------------------------"
+    echo "Pick the case that fits your DNS."
     echo
-    echo "STEP 2 - Let the cluster's network resolve the zone."
-    echo "  The cluster's VPC is ${vpc} (region ${region}). Replace <ZONE_ID> with the ID of the zone (Route 53 > Hosted zones)."
+    echo "CASE A: the zone is a Route 53 zone in a DIFFERENT AWS account than"
+    echo "        the cluster. Run these 3 commands IN THIS ORDER (the AWS"
+    echo "        console cannot do this). First set the zone's ID once"
+    echo "        (Route 53 > Hosted zones > column \"Hosted zone ID\"):"
     echo
-    echo "  A. Zone is a Route 53 private hosted zone in ANOTHER AWS account than the cluster: attach the VPC, in this order."
-    echo "     (The Route 53 console cannot do this across accounts: use the AWS CLI.)"
-    echo "     a) In the ZONE's account:"
-    echo "          aws route53 create-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${region},VPCId=${vpc}"
-    echo "     b) In the CLUSTER's account (the one that owns the VPC; wait for PENDING to finish, about a minute):"
-    echo "          aws route53 associate-vpc-with-hosted-zone --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${region},VPCId=${vpc}"
-    echo "     c) In the ZONE's account (cleanup):"
-    echo "          aws route53 delete-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo "    ZONE_ID=Zxxxxxxxxxxxxx"
     echo
-    echo "  B. DNS is somewhere else (on-premises DNS, a central DNS VPC): forward queries for ${domain} from the cluster's VPC to your DNS servers"
-    echo "     (a Route 53 Resolver outbound endpoint plus a forwarding rule for ${domain} associated with ${vpc}, or a CoreDNS forwarder)."
+    echo "  (a) In the AWS account that OWNS THE ZONE:"
     echo
-    echo "WHEN DONE - on the machine that ran the installer, check that the names resolve from inside the cluster (expect PASS for all 3 names):"
-    echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
-  } > "${file}"
-  # Blue on a terminal (so the customer's steps stand out from the install log); plain when the output goes to a file or NO_COLOR is set.
+    echo "    aws route53 create-vpc-association-authorization \\"
+    echo "      --hosted-zone-id \$ZONE_ID \\"
+    echo "      --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "  (b) In the AWS account where STRAIKER is installed:"
+    echo "      (it answers PENDING; it finishes in about a minute)"
+    echo
+    echo "    aws route53 associate-vpc-with-hosted-zone \\"
+    echo "      --hosted-zone-id \$ZONE_ID \\"
+    echo "      --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "  (c) Back in the account that OWNS THE ZONE (clean-up):"
+    echo
+    echo "    aws route53 delete-vpc-association-authorization \\"
+    echo "      --hosted-zone-id \$ZONE_ID \\"
+    echo "      --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "CASE B: your DNS is NOT in Route 53 (on-premises or another"
+    echo "        provider). Make the cluster's network (VPC ${vpc})"
+    echo "        send lookups for ${domain} to your DNS servers"
+    echo "        (a Route 53 Resolver outbound endpoint and rule, or a"
+    echo "        CoreDNS forwarder). Your network team can do this; the"
+    echo "        installer cannot."
+    echo
+    echo "------------------------------------------------------------------"
+    echo "WHEN BOTH STEPS ARE DONE: check it worked"
+    echo "------------------------------------------------------------------"
+    echo "On the machine that ran the installer (all 3 names must say PASS):"
+    echo
+    echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} \\"
+    echo "      --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
+    if [[ "${full}" == 1 ]]; then
+      echo
+      echo "------------------------------------------------------------------"
+      echo "STEP 1 with the AWS command line instead of the console"
+      echo "------------------------------------------------------------------"
+      echo "Run in the account that owns the zone. Set ZONE_ID as in step 2,"
+      echo "then run both blocks:"
+      echo
+      echo "cat > straiker-dns-records.json <<'EOF'"
+      echo '{"Changes": ['
+      for h in ${hosts}; do
+        if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+        echo "${sep}{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {\"Name\": \"${h}\", \"Type\": \"CNAME\", \"TTL\": 60, \"ResourceRecords\": [{\"Value\": \"${value}\"}]}}"
+        sep=","
+      done
+      echo ']}'
+      echo "EOF"
+      echo
+      echo "aws route53 change-resource-record-sets --hosted-zone-id \$ZONE_ID \\"
+      echo "  --change-batch file://straiker-dns-records.json"
+    fi
+  }
+
+  private_dns_handover_text 1 > "${file}"
+  # Bold blue on a terminal (so the customer's steps stand out from the install log); plain when the output goes to a file or NO_COLOR is set.
   local blue="" reset=""
   if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then blue=$'\033[1;94m'; reset=$'\033[0m'; fi
-  log ""
-  log "${blue}################################################################################${reset}"
-  log "${blue}##  ACTION REQUIRED: DNS for ${domain}${reset}"
-  log "${blue}################################################################################${reset}"
-  while IFS= read -r line; do log "${blue}${line}${reset}"; done < "${file}"
-  log "${blue}################################################################################${reset}"
-  log "(This text is saved in ${file} to hand to the DNS owner.)"
+  {
+    printf '\n%s%s%s\n' "${blue}" "==================================================================" "${reset}"
+    private_dns_handover_text 0 | while IFS= read -r line; do printf '%s%s%s\n' "${blue}" "${line}" "${reset}"; done
+    printf '%s%s%s\n' "${blue}" "==================================================================" "${reset}"
+    printf 'This page is saved in %s\n(it also has the command-line version of step 1: send it to your DNS team).\n\n' "${file}"
+  } >&2
 }
 
 private_dns_report() {
@@ -10749,7 +10798,7 @@ private_dns_report() {
     fi
     log ""
     log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
-    [[ "${zmode}" == create || "${zmode}" == existing ]] || log "The steps for the DNS owner are in the ACTION REQUIRED block above (saved in ${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt)."
+    [[ "${zmode}" == create || "${zmode}" == existing ]] || log "The steps for the DNS owner are in the "ACTION NEEDED" page above (saved in ${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt)."
     log "the records exist and the zone is visible to the cluster's VPC. Re-run only this check any time with:"
     log "  scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${AWS_REGION} --check-dns   (plus --profile if the install used one)"
   else
