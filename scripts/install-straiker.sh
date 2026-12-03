@@ -8677,7 +8677,9 @@ for line in sys.stdin:
         t = " ".join(str(d.get(k, "")) for k in ("error", "message"))
     except Exception:
         t = line
-    if "exceed limits for nodepool" in t:
+    # Only a limit on the GPU pool itself. A scheduling failure for a GPU pod also lists the OTHER pools it was rejected by
+    # ("... exceed limits for nodepool (NodePool=straiker-clickhouse)"), which says nothing about the GPU pool.
+    if re.search(r"exceed limits for nodepool \(NodePool=straiker-gpu\)", t):
         pool += 1
     elif ICE.search(t):
         ice += 1
