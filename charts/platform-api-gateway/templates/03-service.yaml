@@ -14,6 +14,11 @@ metadata:
   labels:
     {{- include "straiker.labels" . | nindent 4 }}
   annotations:
+    {{- if and (ne $exposure "none") $svc.subnets }}
+    # The load balancer's subnets (the install's own, --alb-subnets): otherwise the controller picks one subnet per zone from
+    # the whole VPC, which in a shared VPC can be another team's.
+    service.beta.kubernetes.io/aws-load-balancer-subnets: {{ $svc.subnets | quote }}
+    {{- end }}
     {{- if ne $exposure "none" }}
     {{- if eq (toString $svc.awsLoadBalancerController) "true" }}
     # AWS Load Balancer Controller (installed with edge types alb/xalb): an NLB, internal unless exposure is public.

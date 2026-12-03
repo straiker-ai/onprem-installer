@@ -1233,8 +1233,12 @@ phase_data_destroy() {
     mark_phase_blocked "Cluster '${CLUSTER_NAME}' is not found, so the VPC for the data layer cannot be resolved. The data layer must be destroyed while the cluster still exists."
     return
   fi
-  subnet_ids="$(aws ec2 describe-subnets --region "${AWS_REGION}" --filters "Name=vpc-id,Values=${vpc_id}" \
-    "Name=tag:kubernetes.io/role/internal-elb,Values=1" --query 'Subnets[].SubnetId' --output json)"
+  # The subnets the installer recorded for the data tier; older installs: the tagged private subnets, as they were installed.
+  subnet_ids="$(get_install_metadata "data_subnet_ids")"
+  if [[ -z "${subnet_ids}" ]]; then
+    subnet_ids="$(aws ec2 describe-subnets --region "${AWS_REGION}" --filters "Name=vpc-id,Values=${vpc_id}" \
+      "Name=tag:kubernetes.io/role/internal-elb,Values=1" --query 'Subnets[].SubnetId' --output json)"
+  fi
 
   keep_service_linked_roles "${DATA_DIR}"
 
@@ -1467,15 +1471,19 @@ cleanup_dns_and_certificates() {
   done
   domain="$(get_install_metadata "custom_domain")"
   [[ -n "${domain}" ]] || return 0
-  zone="$(get_install_metadata "ses_zone_id")"
-  # --dns-mode private: ExternalDNS wrote the records into the private zone the installer recorded (or, failing that, the private zone
-  # of this name), never into a public one.
-  if [[ -z "${zone}" && "$(get_install_metadata "dns_mode")" == "private" ]]; then
-    zone="$(get_install_metadata "private_zone_id")"
+  # --dns-mode private: records were written only into this install's own private zone (ExternalDNS, zone mode create/existing).
+  # Never a public zone, never another zone of the same name; with a zone the installer does not manage (external) nothing at all.
+  if [[ "$(get_install_metadata "dns_mode")" == "private" ]]; then
+    case "$(get_install_metadata "private_zone_mode")" in
+      create | existing) zone="$(get_install_metadata "private_zone_id")" ;;
+      *) zone="" ;;
+    esac
     if [[ -z "${zone}" ]]; then
-      zone="$(aws route53 list-hosted-zones-by-name --dns-name "${domain}" --query "HostedZones[?Name=='${domain}.' && Config.PrivateZone].Id | [0]" --output text 2>/dev/null || true)"
-      [[ "${zone}" == "None" ]] && zone=""
+      log "Private DNS records: the zone is not managed by this install (or not recorded); leaving it as it is. Remove straiker., straiker-ascend. and api.${domain} there if you added them."
+      return 0
     fi
+  else
+    zone="$(get_install_metadata "ses_zone_id")"
   fi
   if [[ -z "${zone}" ]]; then
     zone="$(aws route53 list-hosted-zones-by-name --dns-name "${domain}" --query "HostedZones[?Name=='${domain}.' && !Config.PrivateZone].Id | [0]" --output text 2>/dev/null || true)"

@@ -127,6 +127,8 @@ straiker:
       # with TLS (certificateArn required) and optional sourceRanges. none: ClusterIP (in-cluster only).
       exposure: internal
       certificateArn: ""
+      # Comma-separated subnet IDs for the load balancer (empty: the controller chooses).
+      subnets: ""
       sourceRanges: []
       annotations: {}
       labels: {}

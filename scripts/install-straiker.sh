@@ -2466,7 +2466,7 @@ sync_terraform_workdir() {
 # left (destroyed) has no owner.
 tf_state_owner() {
   local bucket=$1 key owner
-  for key in s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate; do
+  for key in ${2:-s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate}; do
     owner="$(aws s3 cp "s3://${bucket}/${key}" - 2>/dev/null | python3 -c '
 import json, sys
 try:
@@ -2494,7 +2494,11 @@ for r in res:
 tf_state_guard() {
   local bucket=$1 owner
   [[ -n "${bucket}" ]] || return 0
-  owner="$(tf_state_owner "${bucket}")"
+  local key
+  for key in s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate s6r-onprem/edge.tfstate s6r-onprem/observability.tfstate; do
+    owner="$(tf_state_owner "${bucket}" "${key}")"
+    [[ -z "${owner}" || "${owner}" == "${CLUSTER_NAME}" ]] || break
+  done
   if [[ -n "${owner}" && "${owner}" != "${CLUSTER_NAME}" ]]; then
     mark_phase_blocked "The Terraform state bucket ${bucket} already holds cluster '${owner}' (same --tf-prefix '${TF_PREFIX}', account and region). Using it for '${CLUSTER_NAME}' would make Terraform replace that cluster's resources. Give this install its own --tf-prefix (for example --tf-prefix ${CLUSTER_NAME}) and start it with a new state file."
     return 1
@@ -5245,7 +5249,8 @@ remember_gateway_settings() {
   if dns_private && [[ "${mode}" == "internal" ]]; then
     local base_domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
     if [[ -z "${domain}" && -n "${base_domain}" ]]; then domain="api.${base_domain}"; fi
-    if [[ -z "${GATEWAY_CERT_ARN}" && ( -z "${cert}" || "$(get_metadata "gateway_cert_follows_alb")" == "true" ) ]]; then
+    # Installs made before gateway_cert_follows_alb existed took the console's certificate the same way (no --gateway-cert-arn).
+    if [[ -z "${GATEWAY_CERT_ARN}" && ( -z "${cert}" || "$(get_metadata "gateway_cert_follows_alb")" != "false" ) ]]; then
       cert="${ALB_CERTIFICATE_ARN:-$(get_metadata "alb_certificate_arn")}"
       set_metadata "gateway_cert_follows_alb" "true"
     elif [[ -n "${GATEWAY_CERT_ARN}" ]]; then
@@ -5445,6 +5450,17 @@ except Exception: pass')
       --set-string 'straiker.apiGateway.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway'
       --set-string 'straiker.apiGateway.topologySpreadConstraints[0].labelSelector.matchLabels.app\.straiker\.io/app=api-gateway')
   fi
+  # The gateway's load balancer goes in the install's own subnets (--alb-subnets), like the console's ALB. Set on a new Service
+  # (or one that already has them) only: changing the subnets of a live load balancer could move or replace it.
+  local -a gateway_subnet_args=()
+  local gw_subnets cur_subnets
+  gw_subnets="$(get_metadata "alb_subnets")"
+  if [[ -n "${gw_subnets}" && "${service_exposure}" != "none" ]]; then
+    cur_subnets="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-subnets}' 2>/dev/null || true)"
+    if ! kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || [[ -n "${cur_subnets}" ]]; then
+      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\,}")
+    fi
+  fi
   # Private DNS mode: ExternalDNS writes api.<domain> into the private zone from this annotation.
   local -a gateway_dns_args=()
   if dns_private && [[ "${service_exposure}" == "internal" && -n "$(get_metadata "gateway_domain")" ]]; then
@@ -5459,6 +5475,7 @@ except Exception: pass')
     --set-string straiker.apiGateway.service.awsLoadBalancerController="${gateway_lbc}" \
     --set-string straiker.apiGateway.service.certificateArn="$(get_metadata "gateway_cert_arn")" \
     ${gateway_dns_args[@]+"${gateway_dns_args[@]}"} \
+    ${gateway_subnet_args[@]+"${gateway_subnet_args[@]}"} \
     ${gateway_cidr_args[@]+"${gateway_cidr_args[@]}"} \
     ${ha_gw_args[@]+"${ha_gw_args[@]}"} \
     --set-file straiker.apiGateway.oauth.inmemory.signingKey="${key_file}" \
@@ -7174,6 +7191,10 @@ elif "config" in m:
     if [[ "${want_zones}" -eq 0 && -n "$(get_metadata "private_subnet_ids")" ]]; then
       want_zones="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids $(get_metadata "private_subnet_ids" | tr ',' ' ') \
         --query 'Subnets[].AvailabilityZone' --output text 2>/dev/null | tr -s '[:space:]' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+      # The cluster spreads over 2 zones under ha (3 under max), even when your VPC has subnets in more.
+      local zone_cap=2
+      [[ "${PROVISION_STRATEGY}" == "max" ]] && zone_cap=3
+      (( want_zones > zone_cap )) && want_zones=${zone_cap}
     fi
     have_zones="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.labels.topology\.kubernetes\.io/zone}{"\n"}{end}' 2>/dev/null | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
     if [[ "${want_zones:-0}" -eq 0 ]]; then
@@ -8257,6 +8278,13 @@ check_p4d_offered() {
   done
   if [[ -z "${match}" ]]; then
     mark_phase_blocked "${itype} is not offered in the AZs the GPU nodes may use (${azs}); it is offered in: $(printf '%s' "${offered}" | tr '\t' ' '). Use --provision-strategy ha (more AZs) or subnets in one of those AZs."
+    return 1
+  fi
+  # HA puts one replica of each model in each zone (strict spread): a zone without this type leaves those replicas Pending.
+  if ha_enabled && [[ "$(echo ${match})" != "$(echo ${azs})" ]]; then
+    local missing="" z
+    for z in ${azs}; do [[ " ${match} " == *" ${z} "* ]] || missing+="${z} "; done
+    mark_phase_blocked "${itype} is not offered in ${missing% } but HA runs a replica of each model in every zone of the GPU nodes (${azs}). Use private subnets only in zones that offer it ($(printf '%s' "${offered}" | tr '\t' ' ')), or --provision-strategy min."
     return 1
   fi
   log "${itype} is offered in the GPU nodes' AZs: ${match}"
@@ -10123,11 +10151,19 @@ phase_straiker_edge() {
       local vpc_id vpc_cidr
       vpc_id="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
       if [[ -n "${vpc_id}" && "${vpc_id}" != "None" ]]; then
-        vpc_cidr="$(aws ec2 describe-vpcs --vpc-ids "${vpc_id}" --region "${AWS_REGION}" --query 'Vpcs[0].CidrBlock' --output text 2>/dev/null || true)"
+        # Every range of the VPC (customer VPCs often have secondary ones), comma-separated.
+        vpc_cidr="$(aws ec2 describe-vpcs --vpc-ids "${vpc_id}" --region "${AWS_REGION}" \
+          --query 'Vpcs[0].CidrBlockAssociationSet[?CidrBlockState.State==`associated`].CidrBlock' --output text 2>/dev/null | tr -s '[:space:]' ',' || true)"
+        vpc_cidr="${vpc_cidr#,}"; vpc_cidr="${vpc_cidr%,}"
+        # Private DNS mode: users reach the internal ALB from their own network (Transit Gateway/VPN/Direct Connect), the same
+        # networks given for the private API endpoint (--api-allowed-cidrs).
+        if dns_private && [[ -n "${vpc_cidr}" && -n "$(get_metadata "cluster_api_allowed_cidrs")" ]]; then
+          vpc_cidr="$(printf '%s,%s' "${vpc_cidr}" "$(get_metadata "cluster_api_allowed_cidrs")" | tr ',' '\n' | sed '/^$/d' | awk '!seen[$0]++' | paste -sd, -)"
+        fi
       fi
       if [[ -n "${vpc_cidr}" && "${vpc_cidr}" != "None" ]]; then
         set_metadata "internal_lb_source_ranges" "${vpc_cidr}"
-        log "No --internal-lb-source-ranges given — defaulting the ALB's allowed CIDR to this cluster's own VPC (${vpc_cidr}). Pass --internal-lb-source-ranges explicitly for something narrower (e.g. a VPN's client CIDR pool)."
+        log "No --internal-lb-source-ranges given — the ALB allows ${vpc_cidr} (this cluster's VPC$(dns_private && [[ -n "$(get_metadata "cluster_api_allowed_cidrs")" ]] && echo ', plus the --api-allowed-cidrs networks')). Pass --internal-lb-source-ranges to choose others (e.g. a VPN's client CIDR pool)."
       else
         mark_phase_blocked "Could not auto-resolve this cluster's VPC CIDR (describe-cluster/describe-vpcs failed). Pass --internal-lb-source-ranges explicitly and re-run."
         return
@@ -10994,7 +11030,10 @@ normalize_products() {
 restore_tf_prefix() {
   local saved
   saved="$(get_metadata "tf_prefix" 2>/dev/null || true)"
-  [[ -n "${saved}" ]] || return 0
+  if [[ -z "${saved}" ]]; then
+    [[ "${TF_PREFIX_EXPLICIT}" == true ]] && set_metadata "tf_prefix" "${TF_PREFIX}"
+    return 0
+  fi
   if [[ "${TF_PREFIX_EXPLICIT}" == true && "${TF_PREFIX}" != "${saved}" ]]; then
     echo "ERROR: this install uses --tf-prefix ${saved}; it cannot change (the state bucket, image repositories and IAM roles are named by it). Re-run with --tf-prefix ${saved}, or leave the flag out." >&2
     exit 1
