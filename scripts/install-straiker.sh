@@ -985,6 +985,8 @@ Options:
                                    private, encrypted S3 bucket <cluster>-<account>-cloudtrail (365-day expiry). Skip it when the account or
                                    AWS Organization already has a trail: a second trail is billed. --cloudtrail-multi-region records every
                                    region. Remembered. Empty the bucket before an --destroy-eks teardown (audit logs are kept).
+  --gpu-zone-spread <strict|soft>  --provision-strategy ha|max: strict (default) puts the 2 replicas of each model in different zones, so each zone
+                                   needs GPU capacity; soft lets them share a zone when one has none (test environments). Remembered.
   --no-gpu-zone-fallback           Do not let Karpenter use the cluster's other private zones when AWS has no GPU capacity in the first one
                                    (default: after 5 minutes of capacity failures their private subnets are tagged karpenter.sh/discovery).
   --skip-capacity-probe            Skip the pre-build GPU zone probe (a brief real launch of the fleet's GPU instances in a temporary
@@ -2190,6 +2192,10 @@ parse_args() {
       --skip-capacity-probe)
         SKIP_CAPACITY_PROBE=true
         shift
+        ;;
+      --gpu-zone-spread)
+        GPU_ZONE_SPREAD=${2:-}
+        shift 2
         ;;
       --no-gpu-zone-fallback)
         GPU_ZONE_FALLBACK=false
@@ -8694,6 +8700,10 @@ print(ice, hard, pool)'
 # an existing VPC). Runs once per install, after GPU_ZONE_FALLBACK_AFTER seconds of capacity failures. --no-gpu-zone-fallback
 # (GPU_ZONE_FALLBACK=false) turns it off, for a customer who wants every node in one zone.
 GPU_ZONE_FALLBACK="${GPU_ZONE_FALLBACK:-true}"
+# --gpu-zone-spread strict (the default under --provision-strategy ha|max): the 2 replicas of a model run in different zones, so a model is
+# only complete when each zone has GPU capacity. soft: they prefer different zones but may share one (for a test environment when one
+# zone has no GPU capacity). Remembered.
+GPU_ZONE_SPREAD="${GPU_ZONE_SPREAD:-}"
 GPU_ZONE_FALLBACK_AFTER="${GPU_ZONE_FALLBACK_AFTER:-300}"
 widen_gpu_zones() {
   [[ "${GPU_ZONE_FALLBACK}" == true && "${CLOUD_PROVIDER}" != "gke" ]] || return 0
@@ -9089,7 +9099,13 @@ phase_straiker_inference() {
       # A Deployment is marked Failed when its pods get no node within progressDeadlineSeconds (chart default 30 min), which makes
       # helm --wait fail long before the 6-hour limit. Let it run as long as the install waits.
       cmd+=(--set "progressDeadlineSeconds=$(( ${GPU_WAIT_HOURS:-6} * 3600 ))")
-      ha_enabled && cmd+=(--set-string "zoneSpread=strict") # one replica of each model per zone (needs GPU capacity in both)
+      if ha_enabled; then
+        local zone_spread="${GPU_ZONE_SPREAD:-$(get_metadata "gpu_zone_spread")}"
+        zone_spread="${zone_spread:-strict}"
+        case "${zone_spread}" in strict | soft) ;; *) mark_phase_blocked "--gpu-zone-spread must be strict or soft (got '${zone_spread}')."; return ;; esac
+        set_metadata "gpu_zone_spread" "${zone_spread}"
+        cmd+=(--set-string "zoneSpread=${zone_spread}") # strict: one replica of each model per zone (needs GPU capacity in both)
+      fi
       if [[ -n "${CHART_VERSION}" ]]; then
         cmd+=(--version "${CHART_VERSION}")
       fi
