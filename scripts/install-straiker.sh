@@ -10666,12 +10666,15 @@ private_dns_handover() {
     echo "WHEN DONE - on the machine that ran the installer, check that the names resolve from inside the cluster (expect PASS for all 3 names):"
     echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
   } > "${file}"
+  # Blue on a terminal (so the customer's steps stand out from the install log); plain when the output goes to a file or NO_COLOR is set.
+  local blue="" reset=""
+  if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then blue=$'\033[1;94m'; reset=$'\033[0m'; fi
   log ""
-  log "################################################################################"
-  log "##  ACTION REQUIRED: DNS for ${domain}"
-  log "################################################################################"
-  while IFS= read -r line; do log "${line}"; done < "${file}"
-  log "################################################################################"
+  log "${blue}################################################################################${reset}"
+  log "${blue}##  ACTION REQUIRED: DNS for ${domain}${reset}"
+  log "${blue}################################################################################${reset}"
+  while IFS= read -r line; do log "${blue}${line}${reset}"; done < "${file}"
+  log "${blue}################################################################################${reset}"
   log "(This text is saved in ${file} to hand to the DNS owner.)"
 }
 
