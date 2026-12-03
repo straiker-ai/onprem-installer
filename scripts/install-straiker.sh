@@ -7332,6 +7332,61 @@ install_surveyor() {
     --set-string "config.workerEnv.AWS_REGION=${AWS_REGION}"
 }
 
+# Skywalker bridge (--pathfinder): the L7 detect/protect receiver customers' gateways send traces to. It writes assembled traces to the
+# skywalker bucket and notifies pathfinder through its SQS queue (both made by aws-data with --pathfinder; Pod Identity role bridge_data),
+# and calls pathfinder through the api-gateway with the gateway client. Its chart values are under straiker.bridge, and its credentials
+# are an existing Secret (the chart's own is skipped, see scripts/sync-bridge-chart.sh), so it has its own install.
+install_bridge() {
+  local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-bridge" tag reg ns_url="${INFRA_NAMESPACE}.svc.cluster.local" gw
+  local internal_key client_id="" client_secret=""
+  [[ -d "${chart}" ]] || { mark_phase_blocked "No ${chart}."; return 1; }
+  tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
+  if [[ "${tag}" == "unreleased" ]]; then
+    mark_phase_blocked "The bridge chart is vendored without a released image (appVersion 'unreleased'). Build and push the onprem-v<version> image (straiker-ai/skywalker, branch onprem/release-next), then run scripts/sync-bridge-chart.sh <tag>."
+    return 1
+  fi
+  if [[ -z "$(get_metadata "pathfinder_queue_urls_pathfinder")" || -z "$(get_metadata "pathfinder_bucket_names_skywalker")" ]]; then
+    mark_phase_blocked "No pathfinder queue or skywalker bucket in install state. Run phase 'aws-data' with --pathfinder first."
+    return 1
+  fi
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) is missing. Run phase 'shared-secrets' first."
+    return 1
+  fi
+  # The gateway client (as SaaS: the S2S Cognito client "api"). It exists with --saas-auth; without it the bridge starts but its calls
+  # to the gateway are refused, so say so.
+  if saas_auth_on; then
+    client_id="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
+    client_secret="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
+  fi
+  if [[ -z "${client_id}" || -z "${client_secret}" ]]; then
+    log "WARNING: no gateway client for the bridge (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to pathfinder through the gateway will be refused."
+  fi
+  gw="http://api-gateway.${ns_url}:443"
+  kubectl create secret generic bridge-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=COGNITO_TOKEN_URL="${gw}/auth/token" --from-literal=COGNITO_CLIENT_ID="${client_id}" \
+    --from-literal=COGNITO_CLIENT_SECRET="${client_secret}" --from-literal=VERCEL_API_KEY="${internal_key}" \
+    --from-literal=INTERNAL_OTLP_EXPORT_TOKEN="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  reg="$(docker_registry_with_prefix "${ecr_registry}")"
+  log "Installing the Skywalker bridge (${tag})..."
+  helm upgrade --install bridge "${chart}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${chart}/values-onprem.yaml" \
+    --set-string "straiker.bridge.image.registry=${reg}/straiker" --set-string "straiker.bridge.image.version=${tag}" \
+    --set-string "straiker.bridge.existingSecret=bridge-secrets-onprem" \
+    --set-string "straiker.bridge.app.region=${AWS_REGION}" \
+    --set-string "straiker.bridge.exporter.bucket=$(get_metadata "pathfinder_bucket_names_skywalker")" \
+    --set-string "straiker.bridge.exporter.traceSqsUrl=$(get_metadata "pathfinder_queue_urls_pathfinder")" \
+    --set-string "straiker.bridge.compass.url=${gw}/internal/compass/v1" \
+    --set-string "straiker.bridge.pathfinder.url=${gw}/internal/detection" \
+    --set-string "straiker.bridge.policies.url=${gw}" \
+    --set-string "straiker.bridge.cognito.tokenUrl=${gw}/auth/token" \
+    --set-string "straiker.bridge.vercelAPI.service=http://straiker-frontend-service.${ns_url}" \
+    --set-string "straiker.bridge.envoy.image.repository=${reg}/envoyproxy/envoy" \
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-name=$(printf '%s' "${CLUSTER_NAME}-sink" | cut -c1-32)"
+}
+
 # pathfinder's 3rd-party services (--pathfinder): agent-scanner (scheduler + worker; Liquibase schema first) and ingest-api (webhook +
 # SQS consumer). Both use the data tier's "agent_scanner" database and the SQS ingest queue made by aws-data. Their charts' values
 # are under straiker.agentscanner / straiker.ingestapi, so they have their own install instead of the platform-service loop.
@@ -7586,6 +7641,7 @@ phase_platform_services() {
   done
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then install_surveyor "${ecr_registry}" || return; fi
   if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_3p_services "${ecr_registry}" || return; fi
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_bridge "${ecr_registry}" || return; fi
   apply_ha_pdbs "${INFRA_NAMESPACE}" foundation-deployment grid-deployment portico-deployment registry-deployment api-gateway api-gateway-deployment
 }
 

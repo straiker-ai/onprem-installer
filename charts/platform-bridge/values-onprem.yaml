@@ -1,0 +1,41 @@
+# On-prem values for the Skywalker bridge (hand-maintained; scripts/sync-bridge-chart.sh never overwrites it).
+# The installer (install_bridge) supplies with --set: image registry/version, region, the skywalker bucket and pathfinder
+# queue URL, gateway/console URLs, the existing Secret, the envoy image repository and the load balancer name.
+straiker:
+  readonly:
+    enabled: false
+  bridge:
+    app:
+      deployMode: store
+    exporter:
+      traceS3Path: trace-pathfinder/sdk
+      commsStreamName: ""
+      sdkEventStream: ""
+    honeycomb:
+      apiKey: ""
+      dataset: ""
+      serviceName: bridge
+      environment: onprem
+    # Pod Identity role from --pathfinder (bridge_data): PutObject under trace-pathfinder/sdk/ and SendMessage to the work queue.
+    serviceAccount:
+      create: true
+      name: straiker-bridge-sa
+    # The OTLP receiver customers' gateways send to: an internal NLB (needs the AWS Load Balancer Controller).
+    service:
+      createLoadBalancer: true
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+        service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+        service.beta.kubernetes.io/aws-load-balancer-backend-protocol: tcp
+        service.beta.kubernetes.io/aws-load-balancer-alpn-policy: HTTP2Preferred
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+    # SaaS pins these to its own node pools; on-prem schedules anywhere.
+    nodeSelector: {}
+    tolerations: []
