@@ -624,6 +624,7 @@ variable "pod_identities" {
       saas_frontend_data     read/write the SaaS environment + guardrail tables (and their indexes) and put audit records
       surveyor_data          read/write the surveyor blob bucket (var.surveyor)
       pathfinder_data        use the pathfinder queues, streams and buckets (var.pathfinder) and invoke Bedrock models (as SaaS's pathfinder role)
+      bridge_data            Skywalker Bridge: put assembled traces under trace-pathfinder/sdk/ in the skywalker bucket and send to the pathfinder queue (needs var.pathfinder)
       cognito_admin          manage users in the Cognito user pools (console invites, SSO providers, role changes)
       ses_send               allow ses:SendEmail/SendRawEmail on identities in this account (connect email)
       bedrock_invoke         Bedrock model / inference-profile / project ARNs this role may bedrock:InvokeModel on (argus-v3 context review)
@@ -646,6 +647,7 @@ variable "pod_identities" {
     saas_frontend_data   = optional(bool, false)
     pathfinder_data      = optional(bool, false)
     surveyor_data        = optional(bool, false)
+    bridge_data          = optional(bool, false)
     bedrock_invoke       = optional(list(string), [])
     ses_send             = optional(bool, false)
     cognito_admin        = optional(bool, false)

@@ -185,6 +185,26 @@ data "aws_iam_policy_document" "pod" {
     }
   }
 
+  # Skywalker Bridge, as SaaS platform/skywalker-bridge/tf: write assembled traces under trace-pathfinder/sdk/ in the
+  # skywalker bucket and notify pathfinder through its queue. Nothing else (no read, no other prefixes, no Bedrock).
+  dynamic "statement" {
+    for_each = each.value.bridge_data && local.pathfinder ? [1] : []
+    content {
+      sid       = "BridgeStoreAssembledTraces"
+      actions   = ["s3:PutObject"]
+      resources = ["${aws_s3_bucket.pathfinder["skywalker"].arn}/trace-pathfinder/sdk/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.bridge_data && local.pathfinder ? [1] : []
+    content {
+      sid       = "BridgeNotifyPathfinder"
+      actions   = ["sqs:SendMessage", "sqs:GetQueueUrl"]
+      resources = [aws_sqs_queue.pathfinder["pathfinder"].arn]
+    }
+  }
+
   dynamic "statement" {
     for_each = length(each.value.bedrock_invoke) > 0 ? [1] : []
     content {

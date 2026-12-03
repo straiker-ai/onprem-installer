@@ -3739,6 +3739,11 @@ phase_aws_data() {
       "namespace": "'"${INFRA_NAMESPACE}"'",
       "service_account": "straiker-3p-scanner-sa",
       "pathfinder_data": true
+    },
+    "bridge": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-bridge-sa",
+      "bridge_data": true
     },'
   fi
   # The frontend always gets a role: the console's user management calls the Cognito admin APIs (without a role the
