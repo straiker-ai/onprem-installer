@@ -1,0 +1,20 @@
+{{- if .Values.straiker.agentscanner.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-scanner
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+    app.straiker.io/app: agent-scanner
+spec:
+  type: ClusterIP
+  selector:
+    app.straiker.io/app: agent-scanner
+    app.straiker.io/component: scheduler
+  ports:
+    - name: http
+      port: {{ .Values.straiker.agentscanner.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

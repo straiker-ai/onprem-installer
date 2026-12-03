@@ -1,0 +1,21 @@
+apiVersion: v2
+name: platform-agent-scanner
+version: "0.1.0"
+appVersion: "unreleased"
+description: Straiker Agent Runtime Scanner - Agent discovery and monitoring for multiple platforms
+home: https://app.straiker.ai
+
+keywords:
+  - straiker
+  - scanner
+  - 3rd-party-agent-scanner
+  - agents
+kubeVersion: '>= 1.29.0-0'
+maintainers:
+  - email: info@straiker.ai
+    name: Straiker AI Security
+    url: https://straiker.ai
+sources:
+  - https://github.com/straiker-ai/agent-runtime-scanner
+type: application
+# vendored from straiker-ai/pathfinder @ 13331c78 by scripts/sync-3p-charts.sh

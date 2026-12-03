@@ -1,0 +1,210 @@
+straiker:
+  environment: production
+
+  ingestapi:
+    enabled: true
+
+    serviceAccount:
+      create: false
+      name: straiker-3p-ingest-api-sa
+      annotations: {}
+
+    image:
+      registry: ""
+      name: 3p-ingest-api
+      version: latest
+      pullPolicy: IfNotPresent
+
+    port: 8080
+
+    logLevel: info
+    checkWebhookSignature: true
+
+    database:
+      url: 
+
+    sqs:
+      queueUrl: 
+      region: 
+      visibilityTimeout: "30s"
+      workers: 4
+
+    otlp:
+      endpoint: ""
+      internalToken: ""
+      platformInternalEnabled: false
+
+    compass:
+      url: "http://api-gateway.public:443/internal/compass"
+
+    cognito:
+      tokenUrl: http://api-gateway.public:443/auth/token
+      clientId: 
+      clientSecret: 
+
+    internalApi:
+      service: ""
+      apiKey: 
+
+    z3:
+      url: "http://z3.detection:8080"
+      timeout: 750
+      scope: ""
+
+    falcon:
+      url: "http://falcon.backend.svc:9020"
+      timeout: 500
+      scope: ""
+
+    policyApi:
+      url: "http://api-gateway.public:443/internal/policy"
+      scope: "policy/read"
+
+    agentScanner:
+      url: "http://api-gateway.public:443/internal/agent-config"
+      scope: ""
+
+    bedrock:
+      straikerAssumerRoleArn: ""
+
+    argus:
+      url: ""
+
+    posthog:
+      apiKey: ""
+      personalApiKey: ""
+      endpoint: ""
+
+    logIngest:
+      # Max size of a single log-ingest source object. Oversize objects are
+      # dropped with a non-retryable error instead of retrying forever.
+      # Keep well below consumer.temp.sizeLimit: a bundle needs room for its
+      # downloaded inputs plus the translated spill file.
+      maxObjectBytes: 4294967296 # 4GiB
+
+    swatchd:
+      enabled: false
+      s3Bucket: ""
+      s3Region: "us-east-1"
+      # Max size of a gzipped event body after decompression. Larger bodies are
+      # rejected with 413. Applies only to gzipped requests, so raise this
+      # before a client starts compressing payloads that large.
+      maxDecompressedBytes: 4194304 # 4MiB
+
+    sentry:
+      enabled: false
+      s3Bucket: ""
+      s3Region: "us-east-1"
+      maxUploadBytes: 33554432 # 32MiB
+      # In-cluster registry Service. The public API gateway does not route
+      # /internal/platform/v3/registry/**; ingest-api and registry share this
+      # cluster (third-party vs platform namespaces).
+      registryUrl: ""
+      # Secret: substituted from the env secret store at deploy
+      # (ACTIVE_PLATFORM_INTERNAL_S2S_API_KEY). Empty keeps the consumer off.
+      registryS2sKey: ""
+      # Existing registry integration id for the tenant. The upsert checks only
+      # that the row exists, not its mode. Empty or unknown returns 422.
+      # Observation events on s6r.events, which is what makes discovered estate
+      # visible on the console's session-derived surfaces (Sankey, Inventory
+      # tabs). Auth is MSK IAM via the pod role, so only the region is needed —
+      # but the service account does need kafka-cluster:* on the topic, so
+      # enabling this without that IAM grant fails every write.
+      events:
+        enabled: false
+        brokers: ""
+        topic: "s6r.events"
+        region: "us-east-1"
+        timeoutSeconds: 10
+        batchSize: 100
+
+    s3Dump:
+      enabled: false
+      bucket: ""
+      region: "us-east-1"
+      prefix: ""
+
+    m365:
+      enabled: false
+      clientId: ""
+      clientSecret: ""
+      encryptionCertificate: ""
+      encryptionCertificateId: ""
+      privateKeyB64: ""
+      tenantId: ""
+
+    webhook:
+      replicas: 1
+      resources:
+        requests:
+          cpu: 500m
+          memory: 512Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      hpa:
+        enabled: false
+        minReplicas: 1
+        maxReplicas: 5
+        targetCPUUtilizationPercentage: 80
+        targetMemoryUtilizationPercentage: 80
+
+    consumer:
+      replicas: 1
+      terminationGracePeriodSeconds: 60
+      temp:
+        sizeLimit: 10Gi
+      resources:
+        requests:
+          cpu: 500m
+          memory: 1Gi
+        limits:
+          cpu: 500m
+          memory: 2Gi
+      kedaSqsScaler:
+        enabled: false
+        scaledObjectName: straiker-3p-ingest-api-sqs
+        queueURL: ""
+        awsRegion: ""
+        queueLength: "1600"
+        authenticationRef:
+          name: aws-pod-identity
+          kind: ClusterTriggerAuthentication
+        minReplicaCount: 3
+        maxReplicaCount: 22
+        pollingInterval: 30
+        managedBy: platform-team
+        componentLabel: ingest-queue-consumer
+        scaleBehavior:
+          scaleUp:
+            stabilizationWindowSeconds: 0
+            policies:
+              - type: Percent
+                value: 100
+                periodSeconds: 30
+              - type: Pods
+                value: 4
+                periodSeconds: 30
+          scaleDown:
+            stabilizationWindowSeconds: 300
+            policies:
+              - type: Percent
+                value: 50
+                periodSeconds: 60
+
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/arch
+                  operator: In
+                  values:
+                    - arm64
+
+    tolerations: []
+
+    nodeSelector: {}
+    
+    nameOverride: ""
+    fullnameOverride: ""

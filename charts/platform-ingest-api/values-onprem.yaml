@@ -1,0 +1,17 @@
+# On-prem overlay for platform-ingest-api (hand-maintained; scripts/sync-3p-charts.sh never touches it).
+# Passed by 'install-straiker.sh' (phase platform-services, needs --pathfinder) together with --set for the per-install values:
+# image registry/version, the SQS ingest queue and region, gateway/registry/console URLs and existingSecret.
+# Excluded on purpose (not deployed on-prem): z3, falcon, policy-api and compass; their clients stay off while the URL is empty.
+straiker:
+  environment: onprem
+  ingestapi:
+    enabled: true
+    serviceAccount: { create: true, name: straiker-3p-ingest-api-sa }   # bound to the Pod Identity role of terraform/aws/data (3p-ingest-api)
+    image: { name: ingest-api }
+    z3: { url: "" }
+    falcon: { url: "" }
+    policyApi: { url: "" }
+    compass: { url: "" }
+    posthog: { apiKey: "", personalApiKey: "", endpoint: "" }
+    webhook:
+      replicas: 1
