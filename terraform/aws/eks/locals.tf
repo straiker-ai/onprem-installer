@@ -16,7 +16,7 @@ locals {
   # customer supplied via vpc_id/private_subnet_ids/public_subnet_ids.
   vpc_id             = local.create_vpc ? module.vpc[0].vpc_id : var.vpc_id
   private_subnet_ids = local.create_vpc ? module.vpc[0].private_subnets : var.private_subnet_ids
-  public_subnet_ids  = local.create_vpc ? module.vpc[0].public_subnets : var.public_subnet_ids
+  public_subnet_ids  = local.create_vpc ? module.vpc[0].public_subnets : coalesce(var.public_subnet_ids, [])
 
   common_tags = {
     vendor      = "Straiker"

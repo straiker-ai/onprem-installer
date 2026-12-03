@@ -50,8 +50,8 @@ variable "vpc_id" {
   type        = string
   default     = null
   validation {
-    condition     = var.vpc_id == null || (var.private_subnet_ids != null && var.public_subnet_ids != null && var.byo_vpc_confirm)
-    error_message = "When vpc_id is set, private_subnet_ids, public_subnet_ids, and byo_vpc_confirm=true are all required."
+    condition     = var.vpc_id == null || (var.private_subnet_ids != null && var.byo_vpc_confirm)
+    error_message = "When vpc_id is set, private_subnet_ids and byo_vpc_confirm=true are required (public_subnet_ids is optional: leave it out for a private-only VPC)."
   }
   validation {
     condition     = var.vpc_id == null || length(coalesce(var.private_subnet_ids, [])) >= 2
@@ -75,7 +75,7 @@ variable "private_subnet_ids" {
 }
 
 variable "public_subnet_ids" {
-  description = "Required when vpc_id is set. Tagged kubernetes.io/role/elb for the AWS Load Balancer Controller."
+  description = "Optional when vpc_id is set (null or empty = a private-only VPC; an internet-facing load balancer then has no subnets to use, so only internal edge types work). Tagged kubernetes.io/role/elb for the AWS Load Balancer Controller."
   type        = list(string)
   default     = null
   validation {

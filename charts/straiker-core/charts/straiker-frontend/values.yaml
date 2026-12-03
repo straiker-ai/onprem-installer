@@ -69,7 +69,7 @@ frontend:
     # onprem-base mirror (see cloudbuild.yaml: onprem-base/straiker/frontend),
     # since it's Straiker's own component, not third-party.
     repository: straiker/frontend
-    tag: onprem-v2026.11.8-rc7
+    tag: onprem-v2026.11.8-rc8
     pullPolicy: IfNotPresent
 
   imagePullSecrets: []
@@ -115,6 +115,11 @@ frontend:
   # Defaults to charts/straiker-system's own postgres (platform database),
   # in global.infraNamespace. Override host/name/user for external RDS/Cloud
   # SQL, or a differently-configured postgres.
+  # The customer's own CA certificate(s), PEM (installer --ca-bundle-file, passed with --set-file). Added to what the pod trusts, next
+  # to the public CAs and the RDS bundle, so a call to the console's own https name works when the load balancer's certificate comes
+  # from a CA no pod trusts by default (private DNS). Empty: nothing changes.
+  customCa:
+    pem: ""
   db:
     host: ""
     port: 5432
@@ -140,7 +145,7 @@ frontend:
     enabled: true
     image:
       repository: straiker/frontend-migrate
-      tag: onprem-v2026.11.8-rc7
+      tag: onprem-v2026.11.8-rc8
     backoffLimit: 2
     activeDeadlineSeconds: 300
     ttlSecondsAfterFinished: 3600
@@ -200,6 +205,9 @@ frontend:
   # empty = the frontend's built-in default (only valid on Straiker's own SES account).
   email:
     sourceEmail: ""
+    # "cognito": the install has no SES identity, so the console creates users without sending anything itself and Cognito mails
+    # the invitation from the user pool. Empty (default): the console sends it with SES, as before.
+    invitationDelivery: ""
   # Cognito user pool the console manages users in (set by the installer when Cognito is the login).
   cognito:
     userPoolId: ""

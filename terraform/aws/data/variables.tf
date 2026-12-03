@@ -456,6 +456,12 @@ variable "ses_existing" {
   }
 }
 
+variable "cognito_invite_url" {
+  description = "Console URL for the invitation e-mail Cognito sends itself. Set by the installer only when the install has NO SES identity (the console then invites through Cognito, INVITATION_DELIVERY=cognito); empty keeps the pool's invitation template as it was."
+  type        = string
+  default     = ""
+}
+
 variable "cognito_use_ses" {
   description = "Cognito sends invitation and password-reset mail through the \"main\" SES domain instead of its default sender (50 mails a day). Set by the installer once the SES identity (the installer-created domain or ses_existing) is verified."
   type        = bool

@@ -31,6 +31,10 @@ CUSTOMER_KEY_FILE=""
 NAMESPACE="straiker"
 PROVISION_STRATEGY="min"
 EDGE_TYPE="xalb"
+EDGE_TYPE_EXPLICIT=false
+DNS_MODE=""
+PRIVATE_ZONE_ID=""
+CHECK_DNS=false
 DOMAIN=""
 CERT_ARN=""
 ROUTE53=false
@@ -96,6 +100,20 @@ Options:
                              certificate) in this account (installer phase dns-zone), prints its name servers and the NS record
                              to add in the parent zone, and waits before anything costly is built until `dig` shows it.
                              Never deleted by teardown. --check only reports whether the zone exists and is delegated.
+  --dns-mode public|private  public (default): as above. private: no public endpoint. Route 53 PRIVATE hosted zone + internal ALB
+                             (implies --edge-type alb); needs --domain and --certificate-arn (your own certificate, imported into
+                             ACM, covering straiker. and straiker-ascend. under D); not combinable with --route53.
+                             Zone: --create-zone (a new private zone attached to the cluster's VPC), --private-zone-id (an
+                             existing private zone in this account), or neither (the zone is in another account: the installer
+                             prints the records to add and the VPC-association commands, then checks resolution from a pod).
+                             The mode cannot change after the first run. The gateway is internal. Email uses Cognito's built-in
+                             sender unless you pass --ses-identity-arn/--ses-from (a public domain is needed for --ses-domain).
+  --ca-bundle-file FILE      PEM file with the CA certificate(s) that signed your --certificate-arn certificate. Pods trust only public CAs
+                             by default; one that calls the console's own https name would fail with "certificate verify failed". The
+                             frontend pod is given this CA on top of the public ones. CA certificates only (a private key is refused).
+  --private-zone-id ID       with --dns-mode private: an existing private hosted zone in this account named like --domain
+  --check-dns                after a --dns-mode private install: print what is left for the owner of the DNS zone and test, from
+                             a pod, that the console names resolve. Changes nothing. Needs --region and --cluster-name.
   --certificate-arn ARN      without --route53: your ACM certificate (this region) covering the console hosts; the
                              api.D certificate is still requested by the installer (it prints the DNS records to add)
   --products LIST            default: ascend,defend
@@ -162,7 +180,10 @@ while [[ $# -gt 0 ]]; do
     --expect-account) EXPECT_ACCOUNT="${2:-}"; shift 2 ;;
     --namespace) NAMESPACE="${2:-}"; shift 2 ;;
     --provision-strategy) PROVISION_STRATEGY="${2:-}"; shift 2 ;;
-    --edge-type) EDGE_TYPE="${2:-}"; shift 2 ;;
+    --edge-type) EDGE_TYPE="${2:-}"; EDGE_TYPE_EXPLICIT=true; shift 2 ;;
+    --dns-mode) DNS_MODE="${2:-}"; shift 2 ;;
+    --private-zone-id) PRIVATE_ZONE_ID="${2:-}"; shift 2 ;;
+    --check-dns) CHECK_DNS=true; shift ;;
     --domain) DOMAIN="${2:-}"; shift 2 ;;
     --route53) ROUTE53=true; shift ;;
     --create-zone) CREATE_ZONE=true; shift ;;
@@ -190,7 +211,7 @@ while [[ $# -gt 0 ]]; do
     --cognito-lambda-zip) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --ses-domain | --ses-route53-zone-id | --ses-identity-arn | --ses-from | --ses-configuration-set | --sso-name | --sso-domains \
       | --sso-client-id | --sso-oidc-issuer | --sso-oidc-client-id | --sso-saml-metadata-url | --sso-saml-metadata-file | --sso-email-claim \
-      | --sso-apple-team-id | --sso-apple-key-id | --sso-apple-private-key-file) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
+      | --sso-apple-team-id | --sso-apple-key-id | --sso-apple-private-key-file | --ca-bundle-file) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --sso-type) SSO_TYPE="${2:-}"; EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --gpu-capacity-reservation) GPU_CAPACITY_RESERVATION="${2:-}"; shift 2 ;;
     --defend-engine) DEFEND_ENGINE="${2:-}"; shift 2 ;;
@@ -214,6 +235,8 @@ done
 installer_base_args() {
   local a=(--aws-region "${REGION}" --cluster-name "${CLUSTER_NAME}" --namespace "${NAMESPACE}")
   [[ -n "${PROFILE}" ]] && a+=(--aws-profile "${PROFILE}")
+  # --status and --check-dns reach the installer through here: without the prefix they would look for the images under the default one.
+  [[ -n "${TF_PREFIX}" ]] && a+=(--tf-prefix "${TF_PREFIX}")
   printf '%s\n' "${a[@]}"
 }
 
@@ -224,17 +247,35 @@ if [[ "${STATUS_ONLY}" == true ]]; then
   exec "${INSTALLER}" "${args[@]}" --status
 fi
 
+if [[ "${CHECK_DNS}" == true ]]; then
+  [[ -n "${REGION}" && -n "${CLUSTER_NAME}" ]] || die "--check-dns needs --region and --cluster-name"
+  args=()
+  while IFS= read -r l; do args+=("$l"); done < <(installer_base_args)
+  exec "${INSTALLER}" "${args[@]}" --check-dns
+fi
+
 [[ -n "${CLUSTER_NAME}" ]] || die "--cluster-name is required (see --help)"
 [[ -n "${REGION}" ]] || die "--region is required"
 [[ "${CLUSTER_NAME}" =~ ^[a-z]([a-z0-9-]{0,22}[a-z0-9])?$ ]] || die "--cluster-name '${CLUSTER_NAME}' is not usable: the data tier names S3 buckets, the Cognito domain, OpenSearch, Aurora and ElastiCache after it, which allow only lowercase letters, digits and hyphens (start with a letter, no trailing hyphen, at most 24 characters)"
+[[ ! "${CLUSTER_NAME}" =~ (aws|amazon|cognito) ]] || die "--cluster-name '${CLUSTER_NAME}' is not usable: it names the Cognito sign-in domain, which may not contain 'aws', 'amazon' or 'cognito'"
 [[ -n "${CUSTOMER_NAME}" ]] || die "--customer-name is required"
 [[ "${PROVISION_STRATEGY}" =~ ^(min|ha|max)$ ]] || die "--provision-strategy must be min, ha or max"
+[[ -z "${DNS_MODE}" || "${DNS_MODE}" =~ ^(public|private)$ ]] || die "--dns-mode must be public or private"
+if [[ "${DNS_MODE}" == "private" ]]; then
+  if [[ "${EDGE_TYPE_EXPLICIT}" == true && "${EDGE_TYPE}" != "alb" ]]; then die "--dns-mode private needs --edge-type alb (an internal load balancer), not ${EDGE_TYPE}"; fi
+  EDGE_TYPE="alb"
+  [[ "${ROUTE53}" != true ]] || die "--route53 cannot be used with --dns-mode private: it requests a public certificate, and a public CA cannot validate a private name. Import your own certificate and pass --certificate-arn"
+  [[ -n "${CERT_ARN}" ]] || die "--dns-mode private needs --certificate-arn: your own ACM certificate (this region) covering straiker., straiker-ascend. and api. under --domain"
+  [[ "${CREATE_ZONE}" != true || -z "${PRIVATE_ZONE_ID}" ]] || die "--create-zone and --private-zone-id are alternatives (a new private zone, or an existing one): pass only one"
+elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then
+  die "--private-zone-id only applies with --dns-mode private"
+fi
 if [[ "${EDGE_TYPE}" == "xalb" || "${EDGE_TYPE}" == "alb" ]]; then
   [[ -n "${DOMAIN}" ]] || die "--edge-type ${EDGE_TYPE} needs --domain (or pick another --edge-type)"
   [[ "${ROUTE53}" == true || -n "${CERT_ARN}" ]] || die "--edge-type ${EDGE_TYPE} needs --route53 (zone in this account) or --certificate-arn"
 fi
 if [[ "${CREATE_ZONE}" == true ]]; then
-  [[ "${ROUTE53}" == true ]] || die "--create-zone needs --route53 (the zone is created in this account)"
+  [[ "${ROUTE53}" == true || "${DNS_MODE}" == "private" ]] || die "--create-zone needs --route53 (the zone is created in this account)"
   [[ "${DOMAIN}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || die "--create-zone needs --domain as a lowercase DNS name, e.g. onprem.example.com"
 fi
 [[ "${TIMEOUT_MINUTES}" =~ ^[0-9]+$ && "${POLL_SECONDS}" =~ ^[0-9]+$ ]] || die "--timeout-minutes and --poll-seconds must be numbers"
@@ -346,7 +387,10 @@ report_plan() {
   packed_itype="${packed_itype%%,*}" # a list: the first (largest) type is the basis
   packed_summary="$(gpu_plan_packed_summary "${packed_itype}")"
   local zone_line=""
-  if [[ "${CREATE_ZONE}" == true ]]; then
+  if [[ "${CREATE_ZONE}" == true && "${DNS_MODE}" == "private" ]]; then
+    zone_line="  DNS zone ....... ${DOMAIN}: a private Route 53 zone created by Terraform and attached to the cluster's VPC (internal ALB, no public endpoint)
+"
+  elif [[ "${CREATE_ZONE}" == true ]]; then
     zone_line="  DNS zone ....... ${DOMAIN}: created by Terraform (phase dns-zone, state in the install bucket), then you add one NS record in the parent zone and confirm
 "
   fi
@@ -422,7 +466,7 @@ report_domain_zone() {
     0) log "zone ${DOMAIN}: not found in account ${ACCOUNT_ID}; the install's dns-zone phase will create it with Terraform" ;;
     1)
       zone="${ids##*/}"
-      want="$(zone_name_servers "${zone}")"
+      want="$(zone_name_servers "${zone}" || true)"
       if zone_delegated "${want}"; then
         log "zone ${DOMAIN} (${zone}): exists and is delegated"
       else
@@ -451,7 +495,7 @@ case "${SSO_TYPE}" in
 esac
 
 if [[ "${CHECK_ONLY}" == true ]]; then
-  [[ "${CREATE_ZONE}" == true ]] && report_domain_zone
+  [[ "${CREATE_ZONE}" == true && "${DNS_MODE}" != "private" ]] && report_domain_zone
   log "pre-flight OK"
   exit 0
 fi
@@ -501,6 +545,8 @@ if [[ -n "${DOMAIN}" ]]; then
   [[ "${EDGE_TYPE}" == "xalb" ]] && run_args+=(--gateway-domain "api.${DOMAIN}")
 fi
 [[ "${CREATE_ZONE}" == true ]] && run_args+=(--create-zone)
+[[ -n "${DNS_MODE}" ]] && run_args+=(--dns-mode "${DNS_MODE}")
+[[ -n "${PRIVATE_ZONE_ID}" ]] && run_args+=(--private-zone-id "${PRIVATE_ZONE_ID}")
 if [[ "${ROUTE53}" == true ]]; then
   [[ "${EDGE_TYPE}" == "xalb" ]] && run_args+=(--xalb-route53)
   [[ "${EDGE_TYPE}" == "alb" ]] && run_args+=(--alb-route53)
@@ -532,7 +578,7 @@ while true; do
   elif [[ ${pass} -eq 1 ]]; then
     "${INSTALLER}" "${run_args[@]}" || die "installer exited with an error (see above). Fix it and re-run this command to resume."
   else
-    "${INSTALLER}" "${resume_args[@]}" || die "installer exited with an error (see above). Fix it and re-run this command to resume."
+    STRAIKER_RESUME_PASS=1 "${INSTALLER}" "${resume_args[@]}" || die "installer exited with an error (see above). Fix it and re-run this command to resume."
   fi
 
   summary="$(state_summary)"

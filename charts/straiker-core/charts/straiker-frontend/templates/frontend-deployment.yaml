@@ -15,6 +15,10 @@ spec:
       app: straiker-frontend
   template:
     metadata:
+      {{- if .Values.frontend.customCa.pem }}
+      annotations:
+        checksum/customer-ca: {{ .Values.frontend.customCa.pem | sha256sum }}
+      {{- end }}
       labels:
         app: straiker-frontend
     spec:
@@ -54,7 +58,7 @@ spec:
             - secretRef:
                 name: {{ include "frontend.secretName" . }}
                 optional: true
-          {{- if .Values.frontend.db.rdsCaBundle }}
+          {{- if or .Values.frontend.db.rdsCaBundle .Values.frontend.customCa.pem }}
           volumeMounts:
             - name: rds-ca
               mountPath: /etc/straiker/rds-ca
@@ -72,6 +76,11 @@ spec:
             # From address of the invitation and notification emails (must be an identity SES can send from).
             - name: SES_SOURCE_EMAIL
               value: {{ .Values.frontend.email.sourceEmail | quote }}
+            {{- end }}
+            {{- if eq .Values.frontend.email.invitationDelivery "cognito" }}
+            # No SES: Cognito sends the invitation (the app creates the user without suppressing Cognito's email).
+            - name: INVITATION_DELIVERY
+              value: "cognito"
             {{- end }}
             {{- if .Values.frontend.cognito.userPoolId }}
             # Console user management (invite, SSO providers) calls Cognito admin APIs on this pool.
@@ -172,7 +181,13 @@ spec:
               value: {{ .Values.dex.staticClient.secret | quote }}
             # Certificate verification is never disabled: Aurora's CA comes from the bundled RDS CA file (below),
             # the bundled Dex is called over in-cluster HTTP, and managed OpenSearch uses a publicly trusted certificate.
-            {{- if .Values.frontend.db.rdsCaBundle }}
+            # NODE_EXTRA_CA_CERTS adds to Node's built-in CAs (the public ones stay trusted) but takes ONE file: with a
+            # customer CA (private DNS, own certificate: the load balancer's certificate is signed by a CA no pod trusts by
+            # default) the file is the RDS bundle and the customer CA together.
+            {{- if .Values.frontend.customCa.pem }}
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/straiker/rds-ca/extra-ca-bundle.pem
+            {{- else if .Values.frontend.db.rdsCaBundle }}
             - name: NODE_EXTRA_CA_CERTS
               value: /etc/straiker/rds-ca/rds-global-bundle.pem
             {{- end }}
@@ -255,7 +270,7 @@ spec:
                   name: {{ .Values.frontend.internalApiKey.secretName | default (include "frontend.secretName" .) }}
                   key: {{ .Values.frontend.internalApiKey.secretKey }}
             {{- end }}
-      {{- if .Values.frontend.db.rdsCaBundle }}
+      {{- if or .Values.frontend.db.rdsCaBundle .Values.frontend.customCa.pem }}
       volumes:
         - name: rds-ca
           configMap:

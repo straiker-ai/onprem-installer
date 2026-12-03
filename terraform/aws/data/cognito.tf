@@ -31,6 +31,18 @@ resource "aws_cognito_user_pool" "this" {
 
   admin_create_user_config {
     allow_admin_create_user_only = true
+
+    # Only without SES: the console then lets Cognito send the invitation, so its text carries the console link.
+    # {username} and {####} (the temporary password) are required by Cognito; a user who signs in through the
+    # company's single sign-on has no use for the password and can ignore that line.
+    dynamic "invite_message_template" {
+      for_each = var.cognito_invite_url != "" ? [1] : []
+      content {
+        email_subject = "Welcome to Straiker!"
+        email_message = "<p>You have been invited to Straiker.</p><p>Open <a href=\"${var.cognito_invite_url}\">${var.cognito_invite_url}</a> and sign in. If you sign in with a password, your username is {username} and your temporary password is {####}; you will be asked to choose a new one. If your company uses single sign-on, choose that option instead.</p>"
+        sms_message   = "Your Straiker username is {username} and your temporary password is {####}. ${var.cognito_invite_url}"
+      }
+    }
   }
 
   dynamic "software_token_mfa_configuration" {

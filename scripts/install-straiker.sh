@@ -594,6 +594,18 @@ XALB_ROUTE53_AUTOMATION="${XALB_ROUTE53_AUTOMATION:-}"
 # dns-zone) creates the public Route53 zone of --custom-domain and the API gateway's ACM certificate with its validation record. The NS
 # record in the parent zone stays manual: the phase prints it and waits until DNS shows it. Remembered; never destroyed by teardown.
 CREATE_ZONE="${CREATE_ZONE:-}"
+# --dns-mode public|private. public (default, and what every existing install is): the console is reached through the public DNS
+# of --custom-domain, as before. private: Route 53 PRIVATE hosted zone + internal load balancer, no public endpoint. It implies
+# --edge-type alb, a customer-supplied --alb-certificate-arn (a public CA cannot validate a private name), and an internal
+# gateway. The zone is one of: created here (--create-zone, attached to the cluster's VPC), an existing one in this account
+# (--private-zone-id, associated with the cluster's VPC), or neither (the zone is in another account: the installer prints the
+# records and the association commands for its owner). Remembered; first-run-only like the edge type.
+DNS_MODE="${DNS_MODE:-}"
+PRIVATE_ZONE_ID="${PRIVATE_ZONE_ID:-}"
+# --ca-bundle-file FILE: the customer's own CA certificate(s), PEM. With --dns-mode private and the customer's own certificate on the load
+# balancer, no pod trusts the certificate's CA by default; a pod that calls the console's own https name would fail with "certificate verify
+# failed". The frontend pod is given this CA (charts/straiker-frontend customCa) in addition to the public CAs. Remembered in the install state.
+CA_BUNDLE_FILE="${CA_BUNDLE_FILE:-}"
 # Optional, only used when EDGE_TYPE=alb — charts/straiker-edge's
 # alb.subnets. Comma-separated subnet IDs; blank means rely on the AWS Load
 # Balancer Controller's subnet auto-discovery
@@ -615,6 +627,7 @@ INTERNAL_LB_SOURCE_RANGES="${INTERNAL_LB_SOURCE_RANGES:-}"
 BIFROST_SERVICE_ACCOUNT="straiker-bifrost"
 
 TF_PREFIX="s6r-onprem"
+TF_PREFIX_EXPLICIT=false
 CLUSTER_NAME=""
 INSTALL_EKS=false
 INSTALL_EKS_EXPLICIT=false
@@ -644,6 +657,8 @@ FORCE_RERUN=false
 # One-off action, not part of the normal phase pipeline — see
 # update_alb_certificate()'s own comment.
 UPDATE_ALB_CERTIFICATE=false
+# --check-dns: print the DNS records still to add and test, from a pod, that the console names resolve (--dns-mode private installs).
+CHECK_DNS=false
 ALB_CERT_FILE="${ALB_CERT_FILE:-}"
 ALB_KEY_FILE="${ALB_KEY_FILE:-}"
 ALB_CHAIN_FILE="${ALB_CHAIN_FILE:-}"
@@ -984,6 +999,8 @@ Options:
                                    private, encrypted S3 bucket <cluster>-<account>-cloudtrail (365-day expiry). Skip it when the account or
                                    AWS Organization already has a trail: a second trail is billed. --cloudtrail-multi-region records every
                                    region. Remembered. Empty the bucket before an --destroy-eks teardown (audit logs are kept).
+  --no-gpu-zone-fallback           Do not let Karpenter use the cluster's other private zones when AWS has no GPU capacity in the first one
+                                   (default: after 5 minutes of capacity failures their private subnets are tagged karpenter.sh/discovery).
   --skip-capacity-probe            Skip the pre-build GPU zone probe (a brief real launch of the fleet's GPU instances in a temporary
                                    VPC, one zone at a time, to start the cluster in a zone that has capacity). Needs
                                    ec2:RunInstances/TerminateInstances. It never blocks: with no capacity anywhere the install
@@ -1042,7 +1059,24 @@ Options:
                                    name servers and the NS record to add in the parent zone (a manual step: another account,
                                    Cloudflare or a registrar), then waits before any cost until `dig +short NS <domain>` returns
                                    them. Remembered. The zone is never deleted by the teardown.
-  --xalb-route53                  Only used with --edge-type xalb. Opt-in convenience for the
+                                   With --dns-mode private it creates a PRIVATE zone attached to the cluster's VPC instead.
+  --dns-mode <public|private>     public (default): public DNS, as before. private: no public endpoint. Route 53 private hosted
+                                   zone + internal ALB; implies --edge-type alb, needs --alb-certificate-arn (your own certificate,
+                                   imported into ACM, covering the console hosts) and makes the gateway internal. Not combinable
+                                   with --alb-route53/--xalb-route53. Zone: --create-zone (new private zone, this VPC) or
+                                   --private-zone-id (existing, this account); with neither, the zone is elsewhere and the installer
+                                   prints the records to add and, for a zone in another account, the VPC-association commands.
+                                   Remembered; cannot change after the first run.
+  --ca-bundle-file <file>         PEM file with the CA certificate(s) that signed your load balancer certificate (the customer's own CA).
+                                   Pods trust only public CAs by default, so one that calls the console's own https name would fail with
+                                   "certificate verify failed". The frontend pod is given this CA on top of the public ones. Public CA
+                                   certificates only: a file holding a private key is refused. Remembered; re-pass it to replace it.
+  --check-dns                     With --dns-mode private, after the install: print what is left for the owner of the DNS zone
+                                   (records, VPC association) and test from a pod that the console names resolve. Changes nothing.
+  --private-zone-id <id>          With --dns-mode private: an existing private hosted zone IN THIS ACCOUNT whose name is the
+                                   --custom-domain; the cluster's VPC is associated with it and ExternalDNS writes the records.
+                                   Never modified or deleted otherwise (teardown removes only the association).
+  --xalb-route53                 Only used with --edge-type xalb. Opt-in convenience for the
                                    common case where the domain's Route53 zone is in this same
                                    AWS account: auto-issues+DNS-validates a real ACM
                                    certificate (--alb-certificate-arn no longer needed) and
@@ -1203,6 +1237,11 @@ validate_cluster_name() {
   [[ "${DATA_LAYER}" == "true" && -n "${CLUSTER_NAME}" ]] || return 0
   if [[ ! "${CLUSTER_NAME}" =~ ^[a-z]([a-z0-9-]{0,22}[a-z0-9])?$ ]]; then
     echo "ERROR: --cluster-name '${CLUSTER_NAME}' cannot be used with --data-layer: the data tier names S3 buckets, the Cognito domain, OpenSearch, Aurora and ElastiCache after it, which allow only lowercase letters, digits and hyphens (start with a letter, no trailing hyphen, at most 24 characters). Example: '$(printf '%s' "${CLUSTER_NAME}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n-' '-' | cut -c1-24)'." >&2
+    exit 1
+  fi
+  # It also names the Cognito sign-in domain (straiker-<cluster>), where AWS refuses these words.
+  if [[ "${CLUSTER_NAME}" =~ (aws|amazon|cognito) ]]; then
+    echo "ERROR: --cluster-name '${CLUSTER_NAME}' cannot be used with --data-layer: it names the Cognito sign-in domain, which may not contain 'aws', 'amazon' or 'cognito'." >&2
     exit 1
   fi
 }
@@ -1821,6 +1860,10 @@ parse_args() {
         UPDATE_ALB_CERTIFICATE=true
         shift
         ;;
+      --check-dns)
+        CHECK_DNS=true
+        shift
+        ;;
       --alb-cert-file)
         ALB_CERT_FILE=${2:-}
         shift 2
@@ -1933,6 +1976,7 @@ parse_args() {
         ;;
       --tf-prefix)
         TF_PREFIX=${2:-}
+        TF_PREFIX_EXPLICIT=true
         shift 2
         ;;
       --cluster-name)
@@ -2173,6 +2217,10 @@ parse_args() {
         SKIP_CAPACITY_PROBE=true
         shift
         ;;
+      --no-gpu-zone-fallback)
+        GPU_ZONE_FALLBACK=false
+        shift
+        ;;
       --production-sizing)
         PRODUCTION_SIZING=true
         shift
@@ -2250,6 +2298,22 @@ parse_args() {
         CREATE_ZONE=true
         shift
         ;;
+      --dns-mode)
+        DNS_MODE=${2:-}
+        if [[ "${DNS_MODE}" != "public" && "${DNS_MODE}" != "private" ]]; then
+          echo "ERROR: --dns-mode must be 'public' or 'private' (got '${DNS_MODE}')." >&2
+          exit 1
+        fi
+        shift 2
+        ;;
+      --private-zone-id)
+        PRIVATE_ZONE_ID=${2:-}
+        shift 2
+        ;;
+      --ca-bundle-file)
+        CA_BUNDLE_FILE=${2:-}
+        shift 2
+        ;;
       --alb-certificate-arn)
         ALB_CERTIFICATE_ARN=${2:-}
         shift 2
@@ -2298,14 +2362,38 @@ parse_args() {
     esac
   done
 
-  # Bring-your-own-VPC: --vpc-id/--private-subnet-ids/--public-subnet-ids
-  # must be given together or not at all — a partial set almost certainly
-  # means a typo'd/forgotten flag, not a deliberate half-BYO configuration.
+  # Bring-your-own-VPC: --vpc-id and --private-subnet-ids must be given together or not at all — a partial set almost
+  # certainly means a typo'd/forgotten flag, not a deliberate half-BYO configuration. --public-subnet-ids is optional: leave
+  # it out for a VPC with private subnets only (internal load balancers need no public subnet).
   if [[ -n "${VPC_ID}" || -n "${PRIVATE_SUBNET_IDS}" || -n "${PUBLIC_SUBNET_IDS}" ]]; then
-    if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" || -z "${PUBLIC_SUBNET_IDS}" ]]; then
-      echo "ERROR: --vpc-id, --private-subnet-ids, and --public-subnet-ids must all be given together, or not at all." >&2
+    if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" ]]; then
+      echo "ERROR: --vpc-id and --private-subnet-ids must be given together (--public-subnet-ids is optional), or none of them." >&2
       exit 1
     fi
+  fi
+
+  # --dns-mode private: the options that only make sense together. Checked here, before anything is built.
+  if [[ "${DNS_MODE}" == "private" ]]; then
+    if [[ -n "${EDGE_TYPE}" && "${EDGE_TYPE}" != "alb" ]]; then
+      echo "ERROR: --dns-mode private needs --edge-type alb (an internal load balancer), not '${EDGE_TYPE}'." >&2
+      exit 1
+    fi
+    EDGE_TYPE="alb"
+    if [[ "${ALB_ROUTE53_AUTOMATION}" == "true" || "${XALB_ROUTE53_AUTOMATION}" == "true" ]]; then
+      echo "ERROR: --alb-route53/--xalb-route53 cannot be used with --dns-mode private: they request a public ACM certificate, and a public CA cannot validate a private name. Import your own certificate and pass --alb-certificate-arn." >&2
+      exit 1
+    fi
+    if [[ -n "${CREATE_ZONE}" && -n "${PRIVATE_ZONE_ID}" ]]; then
+      echo "ERROR: --create-zone and --private-zone-id are alternatives (a new private zone, or an existing one): pass only one." >&2
+      exit 1
+    fi
+    if [[ -n "${GATEWAY_EXPOSURE}" && "${GATEWAY_EXPOSURE}" == "public" ]]; then
+      echo "ERROR: --dns-mode private has no public endpoint: use --gateway-exposure internal (the default in this mode) or none." >&2
+      exit 1
+    fi
+  elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then
+    echo "ERROR: --private-zone-id only applies with --dns-mode private." >&2
+    exit 1
   fi
 
   # --vpc-cidr: the range of the NEW VPC. A private IPv4 /16 (or /17): the installer cuts /24 (/25) subnets out of it.
@@ -2403,6 +2491,52 @@ sync_terraform_workdir() {
   mkdir -p "${dest}"
   cp -f "${src}"/*.tf "${dest}/"
   cp -f "${src}"/*.json "${dest}/" 2>/dev/null || true
+}
+
+# ---- One Terraform state per cluster ----
+# The state bucket is named by --tf-prefix, region and account, and its keys are fixed: a second cluster with the same prefix in the
+# same account and region would read the first one's state, and its apply would replace that cluster's resources. The owner is
+# read from the state itself (the EKS state's cluster_name output, else the data tier's "project" tag); a state with no resources
+# left (destroyed) has no owner.
+tf_state_owner() {
+  local bucket=$1 key owner
+  for key in ${2:-s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate}; do
+    owner="$(aws s3 cp "s3://${bucket}/${key}" - 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+res = [r for r in d.get("resources", []) if r.get("mode") == "managed" and r.get("instances")]
+if not res:
+    sys.exit(0)
+o = ((d.get("outputs") or {}).get("cluster_name") or {}).get("value")
+if o:
+    print(o); sys.exit(0)
+for r in res:
+    for i in r["instances"]:
+        a = i.get("attributes") or {}
+        t = a.get("tags_all") or a.get("tags") or {}
+        if isinstance(t, dict) and t.get("project"):
+            print(t["project"]); sys.exit(0)
+' 2>/dev/null || true)"
+    if [[ -n "${owner}" ]]; then printf '%s' "${owner}"; return 0; fi
+  done
+}
+
+# Blocks the phase when the state bucket already holds another cluster.
+tf_state_guard() {
+  local bucket=$1 owner
+  [[ -n "${bucket}" ]] || return 0
+  local key
+  for key in s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate s6r-onprem/edge.tfstate s6r-onprem/observability.tfstate; do
+    owner="$(tf_state_owner "${bucket}" "${key}")"
+    [[ -z "${owner}" || "${owner}" == "${CLUSTER_NAME}" ]] || break
+  done
+  if [[ -n "${owner}" && "${owner}" != "${CLUSTER_NAME}" ]]; then
+    mark_phase_blocked "The Terraform state bucket ${bucket} already holds cluster '${owner}' (same --tf-prefix '${TF_PREFIX}', account and region). Using it for '${CLUSTER_NAME}' would make Terraform replace that cluster's resources. Give this install its own --tf-prefix (for example --tf-prefix ${CLUSTER_NAME}) and start it with a new state file."
+    return 1
+  fi
 }
 
 write_eks_backend_config() {
@@ -2749,7 +2883,8 @@ write_eks_tfvars() {
   if [[ -n "${VPC_ID}" ]]; then
     local priv_json pub_json
     priv_json="$(echo "${PRIVATE_SUBNET_IDS}" | sed 's/,/", "/g; s/^/["/; s/$/"]/')"
-    pub_json="$(echo "${PUBLIC_SUBNET_IDS}" | sed 's/,/", "/g; s/^/["/; s/$/"]/')"
+    pub_json="[]"
+    [[ -n "${PUBLIC_SUBNET_IDS}" ]] && pub_json="$(echo "${PUBLIC_SUBNET_IDS}" | sed 's/,/", "/g; s/^/["/; s/$/"]/')"
     cat > "${EKS_DIR}/terraform.auto.tfvars" <<EOF
 # Generated by scripts/install-straiker.sh — safe to delete between runs.
 region             = "${AWS_REGION}"
@@ -2773,8 +2908,13 @@ EOF
   local az_count=2
   [[ "${PROVISION_STRATEGY}" == "max" ]] && az_count=3
 
-  local azs az_json az1
-  if ! azs="$(resolve_availability_zones "${az_count}")"; then
+  local azs az_json az1 saved_azs
+  # The cluster already exists: keep its zones (recomputing them, e.g. after adding a GPU reservation in another zone, would
+  # replace its subnets and node group).
+  saved_azs="$(get_metadata "availability_zones" | tr ',' ' ' | xargs)"
+  if [[ -n "${saved_azs}" ]] && aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+    azs="${saved_azs}"
+  elif ! azs="$(resolve_availability_zones "${az_count}")"; then
     mark_phase_blocked "$(resolve_availability_zones "${az_count}" 2>&1 >/dev/null)"
     return
   fi
@@ -2868,7 +3008,7 @@ ensure_k8s_ready_for_charts() {
   # kubectl to the wrong cluster. On EKS, point the context at THIS install's cluster first (the cluster is always named by --cluster-name).
   if [[ "${CLOUD_PROVIDER:-aws}" != "gke" && -n "${CLUSTER_NAME:-}" ]] && command -v aws >/dev/null 2>&1; then
     local cur_ctx; cur_ctx="$(kubectl config current-context 2>/dev/null || true)"
-    if [[ "${cur_ctx}" != *"cluster/${CLUSTER_NAME}" && "${cur_ctx}" != "${CLUSTER_NAME}" ]]; then
+    if [[ "${cur_ctx}" != *":eks:${AWS_REGION}:"*":cluster/${CLUSTER_NAME}" && "${cur_ctx}" != "${CLUSTER_NAME}" ]]; then
       if aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
         log "kubectl context is '${cur_ctx:-none}', not cluster ${CLUSTER_NAME}: switching it."
         aws eks update-kubeconfig --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null
@@ -3067,8 +3207,21 @@ phase_eks_cluster() {
     local byo_priv_ids byo_pub_ids
     IFS=',' read -r -a byo_priv_ids <<< "${PRIVATE_SUBNET_IDS}"
     IFS=',' read -r -a byo_pub_ids <<< "${PUBLIC_SUBNET_IDS}"
-    if ! aws ec2 describe-subnets --subnet-ids "${byo_priv_ids[@]}" "${byo_pub_ids[@]}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+    if ! aws ec2 describe-subnets --subnet-ids "${byo_priv_ids[@]}" ${byo_pub_ids[@]+"${byo_pub_ids[@]}"} --region "${AWS_REGION}" >/dev/null 2>&1; then
       mark_phase_blocked "Could not describe one or more of the supplied subnet IDs in ${AWS_REGION} — either an ID is wrong, or your AWS credentials lack ec2:DescribeSubnets."
+      return
+    fi
+    local byo_info byo_other_vpc byo_az_count
+    byo_info="$(aws ec2 describe-subnets --subnet-ids "${byo_priv_ids[@]}" ${byo_pub_ids[@]+"${byo_pub_ids[@]}"} --region "${AWS_REGION}" \
+      --query 'Subnets[].[SubnetId,VpcId,AvailabilityZone]' --output text 2>/dev/null || true)"
+    byo_other_vpc="$(awk -v v="${VPC_ID}" '$2 != v {print $1}' <<<"${byo_info}" | xargs)"
+    if [[ -n "${byo_other_vpc}" ]]; then
+      mark_phase_blocked "Subnet(s) ${byo_other_vpc} are not in VPC ${VPC_ID}. Pass subnets of that VPC only."
+      return
+    fi
+    byo_az_count="$(for id in "${byo_priv_ids[@]}"; do awk -v i="${id}" '$1 == i {print $3}' <<<"${byo_info}"; done | sort -u | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ -n "${byo_info}" && "${byo_az_count}" -lt 2 ]]; then
+      mark_phase_blocked "The private subnets (${PRIVATE_SUBNET_IDS}) are all in one Availability Zone; EKS needs subnets in at least two. Add a private subnet in another zone."
       return
     fi
     if ! aws ec2 create-tags --resources "${byo_priv_ids[0]}" --tags Key=straiker-byo-vpc-preflight,Value=ok --region "${AWS_REGION}" >/dev/null 2>&1; then
@@ -3109,6 +3262,7 @@ Fix the route in your VPC, then re-run. For the full set of destinations to allo
     return
   fi
 
+  tf_state_guard "${bucket_name}" || return 0
   write_eks_backend_config "${bucket_name}"
   write_eks_tfvars
   if [[ "${INSTALL_BLOCKED}" == true ]]; then
@@ -3262,6 +3416,7 @@ phase_karpenter() {
 
   require_command helm
   require_command kubectl
+  ensure_k8s_ready_for_charts || return 0 # blocked: it says why
 
   local cluster_name queue_name
   cluster_name="$(get_metadata "cluster_name")"
@@ -3290,6 +3445,7 @@ phase_karpenter() {
       return
     fi
 
+    tf_state_guard "${bucket_name}" || return 0
     write_eks_backend_config "${bucket_name}"
     tofu_init "${EKS_DIR}" -upgrade -input=false -migrate-state -force-copy
 
@@ -3409,6 +3565,9 @@ phase_karpenter_gke() {
 # and unclear compared to catching it here.
 phase_k8s_preflight() {
   require_command kubectl
+  if [[ "${CLOUD_PROVIDER:-aws}" != "gke" && "${INSTALL_EKS}" == true ]]; then
+    ensure_k8s_ready_for_charts || return 0 # points kubectl at this install's cluster; blocked: it says why
+  fi
 
   if ! kubectl cluster-info >/dev/null 2>&1; then
     # See ensure_k8s_ready_for_charts's comment: EKS/GKE auth shells out to
@@ -3550,6 +3709,7 @@ phase_aws_artifacts() {
     return
   fi
 
+  tf_state_guard "${bucket_name}" || return 0
   write_artifacts_backend_config "${bucket_name}"
 
   tofu_init "${ARTIFACTS_DIR}" -upgrade -input=false -migrate-state -force-copy
@@ -3579,6 +3739,59 @@ phase_aws_artifacts() {
 
 # AWS-managed data tier (opt-in via --data-layer). Runs after aws-artifacts:
 # needs the cluster (Pod Identity associations) and the bootstrap bucket.
+# The data tier's subnets, as a JSON list. Recorded at the first aws-data run and kept. An install made before it was recorded
+# keeps the subnets its Terraform state already uses. Otherwise this install's own private subnets: the cluster's subnets (an
+# installed cluster only uses private ones: --private-subnet-ids, or the installer VPC's), or with your own cluster its private
+# ones. Before, every subnet of the VPC tagged kubernetes.io/role/internal-elb was taken, which in a shared VPC includes other
+# teams' subnets.
+resolve_data_subnets() {
+  local bucket=$1 ids cluster_subnets
+  ids="$(get_metadata "data_subnet_ids")"
+  if [[ -n "${ids}" ]]; then printf '%s' "${ids}"; return 0; fi
+  # An existing data state must be read: guessing instead could move every data service (and rebuild MSK). Returns 2 when it
+  # exists but cannot be read.
+  local head rc=0
+  head="$(aws s3api head-object --bucket "${bucket}" --key s6r-onprem/data.tfstate 2>&1)" || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    ids="$(aws s3 cp "s3://${bucket}/s6r-onprem/data.tfstate" - 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+ids = sorted({i.get("index_key") for r in d.get("resources", [])
+              if r.get("mode") == "data" and r.get("type") == "aws_subnet" and r.get("name") == "private"
+              for i in r.get("instances", []) if i.get("index_key")})
+if ids:
+    print(json.dumps(ids))
+elif not any(r.get("mode") == "managed" and r.get("instances") for r in d.get("resources", [])):
+    print("EMPTY")
+' 2>/dev/null || true)"
+    [[ -n "${ids}" ]] || return 2
+    if [[ "${ids}" != "EMPTY" ]]; then printf '%s' "${ids}"; return 0; fi
+  elif [[ "${head}" != *"404"* && "${head}" != *"Not Found"* && "${head}" != *NoSuchKey* ]]; then
+    return 2
+  fi
+  # Your own VPC: exactly the private subnets you gave.
+  if [[ "${INSTALL_EKS}" == true && -n "$(get_metadata "private_subnet_ids")" ]]; then
+    get_metadata "private_subnet_ids" | python3 -c 'import json, sys; print(json.dumps([x for x in sys.stdin.read().strip().split(",") if x]))'
+    return 0
+  fi
+  cluster_subnets="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" \
+    --query 'cluster.resourcesVpcConfig.subnetIds' --output text 2>/dev/null | tr -s '[:space:]' ' ' | xargs)"
+  [[ -n "${cluster_subnets}" ]] || return 0
+  if [[ "${INSTALL_EKS}" != true ]]; then
+    # Your own cluster may also list public subnets: keep the private ones (tagged internal-elb, else no public IPs on launch).
+    local priv
+    priv="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids ${cluster_subnets} \
+      --filters "Name=tag:kubernetes.io/role/internal-elb,Values=1" --query 'Subnets[].SubnetId' --output text 2>/dev/null | xargs)"
+    [[ -n "${priv}" ]] || priv="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids ${cluster_subnets} \
+      --query 'Subnets[?MapPublicIpOnLaunch==`false`].SubnetId' --output text 2>/dev/null | xargs)"
+    [[ -n "${priv}" ]] && cluster_subnets="${priv}"
+  fi
+  printf '%s' "${cluster_subnets}" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))'
+}
+
 phase_aws_data() {
   if [[ "${DATA_LAYER}" != "true" ]]; then
     log "--data-layer not set — skipping AWS data tier."
@@ -3615,18 +3828,20 @@ phase_aws_data() {
     return
   fi
 
-  # VPC + private subnets come from the live cluster so this works for both our
-  # own VPC and bring-your-own. Private = tagged internal-elb (set by eks-cluster
-  # and required of BYO subnets); fall back to every cluster subnet if untagged.
-  local vpc_id subnet_ids
+  # The data tier's subnets: this install's own (see resolve_data_subnets), never other subnets of a shared VPC.
+  local vpc_id subnet_ids data_bucket
   vpc_id="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" \
     --query 'cluster.resourcesVpcConfig.vpcId' --output text)"
-  subnet_ids="$(aws ec2 describe-subnets --region "${AWS_REGION}" \
-    --filters "Name=vpc-id,Values=${vpc_id}" "Name=tag:kubernetes.io/role/internal-elb,Values=1" \
-    --query 'Subnets[].SubnetId' --output json)"
-  if [[ "${subnet_ids}" == "[]" ]]; then
-    subnet_ids="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" \
-      --query 'cluster.resourcesVpcConfig.subnetIds' --output json)"
+  data_bucket="$(get_metadata "bootstrap_bucket")"
+  [[ -n "${data_bucket}" ]] || data_bucket="$(resolve_bucket_name)"
+  tf_state_guard "${data_bucket}" || return 0
+  if ! subnet_ids="$(resolve_data_subnets "${data_bucket}")"; then
+    mark_phase_blocked "Could not read the data tier's Terraform state (s3://${data_bucket}/s6r-onprem/data.tfstate) to keep the subnets it already uses. Check S3 access, then re-run."
+    return
+  fi
+  if [[ -z "${subnet_ids}" || "${subnet_ids}" == "[]" ]]; then
+    mark_phase_blocked "Could not work out the cluster's private subnets for the data tier (aws eks describe-cluster / ec2 describe-subnets)."
+    return
   fi
 
   # Preflight: MSK/EFS/Aurora need >=2 AZs; Aurora engine version must exist in the region.
@@ -3637,6 +3852,8 @@ phase_aws_data() {
     mark_phase_blocked "The data tier needs private subnets in at least 2 AZs (found ${azs_distinct})."
     return
   fi
+  # Fixed from now on: changing the subnets later would move or rebuild Aurora, OpenSearch, ElastiCache, MSK and EFS.
+  set_metadata "data_subnet_ids" "${subnet_ids}"
   # Default: the newest Aurora PostgreSQL 17.x in this region (the SaaS regions run 17.11). An existing
   # cluster ignores later version changes (minor upgrades are applied by AWS). Set AURORA_ENGINE_VERSION to pin one.
   local aurora_ver="${AURORA_ENGINE_VERSION:-}"
@@ -3652,6 +3869,7 @@ phase_aws_data() {
     return
   fi
 
+  tf_state_guard "${bucket_name}" || return 0
   write_data_backend_config "${bucket_name}"
   resolve_kms_layout
   resolve_aurora_layout
@@ -3837,6 +4055,10 @@ EOF
   if [[ "${cog_role_exists}" == true && "${cog_in_state}" != true ]]; then cog_slr=false; else cog_slr=true; fi
   set_metadata "cognito_create_email_slr" "${cog_slr}"
 
+  # Without SES the console invites through Cognito, whose invitation text needs the console link; with SES nothing changes.
+  local invite_url=""
+  ses_configured || invite_url="$(app_origin)"
+
   # $1 = cognito_use_ses (true once the SES identity is verified).
   # STRAIKER_TF_PLAN_ONLY=true: plan with exactly the same variables, apply nothing (the phase stops after the plan).
   data_apply() {
@@ -3853,6 +4075,7 @@ EOF
       -var="kms_layout=${KMS_LAYOUT}" \
       -var="aurora_clusters=${aurora_clusters_var}" \
       -var="cognito_use_ses=$1" \
+      -var="cognito_invite_url=${invite_url}" \
       -var="cognito_callback_urls=[\"$(app_origin)/login/oidc/callback\"]" \
       -var="aurora={engine_version=\"${aurora_ver}\",parameter_group_family=\"aurora-postgresql${aurora_ver%%.*}\"}"
   }
@@ -5082,7 +5305,8 @@ phase_ingest() {
 # internet without TLS.
 remember_gateway_settings() {
   local mode="${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}"
-  mode="${mode:-public}"
+  # No public endpoint in private DNS mode: the gateway is internal unless told otherwise (public is rejected at flag parsing).
+  if dns_private; then mode="${mode:-internal}"; else mode="${mode:-public}"; fi
   case "${mode}" in internal | public | none) ;; *)
     mark_phase_blocked "--gateway-exposure must be internal, public or none (got '${mode}')."
     return 1
@@ -5095,6 +5319,26 @@ remember_gateway_settings() {
   local source
   source="$(get_metadata "gateway_cert_source")"
   [[ -n "${GATEWAY_CERT_ARN}" ]] && source="own"
+  # Private DNS mode, internal gateway: it is served at api.<domain> with the customer's own certificate (the one on the console's
+  # load balancer, which has to cover that name), TLS ending at its internal NLB. Explicit --gateway-domain / --gateway-cert-arn win.
+  if dns_private && [[ "${mode}" == "internal" ]]; then
+    local base_domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
+    if [[ -z "${domain}" && -n "${base_domain}" ]]; then domain="api.${base_domain}"; fi
+    # Installs made before gateway_cert_follows_alb existed took the console's certificate the same way (no --gateway-cert-arn).
+    if [[ -z "${GATEWAY_CERT_ARN}" && ( -z "${cert}" || "$(get_metadata "gateway_cert_follows_alb")" != "false" ) ]]; then
+      cert="${ALB_CERTIFICATE_ARN:-$(get_metadata "alb_certificate_arn")}"
+      set_metadata "gateway_cert_follows_alb" "true"
+    elif [[ -n "${GATEWAY_CERT_ARN}" ]]; then
+      set_metadata "gateway_cert_follows_alb" "false"
+    fi
+    if [[ -n "${cert}" ]]; then
+      if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
+        mark_phase_blocked "The gateway certificate must be in the cluster's region (${AWS_REGION}): ${cert}"
+        return 1
+      fi
+      source="own"
+    fi
+  fi
   if [[ -n "${domain}" && ! "${domain}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
     mark_phase_blocked "--gateway-domain must be a lower-case host name such as api.customer.com (got '${domain}')."
     return 1
@@ -5442,8 +5686,21 @@ except Exception: pass')
     done
   fi
   # Which controller provisions the gateway's load balancer decides which Service annotations take effect.
-  local gateway_lbc=false
+  local gateway_lbc=false gw_have
   kubectl get deploy aws-load-balancer-controller -n kube-system >/dev/null 2>&1 && gateway_lbc=true
+  if [[ "${service_exposure}" != "none" ]] && ! gateway_via_alb; then
+    # An existing load balancer stays with the controller that made it (its address is what DNS points at), unless the name
+    # follows a new one automatically: then it moves, and the old one is deleted with its Service (never left running unused).
+    gw_have="$(gateway_service_provisioner)"
+    if [[ -n "${gw_have}" && "${gw_have}" != "$([[ "${gateway_lbc}" == true ]] && echo lbc || echo intree)" ]]; then
+      if gateway_dns_automated; then
+        gateway_release_old_lb "$([[ "${gateway_lbc}" == true ]] && echo lbc || echo intree)" || return 1
+      else
+        [[ "${gw_have}" == lbc ]] && gateway_lbc=true || gateway_lbc=false
+        log "api-gateway keeps its current load balancer (its DNS record is not managed by this install, so a new address would break it)."
+      fi
+    fi
+  fi
   if gateway_via_alb; then
     log "Installing platform service 'api-gateway' (${tag}, public through the edge ALB: phase straiker-edge adds its route and DNS)..."
   else
@@ -5457,6 +5714,22 @@ except Exception: pass')
       --set-string 'straiker.apiGateway.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway'
       --set-string 'straiker.apiGateway.topologySpreadConstraints[0].labelSelector.matchLabels.app\.straiker\.io/app=api-gateway')
   fi
+  # The gateway's load balancer goes in the install's own subnets (--alb-subnets), like the console's ALB. Set on a new Service
+  # (or one that already has them) only: changing the subnets of a live load balancer could move or replace it.
+  local -a gateway_subnet_args=()
+  local gw_subnets cur_subnets
+  gw_subnets="$(get_metadata "alb_subnets")"
+  if [[ -n "${gw_subnets}" && "${service_exposure}" != "none" ]]; then
+    cur_subnets="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-subnets}' 2>/dev/null || true)"
+    if ! kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || [[ -n "${cur_subnets}" ]]; then
+      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\,}")
+    fi
+  fi
+  # Private DNS mode: ExternalDNS writes api.<domain> into the private zone from this annotation.
+  local -a gateway_dns_args=()
+  if dns_private && [[ "${service_exposure}" == "internal" && -n "$(get_metadata "gateway_domain")" ]]; then
+    gateway_dns_args=(--set-string "straiker.apiGateway.service.dnsName=$(get_metadata "gateway_domain")")
+  fi
   helm upgrade --install api-gateway "${chart}" \
     --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
     -f "${chart}/values-onprem.yaml" \
@@ -5465,6 +5738,8 @@ except Exception: pass')
     --set-string straiker.apiGateway.service.exposure="${service_exposure}" \
     --set-string straiker.apiGateway.service.awsLoadBalancerController="${gateway_lbc}" \
     --set-string straiker.apiGateway.service.certificateArn="$(get_metadata "gateway_cert_arn")" \
+    ${gateway_dns_args[@]+"${gateway_dns_args[@]}"} \
+    ${gateway_subnet_args[@]+"${gateway_subnet_args[@]}"} \
     ${gateway_cidr_args[@]+"${gateway_cidr_args[@]}"} \
     ${ha_gw_args[@]+"${ha_gw_args[@]}"} \
     --set-file straiker.apiGateway.oauth.inmemory.signingKey="${key_file}" \
@@ -5523,6 +5798,13 @@ dns_zone_delegated() {
 }
 
 phase_dns_zone() {
+  # Private mode: the zone is a PRIVATE one and needs the cluster's VPC, which does not exist yet at this point; it is created or
+  # associated by the edge-infra phase (terraform/aws/edge/private_zone.tf). Nothing public is managed here.
+  if dns_private; then
+    log "--dns-mode private: no public zone is managed; the private zone is handled by phase edge-infra."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "--dns-mode private."
+    return
+  fi
   local create="${CREATE_ZONE:-$(get_metadata "create_zone")}"
   if [[ "${create}" != "true" ]]; then
     log "--create-zone not set: the base domain's DNS zone is not managed by this installer."
@@ -5556,6 +5838,7 @@ phase_dns_zone() {
     mark_phase_blocked "Bootstrap bucket '${bucket_name}' not found. Run phase 'eks-tfbe' first."
     return
   fi
+  tf_state_guard "${bucket_name}" || return 0
   write_dns_backend_config "${bucket_name}"
 
   # The gateway certificate: only for an internet-facing gateway with a name under the base domain and no certificate of the
@@ -5795,10 +6078,18 @@ phase_gateway_cert() {
   status="$(gateway_cert_status "${cert}")"
   [[ "${status}" == "ISSUED" ]] && { log "The certificate is already issued."; return; }
 
+  gateway_cert_publish_validation "${cert}" "${domain}" || return 0
+}
+
+# Writes the certificate's DNS validation record to the Route53 zone for the name (this account), or prints it for the person
+# who hosts it. Called by gateway-cert and again before the gateway is installed: ACM can take longer than gateway-cert waits to
+# publish the record, and gateway-cert is then already done. Returns 1 when ACM has not published it yet.
+gateway_cert_publish_validation() {
+  local cert=$1 domain=$2 rec rname rtype rvalue zone
   rec="$(gateway_cert_validation_record "${cert}")"
   if [[ -z "${rec}" ]]; then
     log "WARNING: ACM has not published the validation record yet; the gateway step will look again."
-    return
+    return 1
   fi
   read -r rname rtype rvalue <<<"${rec}"
   set_metadata "gateway_cert_validation" "${rname} ${rtype} ${rvalue}"
@@ -5821,6 +6112,12 @@ gateway_cert_require_issued() {
   cert="$(get_metadata "gateway_cert_arn")"
   [[ -n "${cert}" ]] || { mark_phase_blocked "No gateway certificate: run phase gateway-cert."; return 1; }
   [[ -n "$(gateway_find_zone "$(get_metadata "gateway_domain")")" ]] || waits=20 # a person has to add the record: do not wait as long
+  # gateway-cert may have finished before ACM published the record: publish it now.
+  if [[ -z "$(get_metadata "gateway_cert_validation")" && "$(get_metadata "gateway_cert_source")" == "issued" \
+    && "$(gateway_cert_status "${cert}")" == "PENDING_VALIDATION" ]]; then
+    gateway_cert_publish_validation "${cert}" "$(get_metadata "gateway_domain")" || true
+    [[ "${INSTALL_BLOCKED}" == true ]] && return 1
+  fi
   for n in $(seq 1 "${waits}"); do
     status="$(gateway_cert_status "${cert}")"
     [[ "${status}" == "ISSUED" ]] && { log "Gateway certificate is issued."; return 0; }
@@ -5830,6 +6127,108 @@ gateway_cert_require_issued() {
   rec="$(get_metadata "gateway_cert_validation")"
   mark_phase_blocked "The gateway certificate ${cert} is '${status:-unknown}', not ISSUED. DNS validation needs this record where $(get_metadata "gateway_domain") is hosted: ${rec:-(run phase gateway-cert to print it)}. Add it (the sheet ${HOME}/.straiker/gateway-dns-handoff-${CLUSTER_NAME}.md has it), wait a few minutes, then re-run this phase."
   return 1
+}
+
+# Which controller made the api-gateway Service's load balancer: lbc (AWS Load Balancer Controller), intree (the cloud
+# provider's built-in one), or nothing (no Service, or not a LoadBalancer Service).
+gateway_service_provisioner() {
+  local t
+  t="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.spec.type}/{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-type}' 2>/dev/null || true)"
+  case "${t}" in LoadBalancer/external) echo lbc ;; LoadBalancer/*) echo intree ;; esac
+}
+
+# The gateway's DNS name follows a new load balancer automatically: ExternalDNS (private zone of this install) or the installer
+# (public name with a Route53 zone in this account). Only then may the gateway move to a new load balancer on its own.
+gateway_dns_automated() {
+  local domain
+  domain="$(get_metadata "gateway_domain")"
+  [[ -n "${domain}" ]] || return 1
+  if dns_private; then
+    case "$(private_zone_mode)" in create | existing) return 0 ;; esac
+    return 1
+  fi
+  [[ "$(get_metadata "gateway_exposure")" == "public" && -n "$(gateway_find_zone "${domain}")" ]]
+}
+
+# A load balancer made by one controller is never taken over by the other: changing the Service's annotations leaves the old
+# one running, unused (the orphaned NLB seen after V1). So when the controller changes, delete the Service first: its own
+# controller then deletes its load balancer, and helm creates the Service again for the new one. $1 = lbc | intree.
+gateway_release_old_lb() {
+  local want=$1 have
+  have="$(gateway_service_provisioner)"
+  [[ -n "${have}" && "${have}" != "${want}" ]] || return 0
+  log "api-gateway's load balancer moves to $([[ "${want}" == lbc ]] && echo "the AWS Load Balancer Controller" || echo "the built-in cloud provider"): deleting its Service first so the old load balancer is removed with it (the gateway gets a new load balancer address; DNS is updated below or by ExternalDNS)."
+  if ! kubectl delete svc api-gateway -n "${INFRA_NAMESPACE}" --wait=true --timeout=10m >/dev/null; then
+    mark_phase_blocked "Could not delete Service api-gateway (its old load balancer is still there). Check: kubectl describe svc api-gateway -n ${INFRA_NAMESPACE}; then re-run this phase."
+    return 1
+  fi
+}
+
+# Fresh install with edge type alb/xalb: platform-services runs before the AWS Load Balancer Controller exists, so the gateway's
+# load balancer was made by the built-in one. Once the controller is installed, move the gateway to it (one load balancer
+# again, made the same way as on a re-run).
+gateway_adopt_lb_controller() {
+  local have exposure
+  exposure="$(get_metadata "gateway_exposure")"
+  [[ -n "${exposure}" && "${exposure}" != "none" ]] && ! gateway_via_alb || return 0
+  helm status api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || return 0
+  have="$(gateway_service_provisioner)"
+  # lbc: nothing to do. intree: move it, only when its DNS name follows. Empty: an earlier hand-over deleted the Service and
+  # stopped before helm re-created it: finish it.
+  [[ "${have}" == lbc ]] && return 0
+  if [[ "${have}" == intree ]] && ! gateway_dns_automated; then
+    log "api-gateway stays on the load balancer the built-in cloud provider made (its DNS record is not managed by this install, so a new address would break it). It is in use: nothing is left over."
+    return 0
+  fi
+  local chart="${CHARTS_ROOT}/platform-api-gateway" reuse=--reuse-values help
+  [[ -d "${chart}" ]] || return 0
+  help="$(helm upgrade --help 2>/dev/null || true)"
+  [[ "${help}" == *--reset-then-reuse-values* ]] && reuse=--reset-then-reuse-values
+  gateway_release_old_lb lbc || return 1
+  if ! helm upgrade api-gateway "${chart}" --namespace "${INFRA_NAMESPACE}" "${reuse}" --wait --timeout 10m \
+    --set-string straiker.apiGateway.service.awsLoadBalancerController=true >/dev/null; then
+    mark_phase_blocked "Could not re-create the api-gateway Service on the AWS Load Balancer Controller. Re-run phase platform-services (--phase platform-services --rerun-phase)."
+    return 1
+  fi
+  verify_gateway_exposure || return 1
+  gateway_dns_ensure
+}
+
+# Load balancers of this cluster that no Service or Ingress uses any more (left by an older install, or a manual change).
+# Reported, not deleted: deleting one is the operator's call. Only ones older than 15 minutes (a new one may not be in a
+# Service's status yet).
+report_unused_load_balancers() {
+  local vpc used lbs
+  vpc="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+  [[ -n "${vpc}" && "${vpc}" != "None" ]] || return 0
+  used="$(kubectl get svc,ingress -A -o jsonpath='{range .items[*]}{range .status.loadBalancer.ingress[*]}{.hostname}{"\n"}{end}{end}' 2>/dev/null)" || return 0
+  lbs="$(aws elbv2 describe-load-balancers --region "${AWS_REGION}" --output json 2>/dev/null || true)"
+  [[ -n "${lbs}" ]] || return 0
+  local arn dns
+  while IFS=$'\t' read -r arn dns; do
+    [[ -n "${arn}" ]] || continue
+    local tags
+    tags="$(aws elbv2 describe-tags --region "${AWS_REGION}" --resource-arns "${arn}" \
+      --query 'TagDescriptions[0].Tags[].[Key,Value]' --output text 2>/dev/null || true)"
+    printf '%s\n' "${tags}" | grep -qE "^(kubernetes\.io/cluster/${CLUSTER_NAME}[[:space:]]|elbv2\.k8s\.aws/cluster[[:space:]]+${CLUSTER_NAME}$)" || continue
+    printf '%s\n' "${used}" | grep -qxF "${dns}" && continue
+    log "WARNING: load balancer ${dns} belongs to cluster ${CLUSTER_NAME} but no Service or Ingress uses it (left over). Delete it: aws elbv2 delete-load-balancer --region ${AWS_REGION} --load-balancer-arn ${arn}"
+  done < <(VPC="${vpc}" python3 -c '
+import json, os, sys, datetime
+now = datetime.datetime.now(datetime.timezone.utc)
+for lb in json.load(sys.stdin).get("LoadBalancers", []):
+    if lb.get("VpcId") != os.environ["VPC"]:
+        continue
+    try:
+        created = datetime.datetime.fromisoformat(str(lb.get("CreatedTime", "")).replace("Z", "+00:00"))
+    except ValueError:
+        continue
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=datetime.timezone.utc)
+    if (now - created).total_seconds() < 900:
+        continue
+    print("%s\t%s" % (lb["LoadBalancerArn"], lb["DNSName"]))
+' <<<"${lbs}" 2>/dev/null || true)
 }
 
 # After the gateway is up: point the name at the load balancer (Route53 zone in this account), or print the record to add.
@@ -6855,9 +7254,9 @@ elif "config" in m:
     # start (image pull, node scale-up) and a single-node domain can answer late. Retry before calling it a failure.
     for os_try in 1 2 3 4; do
     kubectl delete pod verify-opensearch -n "${INFRA_NAMESPACE}" --ignore-not-found >/dev/null 2>&1 || true
-    result="$(probe_run verify-opensearch -n "${INFRA_NAMESPACE}" --image="curlimages/curl:8.11.0" \
+    result="$(probe_run verify-opensearch -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" \
       --restart=Never --rm -i --quiet \
-      --overrides='{"spec":{"containers":[{"name":"verify-opensearch","image":"curlimages/curl:8.11.0","command":["sh","-c","curl -s --max-time 20 -u \"$OS_USER:$OS_PASS\" https://'"${os_host}"'/_cluster/health"],"env":[{"name":"OS_USER","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"username"}}},{"name":"OS_PASS","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"password"}}}],"stdin":true}]}}' \
+      --overrides='{"spec":{"containers":[{"name":"verify-opensearch","image":"'"${registry_prefixed}"'/library/postgres:16-alpine","command":["sh","-c","wget -qO- -T 20 --header \"Authorization: Basic $(printf %s:%s \"$OS_USER\" \"$OS_PASS\" | base64 | tr -d \"\\n\")\" https://'"${os_host}"'/_cluster/health"],"env":[{"name":"OS_USER","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"username"}}},{"name":"OS_PASS","valueFrom":{"secretKeyRef":{"name":"opensearch-credentials","key":"password"}}}],"stdin":true}]}}' \
       </dev/null 2>&1 || true)"
       printf '%s' "${result}" | grep -qE '"status":"(green|yellow)"' && break
       [[ ${os_try} -lt 4 ]] && sleep 20
@@ -6875,9 +7274,9 @@ elif "config" in m:
   cg_issuer="$(get_metadata "cognito_issuer")"
   if [[ -n "${cg_issuer}" ]]; then
     kubectl delete pod verify-cognito -n "${INFRA_NAMESPACE}" --ignore-not-found >/dev/null 2>&1 || true
-    result="$(probe_run verify-cognito -n "${INFRA_NAMESPACE}" --image="curlimages/curl:8.11.0" \
+    result="$(probe_run verify-cognito -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" \
       --restart=Never --rm -i --quiet \
-      --overrides='{"spec":{"containers":[{"name":"verify-cognito","image":"curlimages/curl:8.11.0","command":["curl","-s","--max-time","20","'"${cg_issuer}"'/.well-known/openid-configuration"],"stdin":true}]}}' \
+      --overrides='{"spec":{"containers":[{"name":"verify-cognito","image":"'"${registry_prefixed}"'/library/postgres:16-alpine","command":["wget","-qO-","-T","20","'"${cg_issuer}"'/.well-known/openid-configuration"],"stdin":true}]}}' \
       </dev/null 2>&1 || true)"
     if printf '%s' "${result}" | grep -q "\"issuer\":\"${cg_issuer}\""; then
       log "PASS  Cognito OIDC discovery answers with issuer ${cg_issuer}."
@@ -7052,8 +7451,19 @@ elif "config" in m:
   if ha_enabled; then
     local want_zones have_zones svc_az
     want_zones="$(get_metadata "availability_zones" | tr ',' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+    # Your own VPC: no zone list is recorded (the installer did not choose them), so count the zones of the private subnets.
+    if [[ "${want_zones}" -eq 0 && -n "$(get_metadata "private_subnet_ids")" ]]; then
+      want_zones="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids $(get_metadata "private_subnet_ids" | tr ',' ' ') \
+        --query 'Subnets[].AvailabilityZone' --output text 2>/dev/null | tr -s '[:space:]' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+      # The cluster spreads over 2 zones under ha (3 under max), even when your VPC has subnets in more.
+      local zone_cap=2
+      [[ "${PROVISION_STRATEGY}" == "max" ]] && zone_cap=3
+      (( want_zones > zone_cap )) && want_zones=${zone_cap}
+    fi
     have_zones="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.labels.topology\.kubernetes\.io/zone}{"\n"}{end}' 2>/dev/null | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
-    if [[ "${want_zones}" -gt 0 && "${have_zones}" -ge "${want_zones}" ]]; then
+    if [[ "${want_zones:-0}" -eq 0 ]]; then
+      log "WARN  HA: the cluster's zones are not known to the installer (your own cluster); nodes run in ${have_zones:-0} zone(s)."
+    elif [[ "${have_zones}" -ge "${want_zones}" ]]; then
       log "PASS  HA: nodes run in ${have_zones}/${want_zones} zones."
     else
       log "FAIL  HA: nodes run in ${have_zones:-0} of ${want_zones} zones: an Availability Zone has no node (capacity or subnet problem)."
@@ -7489,6 +7899,42 @@ custom_domain_hostname() {
   printf '%s.%s' "${subdomain}" "${domain}"
 }
 
+# True when this install has an SES identity (created here with --ses-domain, or the customer's own). Then the console sends its
+# invitations with SES as it always has; otherwise it lets Cognito send them (INVITATION_DELIVERY=cognito, and the user pool's
+# invitation template carries the console link: terraform/aws/data cognito_invite_url).
+ses_configured() {
+  [[ -n "$(get_metadata "ses_domain")" || -n "$(get_metadata "ses_existing_arn")" || -n "${SES_DOMAIN:-}" || -n "${SES_IDENTITY_ARN:-}" ]]
+}
+
+# --dns-mode private (see DNS_MODE's declaration). The flag wins on a first run; afterwards the remembered value. Installs that
+# predate the flag have no remembered value and read as public, so nothing changes for them.
+dns_private() {
+  [[ "${DNS_MODE:-$(get_metadata "dns_mode")}" == "private" ]]
+}
+
+# How the private zone is provided: create (new zone, attached to the cluster's VPC), existing (a zone of this account is
+# associated with it), or external (the zone belongs to someone else, in another account or another DNS system: the installer
+# prints the records and the association commands). Empty outside private mode.
+private_zone_mode() {
+  dns_private || return 0
+  get_metadata "private_zone_mode"
+}
+
+# The hostnames this install serves in private mode: what the certificate must cover and what the records name: the console and
+# Ascend (edge ingress) and api (the platform api-gateway's own internal load balancer). Defend has no hostname of its own.
+private_dns_hosts() {
+  local h
+  for h in straiker straiker-ascend; do
+    custom_domain_hostname "${h}"
+    printf '\n'
+  done
+  # The platform api-gateway (SDKs, agents) is served at api.<domain> on its own internal load balancer, unless it is switched off.
+  if [[ "${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}" != "none" ]]; then
+    local gw; gw="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+    if [[ -n "${gw}" ]]; then printf '%s\n' "${gw}"; else custom_domain_hostname api; printf '\n'; fi
+  fi
+}
+
 # Application layer — frontend/bifrost/dex/caddy (charts/straiker-core,
 # a standalone chart). Runs after straiker-system since frontend connects
 # to that chart's postgres/opensearch directly (see straiker-core's
@@ -7671,6 +8117,9 @@ phase_straiker_core() {
       local ses_from
       ses_from="$(get_metadata "ses_sender")"
       [[ -n "${ses_from}" ]] && cmd+=(--set-string "straiker-frontend.frontend.email.sourceEmail=Straiker <${ses_from}>")
+      # No SES identity at all: the console must not try SES (its own default sender is only valid in Straiker's account);
+      # Cognito sends the invitations from the user pool (default sender, 50 a day, or whatever the pool is given).
+      ses_configured || cmd+=(--set-string "straiker-frontend.frontend.email.invitationDelivery=cognito")
       # "Sign in with SSO": the customer's provider (federated into the pool). Its users are created as viewers on
       # first sign-in, limited to the allowed email domains plus the first admin's own domain.
       local sso_name sso_domains
@@ -7700,6 +8149,13 @@ phase_straiker_core() {
       --set "straiker-frontend.frontend.db.user=frontend"
       --set "straiker-frontend.frontend.db.passwordSecret.key=PASSWORD_frontend"
     )
+  fi
+
+  # The customer's own CA (--ca-bundle-file): the frontend pod trusts it on top of the public CAs.
+  local customer_ca
+  customer_ca="$(customer_ca_file)"
+  if [[ -n "${customer_ca}" ]]; then
+    cmd+=(--set-file "straiker-frontend.frontend.customCa.pem=${customer_ca}")
   fi
 
   # Same reasoning for 'ascend' — charts/straiker-ascend's control-plane
@@ -8100,6 +8556,13 @@ check_p4d_offered() {
     mark_phase_blocked "${itype} is not offered in the AZs the GPU nodes may use (${azs}); it is offered in: $(printf '%s' "${offered}" | tr '\t' ' '). Use --provision-strategy ha (more AZs) or subnets in one of those AZs."
     return 1
   fi
+  # HA puts one replica of each model in each zone (strict spread): a zone without this type leaves those replicas Pending.
+  if ha_enabled && [[ "$(echo ${match})" != "$(echo ${azs})" ]]; then
+    local missing="" z
+    for z in ${azs}; do [[ " ${match} " == *" ${z} "* ]] || missing+="${z} "; done
+    mark_phase_blocked "${itype} is not offered in ${missing% } but HA runs a replica of each model in every zone of the GPU nodes (${azs}). Use private subnets only in zones that offer it ($(printf '%s' "${offered}" | tr '\t' ' ')), or --provision-strategy min."
+    return 1
+  fi
   log "${itype} is offered in the GPU nodes' AZs: ${match}"
 }
 
@@ -8145,7 +8608,21 @@ PYEOF
 # The AZs GPU nodes will launch in, when the user chose them (empty = not chosen: any AZ of the region). --provision-strategy
 # min confines nodes to the first one.
 gpu_node_azs() {
-  [[ -n "${AVAILABILITY_ZONES_OPT}" && -z "${VPC_ID}" ]] || return 0
+  if [[ -n "${VPC_ID}" && -n "${PRIVATE_SUBNET_IDS}" ]]; then
+    local ids id info out=""
+    IFS=',' read -r -a ids <<<"${PRIVATE_SUBNET_IDS}"
+    info="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids "${ids[@]}" \
+      --query 'Subnets[].[SubnetId,AvailabilityZone]' --output text 2>/dev/null || true)"
+    [[ -n "${info}" ]] || return 0
+    for id in "${ids[@]}"; do
+      local az; az="$(awk -v i="${id}" '$1 == i {print $2}' <<<"${info}")"
+      [[ -n "${az}" && " ${out} " != *" ${az} "* ]] && out+="${az} "
+      [[ "${PROVISION_STRATEGY}" == "min" && -n "${out}" ]] && break
+    done
+    echo "${out% }"
+    return 0
+  fi
+  [[ -n "${AVAILABILITY_ZONES_OPT}" ]] || return 0
   local azs
   azs="$(resolve_availability_zones 2 2>/dev/null)" || return 0
   if [[ "${PROVISION_STRATEGY}" == "min" ]]; then echo "${azs%% *}"; else echo "${azs}"; fi
@@ -8357,6 +8834,8 @@ check_gpu_reservations() {
   done < <(printf '%s' "${out}" | python3 -c '
 import json, sys, datetime
 itypes, nodes, azs = sys.argv[1].split(","), int(sys.argv[2]), sys.argv[3].split()
+byo = len(sys.argv) > 4 and sys.argv[4] == "1"
+late = len(sys.argv) > 5 and sys.argv[5] == "1"
 itype = itypes[0]
 now = datetime.datetime.now(datetime.timezone.utc)
 def ts(v):
@@ -8373,7 +8852,12 @@ for r in json.load(sys.stdin).get("CapacityReservations", []):
     if r.get("Tenancy", "default") != "default":
         bad.append("has %s tenancy (must be default)" % r.get("Tenancy"))
     if azs and az not in azs:
-        bad.append("is in %s but the cluster launches GPU nodes in %s; add --availability-zones %s,<another> (the first AZ is the node AZ)" % (az, " ".join(azs), az))
+        if byo and late:
+            print("WARN:Reservation %s is in %s but the GPU nodes launch in %s: it stays unused and those nodes run on-demand." % (rid, az, " ".join(azs)))
+        elif byo:
+            bad.append("is in %s but the cluster launches GPU nodes in %s; list a private subnet in %s first in --private-subnet-ids (or use --provision-strategy ha)" % (az, " ".join(azs), az))
+        else:
+            bad.append("is in %s but the cluster launches GPU nodes in %s; add --availability-zones %s,<another> (the first AZ is the node AZ)" % (az, " ".join(azs), az))
     if st in ("pending", "scheduled", "assessing", "delayed", "payment-pending"):
         start = ts(r.get("StartDate", "")) if r.get("StartDate") else None
         print("WARN:%s is %s%s; the GPU nodes use on-demand until it is active." % (rid, st, (" until " + start.strftime("%Y-%m-%d %H:%M UTC")) if start else ""))
@@ -8392,7 +8876,7 @@ for r in json.load(sys.stdin).get("CapacityReservations", []):
         print("OK:Reservation %s: %s %s in %s, %s of %s instances free." % (rid, st, r.get("InstanceType"), az, r.get("AvailableInstanceCount"), r.get("TotalInstanceCount")))
 if total < nodes:
     print("WARN:The active reservation(s) have %d free %s instance(s) and the fleet needs %d; the other %d node(s) launch on-demand." % (total, itype, nodes, nodes - total))
-' "${itype}" "${nodes}" "${node_azs}")
+' "${itype}" "${nodes}" "${node_azs}" "$([[ -n "${VPC_ID}" ]] && echo 1 || echo 0)" "$([[ "$(get_phase_status eks-cluster)" == "done" ]] && echo 1 || echo 0)")
   if [[ -n "${errs}" ]]; then
     mark_phase_blocked "${errs}Fix the reservation or drop --gpu-capacity-reservation, then re-run."
     return 1
@@ -8466,6 +8950,37 @@ for line in sys.stdin:
 print(ice, hard, pool)'
 }
 
+# When AWS has no GPU capacity in the one zone Karpenter may use (--provision-strategy min tags only the first zone's private subnet),
+# let it use the cluster's other private zones: tag their private subnets karpenter.sh/discovery=<cluster>. Karpenter then launches the
+# missing nodes where AWS has capacity; nodes already running stay put. Tags only; needs ec2:CreateTags (already required for
+# an existing VPC). Runs once per install, after GPU_ZONE_FALLBACK_AFTER seconds of capacity failures. --no-gpu-zone-fallback
+# (GPU_ZONE_FALLBACK=false) turns it off, for a customer who wants every node in one zone.
+GPU_ZONE_FALLBACK="${GPU_ZONE_FALLBACK:-true}"
+GPU_ZONE_FALLBACK_AFTER="${GPU_ZONE_FALLBACK_AFTER:-300}"
+widen_gpu_zones() {
+  [[ "${GPU_ZONE_FALLBACK}" == true && "${CLOUD_PROVIDER}" != "gke" ]] || return 0
+  [[ -z "$(get_metadata "gpu_zone_fallback")" ]] || return 0
+  local subnets sid tagged="" zones=""
+  subnets="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --query 'cluster.resourcesVpcConfig.subnetIds' --output text 2>/dev/null | tr '\t' ' ')" || return 0
+  [[ -n "${subnets}" ]] || return 0
+  # shellcheck disable=SC2086
+  while read -r sid az disc role; do
+    [[ -n "${sid}" && "${disc}" != "${CLUSTER_NAME}" && "${role}" == "1" ]] || continue
+    aws ec2 create-tags --region "${AWS_REGION}" --resources "${sid}" --tags "Key=karpenter.sh/discovery,Value=${CLUSTER_NAME}" >/dev/null 2>&1 || continue
+    tagged="${tagged} ${sid}"; zones="${zones} ${az}"
+  done < <(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids ${subnets} --output json 2>/dev/null | python3 -c '
+import json, sys
+for s in json.load(sys.stdin)["Subnets"]:
+    t = {x["Key"]: x["Value"] for x in s.get("Tags", [])}
+    print(s["SubnetId"], s["AvailabilityZone"], t.get("karpenter.sh/discovery", "-"), t.get("kubernetes.io/role/internal-elb", "-"))')
+  set_metadata "gpu_zone_fallback" "done"
+  if [[ -n "${tagged}" ]]; then
+    log "GPU capacity: AWS has none in the current zone. Karpenter may now also use:${zones} (private subnet(s)${tagged} tagged karpenter.sh/discovery=${CLUSTER_NAME}). Turn this off with --no-gpu-zone-fallback."
+  else
+    log "GPU capacity: AWS has none in the current zone and the cluster has no other private zone to use."
+  fi
+}
+
 watch_gpu_capacity() {
   local verdict=$1 needed=$2; shift 2
   local interval=${GPU_WATCH_INTERVAL:-20}
@@ -8490,6 +9005,7 @@ watch_gpu_capacity() {
       for pid in "$@"; do pkill -TERM -P "${pid}" 2>/dev/null || true; kill -TERM "${pid}" 2>/dev/null || true; done
       return 0
     fi
+    if (( ice > 0 && nodes < needed && elapsed >= GPU_ZONE_FALLBACK_AFTER )); then widen_gpu_zones || true; fi
     if (( SECONDS - last_note >= 120 )); then
       last_note=${SECONDS}
       if (( nodes >= needed )); then
@@ -9543,6 +10059,7 @@ phase_alb_controller() {
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
     --wait \
     --timeout "${HELM_TIMEOUT}"
+  gateway_adopt_lb_controller || return 0 # blocked: it says why
 }
 
 # Installs ExternalDNS via its Helm chart — only relevant for EDGE_TYPE=xalb
@@ -9555,8 +10072,10 @@ phase_alb_controller() {
 # run, or a pre-existing one managing other DNS on this cluster that a
 # second, differently-configured instance would conflict with.
 phase_external_dns() {
-  if [[ "${EDGE_TYPE}" != "xalb" || "$(get_metadata "xalb_route53_automation")" != "true" ]]; then
-    log "Skipping ExternalDNS — only needed for edge type 'xalb' with Route53 automation enabled."
+  local private_dns=false
+  case "$(private_zone_mode)" in create | existing) [[ "${EDGE_TYPE}" == "alb" ]] && private_dns=true ;; esac
+  if [[ "${private_dns}" != "true" && ( "${EDGE_TYPE}" != "xalb" || "$(get_metadata "xalb_route53_automation")" != "true" ) ]]; then
+    log "Skipping ExternalDNS — only needed for edge type 'xalb' with Route53 automation enabled, or --dns-mode private with a zone in this account."
     set_phase_status "${CURRENT_PHASE}" "skipped" "Not applicable for this edge type/Route53 choice."
     return
   fi
@@ -9586,7 +10105,14 @@ phase_external_dns() {
   helm repo add --force-update "${EXTERNAL_DNS_HELM_REPO_NAME}" "${EXTERNAL_DNS_HELM_REPO_URL}" >/dev/null
   helm repo update "${EXTERNAL_DNS_HELM_REPO_NAME}" >/dev/null
 
+  # Private DNS mode: only look at private zones, and only at ours (a customer may have other zones in the account).
+  local zone_args=()
+  if [[ "${private_dns}" == "true" ]]; then
+    zone_args=(--set "extraArgs[0]=--aws-zone-type=private" --set "extraArgs[1]=--zone-id-filter=$(get_metadata "private_zone_id")")
+  fi
+
   helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${EXTERNAL_DNS_HELM_REPO_NAME}/external-dns" \
+    ${zone_args[@]+"${zone_args[@]}"} \
     --version "${EXTERNAL_DNS_VERSION}" \
     --namespace "${EXTERNAL_DNS_NAMESPACE}" \
     --create-namespace \
@@ -9636,6 +10162,7 @@ phase_edge_infra() {
     mark_phase_blocked "Bootstrap bucket '${bucket_name}' not found. Run phase 'eks-tfbe' first."
     return
   fi
+  tf_state_guard "${bucket_name}" || return 0
   write_edge_infra_backend_config "${bucket_name}"
 
   # alb/xalb need the ALB controller's IAM role; tailscale needs
@@ -9655,7 +10182,8 @@ phase_edge_infra() {
     alb)
       enable_alb_controller=true
       enable_route53="$([[ "$(get_metadata "alb_route53_automation")" == "true" ]] && echo true || echo false)"
-      enable_external_dns=false
+      # Private DNS mode: ExternalDNS writes the records into the private zone (alb otherwise has none to manage).
+      case "$(private_zone_mode)" in create | existing) enable_external_dns=true ;; *) enable_external_dns=false ;; esac
       enable_cert_manager=false
       domain="$(get_metadata "custom_domain")"
       ;;
@@ -9711,8 +10239,39 @@ print(json.dumps(out))
     fi
   fi
 
+  # Private zone (terraform/aws/edge/private_zone.tf): created or associated here, because the cluster's VPC exists by now.
+  # A zone of another account (private_zone_mode external) is not touched: show_access_info prints what its owner has to do.
+  local pz_mode pz_id
+  pz_mode="$(private_zone_mode)"
+  case "${pz_mode}" in create | existing) ;; *) pz_mode=none ;; esac
+  pz_id=""
+  [[ "${pz_mode}" == "existing" ]] && pz_id="$(get_metadata "private_zone_id")"
+  # The state has to be readable for the check below.
   tofu_init "${EDGE_INFRA_DIR}" -upgrade -input=false -migrate-state -force-copy
+  # An existing zone the cluster's VPC is already associated with (the customer did it, or an earlier run): associating again fails
+  # with ConflictingDomainExists. Skip the association then, unless this stack already owns it (it is in the state): keeping it
+  # there is what lets teardown remove it, and not removing one that is the customer's own.
+  local pz_associate=true
+  if [[ "${pz_mode}" == "existing" ]]; then
+    local pz_vpc pz_vpcs
+    pz_vpc="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+    pz_vpcs="$(aws route53 get-hosted-zone --id "${pz_id}" --query 'VPCs[].VPCId' --output text 2>/dev/null || true)"
+    if [[ -n "${pz_vpc}" && " ${pz_vpcs//$'\t'/ } " == *" ${pz_vpc} "* ]]; then
+      local pz_state
+      pz_state="$(tofu -chdir="${EDGE_INFRA_DIR}" state list 2>/dev/null || true)"
+      if [[ "${pz_state}" == *"aws_route53_zone_association.private_existing"* ]]; then
+        log "The cluster's VPC ${pz_vpc} is associated with zone ${pz_id} by this install: keeping it."
+      else
+        pz_associate=false
+        log "The cluster's VPC ${pz_vpc} is already associated with zone ${pz_id} (not by this install): leaving that association as it is."
+      fi
+    fi
+  fi
+
   tofu -chdir="${EDGE_INFRA_DIR}" apply -auto-approve -input=false \
+    -var="private_zone_mode=${pz_mode}" \
+    -var="private_zone_id=${pz_id}" \
+    -var="private_zone_associate=${pz_associate}" \
     -var="region=${AWS_REGION}" \
     -var="prefix=${TF_PREFIX}" \
     -var="cluster_name=${CLUSTER_NAME}" \
@@ -9733,6 +10292,12 @@ print(json.dumps(out))
     -var="waf_host_allowlists=${waf_hosts_json}" \
     ${waf_args[@]+"${waf_args[@]}"}
 
+  if [[ "${pz_mode}" != "none" ]]; then
+    set_metadata "private_zone_id" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw private_zone_id)"
+  fi
+  if dns_private; then
+    set_metadata "private_zone_vpc_id" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw private_zone_vpc_id 2>/dev/null || true)"
+  fi
   set_metadata "waf_web_acl_arn" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw waf_web_acl_arn 2>/dev/null || true)"
   set_metadata "waf_log_group" "$(tofu -chdir="${EDGE_INFRA_DIR}" output -raw waf_log_group_name 2>/dev/null || true)"
   [[ -n "$(get_metadata "waf_web_acl_arn")" ]] && log "AWS WAF Web ACL: $(get_metadata "waf_web_acl_arn") (logs: CloudWatch $(get_metadata "waf_log_group"))."
@@ -9862,11 +10427,19 @@ phase_straiker_edge() {
       local vpc_id vpc_cidr
       vpc_id="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
       if [[ -n "${vpc_id}" && "${vpc_id}" != "None" ]]; then
-        vpc_cidr="$(aws ec2 describe-vpcs --vpc-ids "${vpc_id}" --region "${AWS_REGION}" --query 'Vpcs[0].CidrBlock' --output text 2>/dev/null || true)"
+        # Every range of the VPC (customer VPCs often have secondary ones), comma-separated.
+        vpc_cidr="$(aws ec2 describe-vpcs --vpc-ids "${vpc_id}" --region "${AWS_REGION}" \
+          --query 'Vpcs[0].CidrBlockAssociationSet[?CidrBlockState.State==`associated`].CidrBlock' --output text 2>/dev/null | tr -s '[:space:]' ',' || true)"
+        vpc_cidr="${vpc_cidr#,}"; vpc_cidr="${vpc_cidr%,}"
+        # Private DNS mode: users reach the internal ALB from their own network (Transit Gateway/VPN/Direct Connect), the same
+        # networks given for the private API endpoint (--api-allowed-cidrs).
+        if dns_private && [[ -n "${vpc_cidr}" && -n "$(get_metadata "cluster_api_allowed_cidrs")" ]]; then
+          vpc_cidr="$(printf '%s,%s' "${vpc_cidr}" "$(get_metadata "cluster_api_allowed_cidrs")" | tr ',' '\n' | sed '/^$/d' | awk '!seen[$0]++' | paste -sd, -)"
+        fi
       fi
       if [[ -n "${vpc_cidr}" && "${vpc_cidr}" != "None" ]]; then
         set_metadata "internal_lb_source_ranges" "${vpc_cidr}"
-        log "No --internal-lb-source-ranges given — defaulting the ALB's allowed CIDR to this cluster's own VPC (${vpc_cidr}). Pass --internal-lb-source-ranges explicitly for something narrower (e.g. a VPN's client CIDR pool)."
+        log "No --internal-lb-source-ranges given — the ALB allows ${vpc_cidr} (this cluster's VPC$(dns_private && [[ -n "$(get_metadata "cluster_api_allowed_cidrs")" ]] && echo ', plus the --api-allowed-cidrs networks')). Pass --internal-lb-source-ranges to choose others (e.g. a VPN's client CIDR pool)."
       else
         mark_phase_blocked "Could not auto-resolve this cluster's VPC CIDR (describe-cluster/describe-vpcs failed). Pass --internal-lb-source-ranges explicitly and re-run."
         return
@@ -9971,6 +10544,8 @@ phase_straiker_edge() {
     cmd+=(-f "${values_file}")
   done
   "${cmd[@]}" || return
+  apply_ha_pdbs "${INFRA_NAMESPACE}" straiker-edge
+  report_unused_load_balancers
 
   # The api-gateway on the ALB: wait for the ALB's address, then point the gateway name at it.
   if gateway_via_alb; then
@@ -10051,6 +10626,7 @@ phase_observability() {
     mark_phase_blocked "The EKS add-on eks-pod-identity-agent is not installed on '${CLUSTER_NAME}' (the CloudWatch agent authenticates through Pod Identity). Add it: aws eks create-addon --cluster-name ${CLUSTER_NAME} --addon-name eks-pod-identity-agent --region ${AWS_REGION}"
     return
   fi
+  tf_state_guard "${bucket_name}" || return 0
   write_observability_backend_config "${bucket_name}"
 
   # Alarm subscribers: remembered, new ones added.
@@ -10173,6 +10749,359 @@ print(json.dumps(sorted(i for i in ids if i == c or i.startswith(c + "-"))))
 # state rather than assuming anything was just installed, so it prints
 # correctly whether this run did real work or everything was already up from
 # a previous one.
+# --ca-bundle-file: a PEM file of CA certificates, nothing else. A private key in it is refused (it would end up in a ConfigMap and in the
+# install state). Every certificate must parse; expired ones are refused. The PEM is kept in the install state and written to a file by
+# customer_ca_file for helm's --set-file.
+store_customer_ca_bundle() {
+  local file="$1"
+  require_command openssl
+  require_command python3
+  if [[ ! -r "${file}" ]]; then
+    echo "ERROR: cannot read --ca-bundle-file ${file}." >&2
+    return 1
+  fi
+  local pem
+  if ! pem="$(python3 - "${file}" <<'PYEOF'
+import re, subprocess, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+if "PRIVATE KEY" in text:
+    print("ERROR: the file contains a private key; --ca-bundle-file takes CA certificates only.", file=sys.stderr)
+    sys.exit(1)
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+if not blocks:
+    print("ERROR: no PEM certificate (-----BEGIN CERTIFICATE-----) found in the file.", file=sys.stderr)
+    sys.exit(1)
+for i, b in enumerate(blocks, 1):
+    r = subprocess.run(["openssl", "x509", "-noout", "-subject", "-enddate"], input=b, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("ERROR: certificate %d in the file does not parse: %s" % (i, r.stderr.strip()), file=sys.stderr)
+        sys.exit(1)
+    if subprocess.run(["openssl", "x509", "-noout", "-checkend", "0"], input=b, capture_output=True, text=True).returncode != 0:
+        print("ERROR: certificate %d in the file has expired (%s)." % (i, " ".join(r.stdout.split())), file=sys.stderr)
+        sys.exit(1)
+    print("# " + " ".join(r.stdout.split()), file=sys.stderr)
+print("\n".join(blocks))
+PYEOF
+  )"; then
+    return 1
+  fi
+  set_metadata "customer_ca_pem" "${pem}"
+  log "Customer CA bundle stored ($(printf '%s\n' "${pem}" | grep -c 'BEGIN CERTIFICATE') certificate(s)); the frontend pod will trust it."
+}
+
+# Writes the stored customer CA to a file and prints its path ('' when none is stored): helm --set-file reads a file, and a multi-line PEM
+# cannot go through --set.
+customer_ca_file() {
+  local pem
+  pem="$(get_metadata "customer_ca_pem")"
+  [[ -n "${pem}" ]] || return 0
+  local f="${STATE_DIR}/customer-ca-${CLUSTER_NAME}.pem"
+  printf '%s\n' "${pem}" > "${f}"
+  echo "${f}"
+}
+
+# --dns-mode private: refuse early, before anything costly is built, what would otherwise only show up as a browser warning or
+# a console name that does not resolve. Checks the customer's certificate (issued, not expired, same region, covers every host
+# the console and APIs are served under) and, for --private-zone-id, that the zone is a private zone of this account with the
+# install's domain as its name.
+check_private_dns_inputs() {
+  local arn="$1" domain hosts cert_json
+  domain="$(get_metadata "custom_domain")"
+  require_command aws
+  require_command python3
+
+  if [[ ! "${arn}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
+    echo "ERROR: --alb-certificate-arn must be an ACM certificate ARN (got '${arn}')." >&2
+    return 1
+  fi
+  if [[ "${arn}" != *":acm:${AWS_REGION}:"* ]]; then
+    echo "ERROR: the certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region." >&2
+    return 1
+  fi
+  if ! cert_json="$(aws acm describe-certificate --certificate-arn "${arn}" --region "${AWS_REGION}" --output json 2>&1)"; then
+    echo "ERROR: cannot read the certificate ${arn} (wrong ARN, or no acm:DescribeCertificate): ${cert_json}" >&2
+    return 1
+  fi
+  hosts="$(private_dns_hosts)"
+  # The gateway with its own certificate (--gateway-cert-arn) does not need the console's to cover its name.
+  if [[ -n "${GATEWAY_CERT_ARN}" || "$(get_metadata "gateway_cert_follows_alb")" == "false" ]]; then
+    hosts="$(printf '%s\n' "${hosts}" | grep -Fx -e "$(custom_domain_hostname straiker)" -e "$(custom_domain_hostname straiker-ascend)" || true)"
+  fi
+  if ! CERT_JSON="${cert_json}" HOSTS="${hosts}" python3 - <<'PYEOF'
+import json, os, sys, datetime
+c = json.loads(os.environ["CERT_JSON"])["Certificate"]
+problems = []
+if c.get("Status") != "ISSUED":
+    problems.append("its status is %s, not ISSUED" % c.get("Status"))
+na = c.get("NotAfter")
+if na:
+    if isinstance(na, (int, float)):
+        end = datetime.datetime.fromtimestamp(na, datetime.timezone.utc)
+    else:
+        end = datetime.datetime.fromisoformat(str(na).replace("Z", "+00:00"))
+    if end < datetime.datetime.now(datetime.timezone.utc):
+        problems.append("it expired on %s" % end.date())
+sans = [s.lower() for s in c.get("SubjectAlternativeNames", [])] or [c.get("DomainName", "").lower()]
+def covers(host):
+    for s in sans:
+        if s == host:
+            return True
+        if s.startswith("*.") and host.split(".", 1)[-1] == s[2:] and host.count(".") == s.count("."):
+            return True
+    return False
+missing = [h for h in os.environ["HOSTS"].split() if not covers(h)]
+if missing:
+    problems.append("it does not cover: " + ", ".join(missing) + " (its names: " + ", ".join(sans) + ")")
+if problems:
+    print("ERROR: the certificate is not usable for this install: " + "; ".join(problems) + ".", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+  then
+    return 1
+  fi
+  log "Certificate ${arn##*/} is issued and covers: $(echo "${hosts}" | tr '\n' ' ')"
+
+  local zid
+  zid="$(get_metadata "private_zone_id")"
+  if [[ "$(get_metadata "private_zone_mode")" == "existing" && -n "${zid}" ]]; then
+    local zinfo zname zprivate
+    if ! zinfo="$(aws route53 get-hosted-zone --id "${zid}" --query '[HostedZone.Name, HostedZone.Config.PrivateZone]' --output text 2>&1)"; then
+      echo "ERROR: hosted zone ${zid} not found in this account (${zinfo}). A zone of another account cannot be associated by the installer: leave out --private-zone-id and the installer prints the records and the association commands for the zone's owner." >&2
+      return 1
+    fi
+    zname="$(echo "${zinfo}" | awk '{print $1}')"
+    zprivate="$(echo "${zinfo}" | awk '{print $2}')"
+    if [[ "${zprivate}" != "True" ]]; then
+      echo "ERROR: hosted zone ${zid} is a public zone; --private-zone-id needs a private one." >&2
+      return 1
+    fi
+    if [[ "${zname%.}" != "${domain}" ]]; then
+      echo "ERROR: hosted zone ${zid} is named '${zname%.}', not '${domain}': the console hosts would not resolve from it." >&2
+      return 1
+    fi
+    log "Private zone ${zid} (${zname%.}) is in this account; the cluster's VPC will be associated with it."
+  fi
+}
+
+# --dns-mode private: what is left for the people who run the customer's DNS, and whether the names resolve from INSIDE the
+# cluster. The second part matters most: SSO callbacks and the gateway call the console's own URL from pods, which use the
+# cluster's DNS, not the DNS of an administrator's laptop. A failed check is reported, never fatal: the install itself is
+# complete, the name just is not reachable yet (records not added, zone not associated).
+# --dns-mode private with a zone this installer does not manage (a zone in another AWS account, or on the customer's own DNS): the
+# steps for whoever owns the DNS, in plain language, as a separate block (no log prefix, short lines) and as a file to hand over.
+# $1 = console ALB hostname, $2 = cluster VPC id, $3 = host names (one per line).
+private_dns_handover() {
+  local alb_host=$1 vpc=$2 hosts=$3 domain region gw_lb h file value line
+  domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
+  region="${AWS_REGION}"
+  gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+  [[ -n "${alb_host}" ]] || alb_host="(not ready yet: run  kubectl get ingress -n ${INFRA_NAMESPACE})"
+  [[ -n "${gw_lb}" ]] || gw_lb="(not ready yet: run  kubectl get svc api-gateway -n ${INFRA_NAMESPACE})"
+  [[ -n "${vpc}" ]] || vpc="(the cluster's VPC id)"
+  file="${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt"
+  mkdir -p "${HOME}/.straiker"
+
+  # The text, once for the screen and once, with the command-line version of step 1 added, for the file.
+  private_dns_handover_text() {
+    local full=$1 sep=""
+    echo "ACTION NEEDED: DNS for ${domain}"
+    echo
+    echo "Straiker is installed, but its web address will not open until your"
+    echo "DNS team completes the 2 steps below. The installer changed nothing"
+    echo "in your DNS."
+    echo
+    echo "------------------------------------------------------------------"
+    echo "STEP 1 of 2: Add 3 DNS records"
+    echo "------------------------------------------------------------------"
+    echo "Where: your DNS zone \"${domain}\""
+    echo "       (in Route 53: Hosted zones > open the zone > Create record)"
+    echo "Type:  CNAME (for all three)      TTL: 60"
+    for h in ${hosts}; do
+      if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+      echo
+      echo "  Name:   ${h}"
+      echo "  Value:  ${value}"
+    done
+    echo
+    echo "------------------------------------------------------------------"
+    echo "STEP 2 of 2: Let the cluster look up those names"
+    echo "------------------------------------------------------------------"
+    echo "Pick the case that fits your DNS."
+    echo
+    echo "CASE A: the zone is a Route 53 zone in a DIFFERENT AWS account than"
+    echo "        the cluster. Run these 3 commands IN THIS ORDER (the AWS"
+    echo "        console cannot do this). First set the zone's ID once"
+    echo "        (Route 53 > Hosted zones > column \"Hosted zone ID\"):"
+    echo
+    echo "    ZONE_ID=Zxxxxxxxxxxxxx"
+    echo
+    echo "  (a) In the AWS account that OWNS THE ZONE:"
+    echo
+    echo "    aws route53 create-vpc-association-authorization \\"
+    echo "      --hosted-zone-id \$ZONE_ID \\"
+    echo "      --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "  (b) In the AWS account where STRAIKER is installed:"
+    echo "      (it answers PENDING; it finishes in about a minute)"
+    echo
+    echo "    aws route53 associate-vpc-with-hosted-zone \\"
+    echo "      --hosted-zone-id \$ZONE_ID \\"
+    echo "      --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "  (c) Back in the account that OWNS THE ZONE (clean-up):"
+    echo
+    echo "    aws route53 delete-vpc-association-authorization \\"
+    echo "      --hosted-zone-id \$ZONE_ID \\"
+    echo "      --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "CASE B: your DNS is NOT in Route 53 (on-premises or another"
+    echo "        provider). Make the cluster's network (VPC ${vpc})"
+    echo "        send lookups for ${domain} to your DNS servers"
+    echo "        (a Route 53 Resolver outbound endpoint and rule, or a"
+    echo "        CoreDNS forwarder). Your network team can do this; the"
+    echo "        installer cannot."
+    echo
+    echo "------------------------------------------------------------------"
+    echo "WHEN BOTH STEPS ARE DONE: check it worked"
+    echo "------------------------------------------------------------------"
+    echo "On the machine that ran the installer (all 3 names must say PASS):"
+    echo
+    echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} \\"
+    echo "      --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
+    if [[ "${full}" == 1 ]]; then
+      echo
+      echo "------------------------------------------------------------------"
+      echo "STEP 1 with the AWS command line instead of the console"
+      echo "------------------------------------------------------------------"
+      echo "Run in the account that owns the zone. Set ZONE_ID as in step 2,"
+      echo "then run both blocks:"
+      echo
+      echo "cat > straiker-dns-records.json <<'EOF'"
+      echo '{"Changes": ['
+      for h in ${hosts}; do
+        if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+        echo "${sep}{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {\"Name\": \"${h}\", \"Type\": \"CNAME\", \"TTL\": 60, \"ResourceRecords\": [{\"Value\": \"${value}\"}]}}"
+        sep=","
+      done
+      echo ']}'
+      echo "EOF"
+      echo
+      echo "aws route53 change-resource-record-sets --hosted-zone-id \$ZONE_ID \\"
+      echo "  --change-batch file://straiker-dns-records.json"
+    fi
+  }
+
+  private_dns_handover_text 1 > "${file}"
+  # Bold blue on a terminal (so the customer's steps stand out from the install log); plain when the output goes to a file or NO_COLOR is set.
+  local blue="" reset=""
+  if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then blue=$'\033[1;94m'; reset=$'\033[0m'; fi
+  {
+    printf '\n%s%s%s\n' "${blue}" "==================================================================" "${reset}"
+    private_dns_handover_text 0 | while IFS= read -r line; do printf '%s%s%s\n' "${blue}" "${line}" "${reset}"; done
+    printf '%s%s%s\n' "${blue}" "==================================================================" "${reset}"
+    printf 'This page is saved in %s\n(it also has the command-line version of step 1: send it to your DNS team).\n\n' "${file}"
+  } >&2
+}
+
+private_dns_report() {
+  local zmode zid vpc alb_host host hosts unresolved=0 out
+  zmode="$(private_zone_mode)"
+  zid="$(get_metadata "private_zone_id")"
+  hosts="$(private_dns_hosts)"
+  alb_host="$(kubectl get ingress -n "${INFRA_NAMESPACE}" -o jsonpath='{range .items[*]}{.status.loadBalancer.ingress[0].hostname}{"\n"}{end}' 2>/dev/null | awk 'NF {print; exit}')"
+  vpc="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+
+  log ""
+  log "Private DNS (--dns-mode private): internal load balancer ${alb_host:-<not ready yet: kubectl get ingress -n ${INFRA_NAMESPACE}>}"
+  case "${zmode}" in
+    create | existing)
+      log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
+      ;;
+    *)
+      private_dns_handover "${alb_host}" "${vpc}" "${hosts}"
+      ;;
+  esac
+
+  # From a pod: the path SSO callbacks and the gateway use. Resolution only (busybox nslookup in the postgres image the installer
+  # already mirrors into the customer's ECR: a Docker Hub image would not pull on a network without that egress).
+  local registry_prefixed
+  registry_prefixed="$(docker_registry_with_prefix "$(get_metadata "ecr_registry")")"
+  log ""
+  log "Checking that the names resolve from inside the cluster..."
+  for host in ${hosts}; do
+    out="$(probe_run "dns-check" -n "${INFRA_NAMESPACE}" --image="${registry_prefixed}/library/postgres:16-alpine" --restart=Never --command \
+      -- sh -c 'r=$(nslookup "$1." 2>&1); ip=$(printf "%s\n" "$r" | grep -E "^Address( [0-9]+)?: +[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+( |$)" | head -n 1 | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"); if [ -n "$ip" ]; then echo "$ip"; else printf "%s\n" "$r" | grep -v "^$" | tail -n 4 | tr "\n" " "; fi' _ "${host}" 2>/dev/null | tail -n 1)"
+    if [[ "${out}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      log "  PASS  ${host} -> ${out}"
+    else
+      log "  FAIL  ${host}: ${out:-no answer}"
+      unresolved=$((unresolved + 1))
+    fi
+  done
+  # TLS from the frontend pod itself: a server-side call to the console's own name has to accept the customer's certificate. Uses the
+  # pod's own Node and its NODE_EXTRA_CA_CERTS, so it tests exactly what the application sees. Only when the name resolves.
+  if (( unresolved == 0 )) && kubectl get deploy straiker-frontend -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    local fe_host tls
+    fe_host="$(custom_domain_hostname straiker)"
+    local node_bin tls_js
+    tls_js="require('https').get('https://'+process.argv[1]+'/',r=>{console.log('TLS_OK '+r.statusCode);process.exit(0)}).on('error',e=>{console.log('TLS_FAIL '+(e.code||e.message));process.exit(1)})"
+    tls=""
+    # The image is distroless: node is at /nodejs/bin/node and not on PATH for kubectl exec.
+    for node_bin in node /nodejs/bin/node /usr/local/bin/node /usr/bin/node; do
+      tls="$(kubectl exec -n "${INFRA_NAMESPACE}" deploy/straiker-frontend -- "${node_bin}" -e "${tls_js}" "${fe_host}" 2>&1 | tail -n 1)" || true   # a failing exec (no such binary, TLS error) must not end the script (set -e + pipefail)
+      [[ "${tls}" == TLS_* ]] && break
+    done
+    if [[ "${tls}" != TLS_* ]]; then
+      log "  SKIP  could not run a TLS check inside the frontend pod (no node binary found: ${tls:-no answer}). Check from a machine in the VPC:"
+      log "          curl --cacert <your-ca.pem> https://${fe_host}/"
+    elif [[ "${tls}" == TLS_OK* ]]; then
+      log "  PASS  the frontend pod accepts the certificate of https://${fe_host}/ (${tls})"
+    else
+      log "  FAIL  the frontend pod does not accept the certificate of https://${fe_host}/: ${tls:-no answer}"
+      log "        If this is a certificate error, give the installer the CA that signed it: --ca-bundle-file <ca.pem> (re-run phase straiker-core)."
+    fi
+  fi
+  if (( unresolved > 0 )); then
+    # A zone in this account that the cluster's VPC is no longer (or not yet) associated with: say so, with the fix.
+    if [[ "${zmode}" == "existing" && -n "${zid}" && -n "${vpc}" ]]; then
+      local zone_vpcs
+      zone_vpcs="$(aws route53 get-hosted-zone --id "${zid}" --query 'VPCs[].VPCId' --output text 2>/dev/null || true)"
+      if [[ " ${zone_vpcs//$'\t'/ } " != *" ${vpc} "* ]]; then
+        log ""
+        log "The cluster's VPC ${vpc} is NOT associated with private zone ${zid}: that is why the names do not resolve. Associate it:"
+        log "  aws route53 associate-vpc-with-hosted-zone --hosted-zone-id ${zid} --vpc VPCRegion=${AWS_REGION},VPCId=${vpc}"
+      fi
+    fi
+    log ""
+    log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
+    [[ "${zmode}" == create || "${zmode}" == existing ]] || log "The steps for the DNS owner are in the "ACTION NEEDED" page above (saved in ${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt)."
+    log "the records exist and the zone is visible to the cluster's VPC. Re-run only this check any time with:"
+    log "  scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${AWS_REGION} --check-dns   (plus --profile if the install used one)"
+  else
+    log "All names resolve from inside the cluster."
+  fi
+}
+
+# --check-dns: only the DNS records/association hints and the in-cluster resolution test, for after the customer has added the
+# records. Reads everything from the install's state.
+check_private_dns_only() {
+  require_command kubectl
+  require_command aws
+  if ! dns_private; then
+    echo "ERROR: --check-dns is for installs made with --dns-mode private (this one is not)." >&2
+    exit 1
+  fi
+  [[ -n "${CLUSTER_NAME}" ]] || CLUSTER_NAME="$(get_metadata "cluster_name")"
+  [[ -n "${INFRA_NAMESPACE}" ]] || INFRA_NAMESPACE="$(get_metadata "namespace")"
+  # The probe pulls its image from this install's ECR path (<registry>/<tf prefix>/...): the prefix the install was made with, not
+  # the built-in default, which a bare --check-dns would otherwise use.
+  local saved_prefix
+  saved_prefix="$(get_metadata "tf_prefix")"
+  [[ -z "${saved_prefix}" ]] || TF_PREFIX="${saved_prefix}"
+  ensure_k8s_ready_for_charts || exit 1
+  private_dns_report
+}
+
 show_access_info() {
   if [[ "${EDGE_TYPE}" == "none" ]]; then
     local custom_domain
@@ -10206,14 +11135,18 @@ show_access_info() {
     if [[ "$(get_metadata "alb_route53_automation")" == "true" ]]; then
       log "Certificate is real and DNS-validated — no browser trust warning."
     fi
-    log "Find the ALB's DNS name with:"
-    log "  kubectl get ingress -n ${INFRA_NAMESPACE} ${EDGE_RELEASE}-alb"
-    log "then point ${custom_domain}'s DNS at it (Route53 ALIAS record, or however"
-    log "you manage that zone — this installer doesn't sync it automatically for"
-    log "alb, unlike xalb with --xalb-route53, since alb has no public DNS record"
-    log "for ExternalDNS to manage). Reachability from WorkSpaces Secure Browser (or"
-    log "whatever's on the other end) depends on its network having a path to this"
-    log "ALB's subnets — confirm that separately."
+    if dns_private; then
+      private_dns_report
+    else
+      log "Find the ALB's DNS name with:"
+      log "  kubectl get ingress -n ${INFRA_NAMESPACE} ${EDGE_RELEASE}-alb"
+      log "then point ${custom_domain}'s DNS at it (Route53 ALIAS record, or however"
+      log "you manage that zone — this installer doesn't sync it automatically for"
+      log "alb, unlike xalb with --xalb-route53, since alb has no public DNS record"
+      log "for ExternalDNS to manage). Reachability from WorkSpaces Secure Browser (or"
+      log "whatever's on the other end) depends on its network having a path to this"
+      log "ALB's subnets — confirm that separately."
+    fi
     local bastion_id
     bastion_id="$(get_metadata "alb_bastion_instance_id")"
     if [[ -n "${bastion_id}" ]]; then
@@ -10471,6 +11404,22 @@ normalize_products() {
   printf '%s\n' "${result[@]}" | sort -u | paste -sd, -
 }
 
+# --tf-prefix names the state bucket, ECR repositories and IAM roles, so a re-run must use the install's own one: without the flag it
+# comes from the state file (not the s6r-onprem default), and a different one is refused (it would rename or rebuild everything).
+restore_tf_prefix() {
+  local saved
+  saved="$(get_metadata "tf_prefix" 2>/dev/null || true)"
+  if [[ -z "${saved}" ]]; then
+    [[ "${TF_PREFIX_EXPLICIT}" == true ]] && set_metadata "tf_prefix" "${TF_PREFIX}"
+    return 0
+  fi
+  if [[ "${TF_PREFIX_EXPLICIT}" == true && "${TF_PREFIX}" != "${saved}" ]]; then
+    echo "ERROR: this install uses --tf-prefix ${saved}; it cannot change (the state bucket, image repositories and IAM roles are named by it). Re-run with --tf-prefix ${saved}, or leave the flag out." >&2
+    exit 1
+  fi
+  TF_PREFIX="${saved}"
+}
+
 capture_install_config() {
   if [[ "$(get_metadata "config_captured")" != "true" ]]; then
     cat >&2 <<'EOF'
@@ -10557,6 +11506,14 @@ EOF
         ;;
     esac
   fi
+  if [[ "$(get_metadata "dns_mode")" == "private" && "${EDGE_TYPE}" != "alb" ]]; then
+    echo "ERROR: this install is '--dns-mode private' (internal load balancer only); edge type '${EDGE_TYPE}' would replace it with another one. Re-run with --dns-mode private (or --edge-type alb)." >&2
+    exit 1
+  fi
+  if [[ "$(get_metadata "dns_mode")" == "private" && "${GATEWAY_EXPOSURE}" == "public" ]]; then
+    echo "ERROR: this install is '--dns-mode private', which has no public endpoint: --gateway-exposure must be internal or none." >&2
+    exit 1
+  fi
   set_metadata "edge_type" "${EDGE_TYPE}"
 
   if [[ "${EDGE_TYPE}" == "none" ]]; then
@@ -10600,6 +11557,49 @@ EOF
       fi
     fi
     set_metadata "custom_domain" "${CUSTOM_ORIGIN_DOMAIN}"
+
+    # --dns-mode: first-run-only, like the edge type. An install that already ran without it is a public one.
+    local remembered_dns_mode
+    remembered_dns_mode="$(get_metadata "dns_mode")"
+    if [[ -z "${remembered_dns_mode}" && -n "$(get_metadata "alb_route53_automation")" ]]; then
+      remembered_dns_mode="public"
+    fi
+    if [[ -n "${DNS_MODE}" && -n "${remembered_dns_mode}" && "${DNS_MODE}" != "${remembered_dns_mode}" ]]; then
+      echo "ERROR: this install is '--dns-mode ${remembered_dns_mode}'; the DNS mode cannot change after the first run. Use a new install name (--cluster-name) to try the other mode." >&2
+      exit 1
+    fi
+    [[ -n "${DNS_MODE}" && -z "$(get_metadata "dns_mode")" ]] && set_metadata "dns_mode" "${DNS_MODE}"
+    if dns_private; then
+      if [[ ! "${CUSTOM_ORIGIN_DOMAIN}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+        echo "ERROR: --custom-domain must be a lower-case DNS name such as valley.internal (got '${CUSTOM_ORIGIN_DOMAIN}')." >&2
+        exit 1
+      fi
+      # The zone choice can be corrected until edge-infra has used it (a first run may have stopped at the zone check); after that
+      # it is fixed, and a flag asking for another one is refused instead of silently ignored.
+      local pz_saved pz_want=""
+      pz_saved="$(get_metadata "private_zone_mode")"
+      if [[ -n "${CREATE_ZONE}" ]]; then pz_want=create; elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then pz_want=existing; fi
+      if [[ -n "${pz_saved}" && -n "${pz_want}" ]] \
+        && [[ "${pz_want}" != "${pz_saved}" || ( "${pz_want}" == existing && "${PRIVATE_ZONE_ID}" != "$(get_metadata "private_zone_id")" ) ]]; then
+        if [[ "$(get_phase_status edge-infra)" == "done" ]]; then
+          echo "ERROR: this install's private zone is already set up (mode ${pz_saved}${PRIVATE_ZONE_ID:+, saved zone $(get_metadata "private_zone_id")}); it cannot change now. Re-run without --create-zone/--private-zone-id." >&2
+          exit 1
+        fi
+        set_metadata "private_zone_mode" ""
+        set_metadata "private_zone_id" ""
+      fi
+      if [[ -z "$(get_metadata "private_zone_mode")" ]]; then
+        if [[ -n "${CREATE_ZONE}" ]]; then
+          set_metadata "private_zone_mode" "create"
+        elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then
+          set_metadata "private_zone_mode" "existing"
+          set_metadata "private_zone_id" "${PRIVATE_ZONE_ID}"
+        else
+          set_metadata "private_zone_mode" "external"
+        fi
+      fi
+      log "DNS mode: private (internal ALB, Route 53 private zone: $(get_metadata "private_zone_mode"))."
+    fi
 
     # No question asked here either — Route53 automation (a real
     # DNS-validated certificate, no --alb-certificate-arn needed) is opt-in
@@ -10855,6 +11855,13 @@ EOF
       set_metadata "provision_strategy" "${PROVISION_STRATEGY}"
       set_metadata "provision_strategy_set" "true"
     fi
+  else
+    # Your own cluster: nothing to ask, but the strategy still sizes the data tier and the replicas, so a re-run keeps it.
+    if [[ "${PROVISION_STRATEGY_EXPLICIT}" == true ]]; then
+      set_metadata "provision_strategy" "${PROVISION_STRATEGY}"
+    elif [[ -n "$(get_metadata "provision_strategy")" ]]; then
+      PROVISION_STRATEGY="$(get_metadata "provision_strategy")"
+    fi
   fi
 
   # API server exposure + NAT topology. First-run-only for the reasons given
@@ -10898,7 +11905,22 @@ EOF
   # invocation (switching VPCs mid-install isn't a thing this installer
   # supports, same reasoning as cloud_provider/provision_strategy).
   if [[ "${INSTALL_EKS}" == true && "${CLOUD_PROVIDER}" != "gke" ]]; then
-    if [[ "$(get_metadata "vpc_id_set")" == "true" ]]; then
+    # Until the cluster exists, a corrected --vpc-id/--private-subnet-ids (the first run may have stopped at the VPC preflight)
+    # replaces the saved choice; once it exists the saved one wins, and a different VPC is refused.
+    local vpc_saved_set vpc_cluster_exists=false
+    vpc_saved_set="$(get_metadata "vpc_id_set")"
+    if [[ "${vpc_saved_set}" == "true" && -n "${VPC_ID}" ]]; then
+      if [[ "$(get_phase_status eks-cluster)" == "done" ]] \
+        || aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+        vpc_cluster_exists=true
+      fi
+      if [[ "${vpc_cluster_exists}" != true ]]; then vpc_saved_set=false; fi
+    fi
+    if [[ "${vpc_saved_set}" == "true" ]]; then
+      if [[ -n "${VPC_ID}" && "${VPC_ID}" != "$(get_metadata "vpc_id")" ]]; then
+        echo "ERROR: the cluster already runs in VPC '$(get_metadata "vpc_id")' (empty = the installer's own VPC); --vpc-id ${VPC_ID} cannot change that." >&2
+        exit 1
+      fi
       VPC_ID="$(get_metadata "vpc_id")"
       PRIVATE_SUBNET_IDS="$(get_metadata "private_subnet_ids")"
       PUBLIC_SUBNET_IDS="$(get_metadata "public_subnet_ids")"
@@ -10918,9 +11940,9 @@ EOF
         if [[ "${vpc_answer}" == "existing" ]]; then
           VPC_ID="$(prompt_line 'Existing VPC ID: ' || true)"
           PRIVATE_SUBNET_IDS="$(prompt_line 'Private subnet IDs, comma-separated (>=2, one per AZ; order matters under provision_strategy=min — only the first is used): ' || true)"
-          PUBLIC_SUBNET_IDS="$(prompt_line 'Public subnet IDs, comma-separated: ' || true)"
-          if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" || -z "${PUBLIC_SUBNET_IDS}" ]]; then
-            echo "ERROR: bring-your-own-VPC needs a VPC ID and both subnet ID lists." >&2
+          PUBLIC_SUBNET_IDS="$(prompt_line 'Public subnet IDs, comma-separated (blank if the VPC has none; only an internet-facing load balancer needs them): ' || true)"
+          if [[ -z "${VPC_ID}" || -z "${PRIVATE_SUBNET_IDS}" ]]; then
+            echo "ERROR: bring-your-own-VPC needs a VPC ID and the private subnet IDs." >&2
             exit 1
           fi
         fi
@@ -10941,7 +11963,7 @@ EOF
     # resource instead of a clear error at input-resolution time.
     if [[ -n "${VPC_ID}" ]]; then
       PRIVATE_SUBNET_IDS="$(normalize_subnet_ids "${PRIVATE_SUBNET_IDS}" "--private-subnet-ids")"
-      PUBLIC_SUBNET_IDS="$(normalize_subnet_ids "${PUBLIC_SUBNET_IDS}" "--public-subnet-ids")"
+      [[ -n "${PUBLIC_SUBNET_IDS}" ]] && PUBLIC_SUBNET_IDS="$(normalize_subnet_ids "${PUBLIC_SUBNET_IDS}" "--public-subnet-ids")"
       set_metadata "private_subnet_ids" "${PRIVATE_SUBNET_IDS}"
       set_metadata "public_subnet_ids" "${PUBLIC_SUBNET_IDS}"
     fi
@@ -11229,6 +12251,17 @@ EOF
     esac
   fi
 
+  # Customer CA for the pods: validated and stored in the state, so later runs keep it without the flag.
+  if [[ -n "${CA_BUNDLE_FILE}" ]]; then
+    store_customer_ca_bundle "${CA_BUNDLE_FILE}" || exit 1
+  fi
+
+  # Private DNS mode: check the certificate and zone now, with the region and credentials known, before anything is built.
+  # Runs on every invocation (not only the first): a certificate can expire between runs.
+  if dns_private; then
+    check_private_dns_inputs "$(get_metadata "alb_certificate_arn")" || exit 1
+  fi
+
   set_metadata "config_captured" "true"
 
   log "Config in use: aws_profile=${AWS_PROFILE_OPT:-<default>} aws_region=${AWS_REGION} install_eks=${INSTALL_EKS} cluster_name=${CLUSTER_NAME} namespace=${INFRA_NAMESPACE} products=${PRODUCTS_OPT:-<none>} ai_provider_mode=${AI_PROVIDER_MODE:-<n/a>} straiker_customer_name=${STRAIKER_CUSTOMER_NAME}"
@@ -11279,7 +12312,17 @@ run_phase() {
   local status
   status="$(get_phase_status "${phase}")"
 
-  if [[ "${FORCE_RERUN}" != true && "${status}" == "done" ]]; then
+  # --rerun-phase forces each selected phase once: a phase that is started forced leaves the list, so a later pass (the
+  # wrapper resumes without the flag) does not restart one that is waiting, but still forces the ones not reached yet.
+  local force=false pending
+  pending=" $(get_metadata "rerun_pending") "
+  if [[ "${pending}" == *" ${phase} "* ]]; then
+    force=true
+    pending="${pending/ ${phase} / }"
+    set_metadata "rerun_pending" "$(xargs <<<"${pending}")"
+  fi
+  FORCE_RERUN="${force}"
+  if [[ "${force}" != true && "${status}" == "done" ]]; then
     log "Skipping '${phase}' (already done). Use --rerun-phase to force."
     return
   fi
@@ -11407,6 +12450,8 @@ main() {
     if [[ -n "${AWS_PROFILE_OPT}" ]]; then
       export AWS_PROFILE="${AWS_PROFILE_OPT}"
     fi
+    # A re-run without --aws-region/AWS_REGION uses the install's own region, not the shell's default one.
+    if [[ -z "${AWS_REGION}" && -f "${STATE_FILE}" ]]; then AWS_REGION="$(get_metadata "aws_region" 2>/dev/null || true)"; fi
     resolve_aws_region
   fi
   ensure_state_file
@@ -11426,7 +12471,13 @@ main() {
     exit 0
   fi
 
+  if [[ "${CHECK_DNS}" == true ]]; then
+    check_private_dns_only
+    exit 0
+  fi
+
   check_state_matches_cluster
+  restore_tf_prefix
   validate_cluster_name
   capture_install_config
   require_defend_prereqs
@@ -11438,6 +12489,16 @@ main() {
   fi
   require_resource_ack
   build_phase_list
+  # --rerun-phase: remember which phases to force (and for which selection). A run without it keeps that list only for the same
+  # --phase/--from-phase selection (the wrapper's next passes); any other run drops it.
+  local rerun_selection="${SELECT_PHASE}|${START_PHASE}"
+  if [[ "${FORCE_RERUN}" == true ]]; then
+    set_metadata "rerun_pending" "${RUN_PHASES[*]}"
+    set_metadata "rerun_selection" "${rerun_selection}"
+  elif [[ "${STRAIKER_RESUME_PASS:-}" != "1" || "$(get_metadata "rerun_selection")" != "${rerun_selection}" ]]; then
+    # Only the wrapper's own next passes (STRAIKER_RESUME_PASS) continue a --rerun-phase run; any other run starts clean.
+    set_metadata "rerun_pending" ""
+  fi
   set_install_status "in_progress" "Installer started."
   set_metadata "install_eks" "${INSTALL_EKS}"
   set_metadata "aws_region" "${AWS_REGION}"
@@ -11457,6 +12518,7 @@ main() {
     fi
   done
 
+  set_metadata "rerun_pending" ""
   set_install_status "done" "Installer completed."
   log "Install completed successfully."
   log "State file: ${STATE_FILE}"

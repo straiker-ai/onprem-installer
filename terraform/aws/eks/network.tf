@@ -54,7 +54,7 @@ data "aws_subnet" "private" {
 }
 
 resource "aws_ec2_tag" "public_elb" {
-  count       = local.create_vpc ? 0 : length(var.public_subnet_ids)
+  count       = local.create_vpc ? 0 : length(coalesce(var.public_subnet_ids, []))
   resource_id = var.public_subnet_ids[count.index]
   key         = "kubernetes.io/role/elb"
   value       = "1"
