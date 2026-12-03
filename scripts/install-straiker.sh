@@ -187,6 +187,14 @@ SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
 # --data-layer: also create the AWS backends of the pathfinder suite (SQS queues, Kinesis streams, S3 buckets, Pod Identity
 # roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch, like --saas-frontend).
 PATHFINDER="${PATHFINDER:-false}"
+# --pathfinder: the Skywalker bridge's receiver (an NLB customers' gateways send OTLP to). Exposure private (internal NLB, VPC only; the
+# default) or public (internet-facing). The NLB terminates TLS (the bridge's envoy listens plain on 443), so both need an ACM certificate
+# in the cluster's region: the customer's own (--bridge-cert-arn) or one the installer issues for --bridge-domain (DNS validation, as for
+# the gateway). The host name defaults to sink.<custom domain> (SaaS: sink[-region].<env>.straiker.ai). Remembered in install state.
+BRIDGE_EXPOSURE="${BRIDGE_EXPOSURE:-}"
+BRIDGE_CERT_ARN="${BRIDGE_CERT_ARN:-}"
+BRIDGE_DOMAIN="${BRIDGE_DOMAIN:-}"
+BRIDGE_ALLOWED_CIDRS="${BRIDGE_ALLOWED_CIDRS:-}"
 # --data-layer: also create surveyor's AWS backend (blob bucket, Pod Identity roles) and its "prism" Aurora database, and install
 # surveyor (prism, job-watcher, scanners) with platform-services. Remembered in install state; once on it stays on.
 SURVEYOR="${SURVEYOR:-false}"
@@ -899,6 +907,14 @@ Options:
   --saas-frontend                  With --data-layer: also create the AWS backends of the SaaS frontend (DynamoDB
                                    environment + guardrail tables, Kinesis audit stream) and a Pod Identity role for
                                    the frontend. Remembered in install state; needs a SaaS-style frontend image.
+  --bridge-exposure <private|public>  With --pathfinder: who can reach the Skywalker bridge receiver. private (default): internal NLB,
+                                   VPC only. public: internet-facing NLB (set --bridge-allowed-cidrs). Remembered in install state.
+  --bridge-domain <name>           The bridge receiver's host name, such as sink.customer.com (default sink.<--custom-domain>). The installer
+                                   points it at the load balancer (Route53 zone in this account) or prints the record to add.
+  --bridge-cert-arn <arn>          Your ACM certificate (in the cluster's region) for that name. Without it the installer issues one for
+                                   --bridge-domain (DNS validation; the record goes to the Route53 zone or is printed). The NLB terminates TLS.
+  --bridge-allowed-cidrs <a,b>     With --bridge-exposure public: source ranges the receiver accepts (comma-separated). Empty = any
+                                   address (a warning is logged).
   --pathfinder                     With --data-layer: also create the AWS backends of the pathfinder suite as SaaS runs
                                    them (SQS work and ingest queues, Kinesis turns / turns-flagged / detection-events
                                    streams, kb-artifacts / skywalker / cosmos buckets) and Pod Identity roles for pathfinder,
@@ -2165,6 +2181,22 @@ parse_args() {
       --pathfinder)
         PATHFINDER=true
         shift
+        ;;
+      --bridge-exposure)
+        BRIDGE_EXPOSURE=${2:-}
+        shift 2
+        ;;
+      --bridge-cert-arn)
+        BRIDGE_CERT_ARN=${2:-}
+        shift 2
+        ;;
+      --bridge-domain)
+        BRIDGE_DOMAIN=${2:-}
+        shift 2
+        ;;
+      --bridge-allowed-cidrs)
+        BRIDGE_ALLOWED_CIDRS=${2:-}
+        shift 2
         ;;
       --surveyor)
         SURVEYOR=true
@@ -7742,6 +7774,220 @@ install_surveyor() {
     --set-string "config.workerEnv.AWS_REGION=${AWS_REGION}"
 }
 
+# Bridge receiver certificate without --bridge-cert-arn: request (or reuse) an ACM certificate for the host name, write its DNS
+# validation record to the Route53 zone for the name in this account (or print it for whoever hosts the zone), and wait until it is
+# ISSUED (the NLB's TLS listener needs it). Sets bridge_cert_arn / bridge_cert_source=issued. Same approach as phase gateway-cert.
+bridge_cert_issue() {
+  local domain=$1 cert rec rname rtype rvalue zone status n waits=60
+  cert="$(get_metadata "bridge_cert_arn")"
+  [[ "$(get_metadata "bridge_cert_source")" == "issued" ]] || cert=""
+  [[ -n "${cert}" ]] || cert="$(gateway_cert_find "${domain}")"
+  if [[ -z "${cert}" ]]; then
+    cert="$(aws acm request-certificate --region "${AWS_REGION}" --domain-name "${domain}" --validation-method DNS \
+      --tags "Key=straiker:cluster,Value=${CLUSTER_NAME}" "Key=managed_by,Value=straiker-installer" \
+      --query CertificateArn --output text)" || { mark_phase_blocked "Could not request an ACM certificate for ${domain}."; return 1; }
+    log "Requested ACM certificate for the bridge receiver ${domain}: ${cert}"
+  else
+    log "Reusing ACM certificate for ${domain}: ${cert}"
+  fi
+  set_metadata "bridge_cert_arn" "${cert}"
+  set_metadata "bridge_cert_source" "issued"
+  status="$(gateway_cert_status "${cert}")"
+  if [[ "${status}" != "ISSUED" ]]; then
+    zone="$(gateway_find_zone "${domain}")"
+    rec="$(gateway_cert_validation_record "${cert}")"
+    if [[ -n "${rec}" ]]; then
+      read -r rname rtype rvalue <<<"${rec}"
+      if [[ -n "${zone}" ]]; then
+        route53_upsert "${zone}" "${rname}" "${rtype}" "${rvalue}" \
+          || { mark_phase_blocked "Could not write the validation record to Route53 zone ${zone} (needs route53:ChangeResourceRecordSets)."; return 1; }
+        log "Wrote the bridge certificate's DNS validation record to Route53 zone ${zone}."
+      else
+        waits=20 # a person has to add the record: do not wait as long
+        log "No public Route53 zone for ${domain} in this account. ADD THIS DNS RECORD where ${domain} is hosted (the bridge step waits for it):"
+        log "    ${rname}  ${rtype}  ${rvalue}"
+      fi
+    fi
+    for n in $(seq 1 "${waits}"); do
+      status="$(gateway_cert_status "${cert}")"
+      [[ "${status}" == "ISSUED" ]] && break
+      [[ "${status}" == "FAILED" || "${status}" == "VALIDATION_TIMED_OUT" || "${status}" == "REVOKED" || "${status}" == "EXPIRED" ]] && break
+      sleep 15
+    done
+  fi
+  if [[ "${status}" != "ISSUED" ]]; then
+    mark_phase_blocked "The bridge certificate ${cert} is '${status:-unknown}', not ISSUED. DNS validation needs this record where ${domain} is hosted: ${rname:-?}  ${rtype:-?}  ${rvalue:-?}. Re-run the phase once it is added."
+    return 1
+  fi
+  log "The bridge certificate is issued."
+}
+
+# After the receiver's NLB exists: point the host name at it (Route53 zone for the name in this account), or print the record to add.
+bridge_dns_ensure() {
+  local domain=$1 host=$2 zone
+  [[ -n "${domain}" ]] || { log "Bridge receiver address: ${host}. Point the host name of its certificate at it (CNAME)."; return 0; }
+  # --dns-mode private: the name lives in the private zone. When the installer owns the zone (create / existing) it writes the record
+  # there; otherwise the private DNS handover page lists it for the customer's DNS team.
+  if [[ "$(get_metadata "dns_mode")" == "private" ]]; then
+    case "$(get_metadata "private_zone_mode")" in
+      create | existing)
+        zone="$(get_metadata "private_zone_id")"
+        if [[ -n "${zone}" ]] && route53_upsert "${zone}" "${domain}" CNAME "${host}"; then
+          log "Pointed ${domain} at the bridge receiver (private zone ${zone})."
+        else
+          log "WARNING: could not write the DNS record for ${domain} into private zone ${zone:-?}: add  ${domain}  CNAME  ${host}"
+        fi
+        ;;
+      *) log "The bridge receiver's record (${domain} CNAME ${host}) is on the private DNS handover page." ;;
+    esac
+    return 0
+  fi
+  zone="$(gateway_find_zone "${domain}")"
+  if [[ -z "${zone}" ]]; then
+    log "ADD THIS DNS RECORD where ${domain} is hosted:  ${domain}  CNAME  ${host}"
+    set_metadata "bridge_dns_record" "${domain} CNAME ${host}"
+    return 0
+  fi
+  route53_upsert "${zone}" "${domain}" CNAME "${host}" \
+    || { log "WARNING: could not write the DNS record for ${domain} (needs route53:ChangeResourceRecordSets): ${domain}  CNAME  ${host}"; return 0; }
+  log "Pointed ${domain} at the bridge receiver (Route53 zone ${zone}). Customers send OTLP to https://${domain}"
+}
+
+# Skywalker bridge (--pathfinder): the L7 detect/protect receiver customers' gateways send traces to. It writes assembled traces to the
+# skywalker bucket and notifies pathfinder through its SQS queue (both made by aws-data with --pathfinder; Pod Identity role bridge_data),
+# and calls pathfinder through the api-gateway with the gateway client. Its chart values are under straiker.bridge, and its credentials
+# are an existing Secret (the chart's own is skipped, see scripts/sync-bridge-chart.sh), so it has its own install.
+install_bridge() {
+  local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-bridge" tag reg ns_url="${INFRA_NAMESPACE}.svc.cluster.local" gw
+  local internal_key client_id="" client_secret=""
+  [[ -d "${chart}" ]] || { mark_phase_blocked "No ${chart}."; return 1; }
+  tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
+  if [[ "${tag}" == "unreleased" ]]; then
+    mark_phase_blocked "The bridge chart is vendored without a released image (appVersion 'unreleased'). Build and push the onprem-v<version> image (straiker-ai/skywalker, branch onprem/release-next), then run scripts/sync-bridge-chart.sh <tag>."
+    return 1
+  fi
+  if [[ -z "$(get_metadata "pathfinder_queue_urls_pathfinder")" || -z "$(get_metadata "pathfinder_bucket_names_skywalker")" ]]; then
+    mark_phase_blocked "No pathfinder queue or skywalker bucket in install state. Run phase 'aws-data' with --pathfinder first."
+    return 1
+  fi
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) is missing. Run phase 'shared-secrets' first."
+    return 1
+  fi
+  # The gateway client (as SaaS: the S2S Cognito client "api"). It exists with --saas-auth; without it the bridge starts but its calls
+  # to the gateway are refused, so say so.
+  if saas_auth_on; then
+    client_id="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
+    client_secret="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
+  fi
+  if [[ -z "${client_id}" || -z "${client_secret}" ]]; then
+    log "WARNING: no gateway client for the bridge (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to pathfinder through the gateway will be refused."
+  fi
+  # Receiver exposure: flag > remembered > private. The NLB terminates TLS, so a certificate is always needed; the AWS Load Balancer
+  # Controller provisions it (the Service annotations are controller annotations).
+  local mode cert cidrs scheme domain
+  mode="${BRIDGE_EXPOSURE:-$(get_metadata "bridge_exposure")}"
+  mode="${mode:-private}"
+  case "${mode}" in private | public) ;; *)
+    mark_phase_blocked "--bridge-exposure must be private or public (got '${mode}')."
+    return 1
+    ;;
+  esac
+  cidrs="${BRIDGE_ALLOWED_CIDRS:-$(get_metadata "bridge_allowed_cidrs")}"
+  domain="${BRIDGE_DOMAIN:-$(get_metadata "bridge_domain")}"
+  if [[ -z "${domain}" && -n "$(get_metadata "custom_domain")" ]]; then domain="$(custom_domain_hostname sink)"; fi
+  if [[ -n "${domain}" && ! "${domain}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
+    mark_phase_blocked "--bridge-domain must be a lower-case host name such as sink.customer.com (got '${domain}')."
+    return 1
+  fi
+  if [[ -n "${BRIDGE_CERT_ARN}" ]]; then
+    cert="${BRIDGE_CERT_ARN}"
+    if [[ ! "${cert}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
+      mark_phase_blocked "--bridge-cert-arn must be an ACM certificate ARN (got '${cert}')."
+      return 1
+    fi
+    if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
+      mark_phase_blocked "The bridge certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region."
+      return 1
+    fi
+    set_metadata "bridge_cert_arn" "${cert}"
+    set_metadata "bridge_cert_source" "own"
+  elif [[ "$(get_metadata "bridge_cert_source")" == "own" ]]; then
+    cert="$(get_metadata "bridge_cert_arn")"
+  elif [[ "$(get_metadata "dns_mode")" == "private" ]]; then
+    # ACM validates a public certificate through public DNS, which a private name does not have.
+    mark_phase_blocked "--dns-mode private: the bridge receiver's name has no public DNS, so the installer cannot issue its certificate. Pass --bridge-cert-arn <your ACM certificate in ${AWS_REGION}> for ${domain:-the bridge host name}."
+    return 1
+  else
+    if [[ -z "${domain}" ]]; then
+      mark_phase_blocked "The bridge receiver needs TLS and a name: pass --bridge-domain <name> (the installer issues the certificate) or --bridge-cert-arn <ACM certificate in ${AWS_REGION}>; --custom-domain gives the default sink.<domain>."
+      return 1
+    fi
+    bridge_cert_issue "${domain}" || return 1
+    cert="$(get_metadata "bridge_cert_arn")"
+  fi
+  if ! kubectl get deploy aws-load-balancer-controller -n kube-system >/dev/null 2>&1; then
+    mark_phase_blocked "The bridge receiver's load balancer needs the AWS Load Balancer Controller (deployment aws-load-balancer-controller in kube-system)."
+    return 1
+  fi
+  if [[ "${mode}" == "public" && -z "${cidrs}" ]]; then
+    log "WARNING: --bridge-exposure public without --bridge-allowed-cidrs: the bridge receiver accepts connections from any address."
+  fi
+  set_metadata "bridge_exposure" "${mode}"
+  set_metadata "bridge_cert_arn" "${cert}"
+  set_metadata "bridge_allowed_cidrs" "${cidrs}"
+  set_metadata "bridge_domain" "${domain}"
+  scheme="internal"; [[ "${mode}" == "public" ]] && scheme="internet-facing"
+  local -a bridge_lb=(
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme=${scheme}"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-type=external"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-cert=${cert}"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-ports=443"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-negotiation-policy=ELBSecurityPolicy-TLS13-1-2-2021-06"
+  )
+  if [[ "${mode}" == "public" && -n "${cidrs}" ]]; then
+    bridge_lb+=(--set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/load-balancer-source-ranges=${cidrs//,/\\,}")
+  fi
+  gw="http://api-gateway.${ns_url}:443"
+  kubectl create secret generic bridge-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=COGNITO_TOKEN_URL="${gw}/auth/token" --from-literal=COGNITO_CLIENT_ID="${client_id}" \
+    --from-literal=COGNITO_CLIENT_SECRET="${client_secret}" --from-literal=VERCEL_API_KEY="${internal_key}" \
+    --from-literal=INTERNAL_OTLP_EXPORT_TOKEN="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  reg="$(docker_registry_with_prefix "${ecr_registry}")"
+  log "Installing the Skywalker bridge (${tag})..."
+  helm upgrade --install bridge "${chart}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${chart}/values-onprem.yaml" \
+    --set-string "straiker.bridge.image.registry=${reg}/straiker" --set-string "straiker.bridge.image.version=${tag}" \
+    --set-string "straiker.bridge.existingSecret=bridge-secrets-onprem" \
+    --set-string "straiker.bridge.app.region=${AWS_REGION}" \
+    --set-string "straiker.bridge.exporter.bucket=$(get_metadata "pathfinder_bucket_names_skywalker")" \
+    --set-string "straiker.bridge.exporter.traceSqsUrl=$(get_metadata "pathfinder_queue_urls_pathfinder")" \
+    --set-string "straiker.bridge.compass.url=${gw}/internal/compass/v1" \
+    --set-string "straiker.bridge.pathfinder.url=${gw}/internal/detection" \
+    --set-string "straiker.bridge.policies.url=${gw}" \
+    --set-string "straiker.bridge.cognito.tokenUrl=${gw}/auth/token" \
+    --set-string "straiker.bridge.vercelAPI.service=http://straiker-frontend-service.${ns_url}" \
+    --set-string "straiker.bridge.envoy.image.repository=${reg}/envoyproxy/envoy" \
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-name=$(printf '%s' "${CLUSTER_NAME}-sink" | cut -c1-32)" \
+    ${bridge_lb[@]+"${bridge_lb[@]}"}
+  # The receiver's address: the customer points the host name of the certificate at it (CNAME / Route53 alias).
+  local nlb="" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    nlb="$(kubectl get svc bridge-envoy-public -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+    [[ -n "${nlb}" ]] && break
+    sleep 10
+  done
+  if [[ -n "${nlb}" ]]; then
+    set_metadata "bridge_nlb_hostname" "${nlb}"
+    log "Bridge receiver (${mode}): ${nlb}"
+    bridge_dns_ensure "${domain}" "${nlb}"
+  else
+    log "WARNING: the bridge receiver's load balancer has no address yet: check 'kubectl get svc bridge-envoy-public -n ${INFRA_NAMESPACE}'."
+  fi
+}
+
 # pathfinder's 3rd-party services (--pathfinder): agent-scanner (scheduler + worker; Liquibase schema first) and ingest-api (webhook +
 # SQS consumer). Both use the data tier's "agent_scanner" database and the SQS ingest queue made by aws-data. Their charts' values
 # are under straiker.agentscanner / straiker.ingestapi, so they have their own install instead of the platform-service loop.
@@ -7996,6 +8242,7 @@ phase_platform_services() {
   done
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then install_surveyor "${ecr_registry}" || return; fi
   if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_3p_services "${ecr_registry}" || return; fi
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_bridge "${ecr_registry}" || return; fi
   apply_ha_pdbs "${INFRA_NAMESPACE}" foundation-deployment grid-deployment portico-deployment registry-deployment api-gateway api-gateway-deployment
 }
 
