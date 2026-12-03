@@ -164,6 +164,17 @@ output "saas_frontend" {
   } : null
 }
 
+output "pathfinder" {
+  description = "Pathfinder backends (null when var.pathfinder is null): queue URLs and names, stream names and ARNs, bucket names."
+  value = local.pathfinder ? {
+    queue_urls   = { for k, q in aws_sqs_queue.pathfinder : k => q.url }
+    queue_names  = { for k, q in aws_sqs_queue.pathfinder : k => q.name }
+    stream_names = { for k, s in aws_kinesis_stream.pathfinder : k => s.name }
+    stream_arns  = { for k, s in aws_kinesis_stream.pathfinder : k => s.arn }
+    bucket_names = { for k, b in aws_s3_bucket.pathfinder : k => b.bucket }
+  } : null
+}
+
 output "cognito_triggers" {
   description = "The Cognito trigger Lambdas (null when var.cognito_triggers has no lambda_code): function names and ARNs, and the client the PAT exchange uses."
   value = local.triggers_on ? {

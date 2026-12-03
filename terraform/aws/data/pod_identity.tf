@@ -132,6 +132,51 @@ data "aws_iam_policy_document" "pod" {
   }
 
   dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid = "PathfinderQueues"
+      actions = [
+        "sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:ReceiveMessage", "sqs:DeleteMessage",
+        "sqs:SendMessage", "sqs:ChangeMessageVisibility",
+      ]
+      resources = [for q in aws_sqs_queue.pathfinder : q.arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid = "PathfinderStreams"
+      actions = [
+        "kinesis:PutRecord", "kinesis:PutRecords", "kinesis:DescribeStream", "kinesis:DescribeStreamSummary",
+        "kinesis:ListShards", "kinesis:GetShardIterator", "kinesis:GetRecords",
+      ]
+      resources = [for s in aws_kinesis_stream.pathfinder : s.arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid       = "PathfinderBuckets"
+      actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListBucket"]
+      resources = flatten([for b in aws_s3_bucket.pathfinder : [b.arn, "${b.arn}/*"]])
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid     = "PathfinderBedrock"
+      actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+      resources = [
+        "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/*",
+        "arn:aws:bedrock:*::foundation-model/*",
+      ]
+    }
+  }
+
+  dynamic "statement" {
     for_each = length(each.value.bedrock_invoke) > 0 ? [1] : []
     content {
       sid       = "BedrockInvoke"
