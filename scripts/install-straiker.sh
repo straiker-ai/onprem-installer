@@ -184,6 +184,9 @@ RESET_ADMIN_PASSWORD="${RESET_ADMIN_PASSWORD:-false}"
 # --data-layer: also create the AWS backends of the SaaS frontend (full DynamoDB tables, Kinesis audit stream,
 # frontend IAM via Pod Identity). Remembered in install state; once on it stays on (--saas-frontend is a one-way switch).
 SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
+# --data-layer: also create the AWS backends of the pathfinder suite (SQS queues, Kinesis streams, S3 buckets, Pod Identity
+# roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch, like --saas-frontend).
+PATHFINDER="${PATHFINDER:-false}"
 
 # Platform api-gateway exposure: public (default; internet-facing NLB with TLS), internal (internal NLB, VPC only: ask for it with
 # --gateway-exposure internal), none (ClusterIP). Remembered in install state. public needs --gateway-cert-arn (ACM certificate in the
@@ -870,6 +873,10 @@ Options:
   --saas-frontend                  With --data-layer: also create the AWS backends of the SaaS frontend (DynamoDB
                                    environment + guardrail tables, Kinesis audit stream) and a Pod Identity role for
                                    the frontend. Remembered in install state; needs a SaaS-style frontend image.
+  --pathfinder                     With --data-layer: also create the AWS backends of the pathfinder suite as SaaS runs
+                                   them (SQS work and ingest queues, Kinesis turns / turns-flagged / detection-events
+                                   streams, kb-artifacts / skywalker / cosmos buckets) and Pod Identity roles for pathfinder,
+                                   3rd-party ingest-api and agent-scanner. Remembered in install state.
   --defend-engine v3               Accepted and ignored (Argus v1 was removed; Argus v3 is the only detection engine and runs on
                                    the AWS data tier). v1 is refused.
   --inference-profile <production|test>
@@ -2095,6 +2102,10 @@ parse_args() {
         ;;
       --saas-frontend)
         SAAS_FRONTEND=true
+        shift
+        ;;
+      --pathfinder)
+        PATHFINDER=true
         shift
         ;;
       --gateway-exposure)
@@ -3667,6 +3678,29 @@ phase_aws_data() {
 
   # SaaS frontend backends: remembered, one-way (a later run without the flag must not make Terraform destroy them).
   [[ "${SAAS_FRONTEND}" == "true" ]] && set_metadata "saas_frontend" "true"
+  # Pathfinder backends: remembered, one-way (a later run without the flag must not make Terraform destroy the queues and buckets).
+  [[ "${PATHFINDER}" == "true" ]] && set_metadata "pathfinder" "true"
+  local pathfinder_on=false pathfinder_identities=""
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then
+    pathfinder_on=true
+    # Service accounts as the SaaS pathfinder charts name them (the charts' ServiceAccounts must match).
+    pathfinder_identities='"pathfinder": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-pathfinder-sa",
+      "pathfinder_data": true
+    },
+    "3p-ingest-api": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-3p-ingest-api-sa",
+      "secret_prefixes_read": ["'"${CLUSTER_NAME}"'/platform/"],
+      "pathfinder_data": true
+    },
+    "3p-scanner": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-3p-scanner-sa",
+      "pathfinder_data": true
+    },'
+  fi
   # The frontend always gets a role: the console's user management calls the Cognito admin APIs (without a role the
   # pod would run as the node role and be refused). SaaS backends are added to it with --saas-frontend.
   local saas_frontend_on=false saas_frontend_data=false
@@ -3703,6 +3737,7 @@ phase_aws_data() {
 {
   "pod_identities": {
     ${saas_frontend_identity}
+    ${pathfinder_identities}
     "data-bootstrap": {
       "namespace": "${INFRA_NAMESPACE}",
       "service_account": "straiker-data",
@@ -3800,6 +3835,8 @@ EOF
   export TF_VAR_ses_domains TF_VAR_ses_existing
   if [[ "${saas_frontend_on}" == "true" ]]; then TF_VAR_saas_frontend='{}'; else TF_VAR_saas_frontend='null'; fi
   export TF_VAR_saas_frontend
+  if [[ "${pathfinder_on}" == "true" ]]; then TF_VAR_pathfinder='{}'; else TF_VAR_pathfinder='null'; fi
+  export TF_VAR_pathfinder
   # --saas-auth: the security groups first (foundation's internal load balancer needs its own before it exists), the triggers
   # themselves once the zip is uploaded and the load balancer has an address (phase cognito-triggers re-runs this phase).
   TF_VAR_cognito_trigger_network=false
@@ -3952,6 +3989,16 @@ EOF
     saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
     for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
       set_metadata "saas_${cf}" "$(printf '%s' "${saas_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("'"${cf}"'",""))' 2>/dev/null || true)"
+    done
+  fi
+  if [[ "${pathfinder_on}" == "true" ]]; then
+    # Queue URLs, stream names and bucket names for the pathfinder charts (read back with get_metadata "pathfinder_<name>").
+    local pf_json pf_key
+    pf_json="$(tofu -chdir="${DATA_DIR}" output -json pathfinder 2>/dev/null || echo '{}')"
+    for pf_key in queue_urls.pathfinder queue_urls.ingest stream_names.turns stream_names.turns-flagged stream_names.detection-events \
+      stream_arns.turns stream_arns.turns-flagged stream_arns.detection-events \
+      bucket_names.kb-artifacts bucket_names.skywalker bucket_names.cosmos; do
+      set_metadata "pathfinder_${pf_key//./_}" "$(printf '%s' "${pf_json}" | python3 -c 'import json,sys; g,k=sys.argv[1].split(".",1); print(((json.load(sys.stdin) or {}).get(g) or {}).get(k,""))' "${pf_key}" 2>/dev/null || true)"
     done
   fi
   local ses_json

@@ -576,6 +576,22 @@ variable "saas_frontend" {
   default = null
 }
 
+# ---------------------------------------------------------------- Pathfinder
+
+variable "pathfinder" {
+  description = <<-EOT
+    AWS backends of the pathfinder suite (pathfinder, 3rd-party ingest-api and agent-scanner), as SaaS runs them: SQS queues
+    (pathfinder's work queue, ingest-api's FIFO queue), Kinesis streams (turns, turns-flagged, detection-events) and S3
+    buckets (kb-artifacts, skywalker, cosmos). null (default) = none. Access: pod_identities.<key>.pathfinder_data.
+  EOT
+  type = object({
+    stream_retention_hours  = optional(number, 24)
+    queue_retention_seconds = optional(number, 345600)
+    cosmos_transitions      = optional(bool, true) # cosmos: STANDARD_IA after 30 days, GLACIER after 90 (as SaaS)
+  })
+  default = null
+}
+
 # ---------------------------------------------------------------- Pod Identity
 
 variable "pod_identities" {
@@ -591,6 +607,7 @@ variable "pod_identities" {
       secret_prefixes_read   Secrets Manager name prefixes this role may read (get/describe)
       dynamodb_query         keys of dynamodb_tables whose apiKey-index this role may query
       saas_frontend_data     read/write the SaaS environment + guardrail tables (and their indexes) and put audit records
+      pathfinder_data        use the pathfinder queues, streams and buckets (var.pathfinder) and invoke Bedrock models (as SaaS's pathfinder role)
       cognito_admin          manage users in the Cognito user pools (console invites, SSO providers, role changes)
       ses_send               allow ses:SendEmail/SendRawEmail on identities in this account (connect email)
       bedrock_invoke         Bedrock model / inference-profile / project ARNs this role may bedrock:InvokeModel on (argus-v3 context review)
@@ -611,6 +628,7 @@ variable "pod_identities" {
     secret_prefixes_read = optional(list(string), [])
     dynamodb_query       = optional(list(string), [])
     saas_frontend_data   = optional(bool, false)
+    pathfinder_data      = optional(bool, false)
     bedrock_invoke       = optional(list(string), [])
     ses_send             = optional(bool, false)
     cognito_admin        = optional(bool, false)
