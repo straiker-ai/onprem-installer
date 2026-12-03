@@ -10282,9 +10282,15 @@ private_dns_report() {
       ;;
     *)
       log "The zone for ${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")} is not managed by this installer. Its owner has to add these records (type CNAME, or an alias A record to the load balancer if the zone is in Route 53):"
-      local h
+      local h gw_lb
+      # The API gateway has its own internal network load balancer, not the console's ALB.
+      gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
       for h in ${hosts}; do
-        log "  ${h}  ->  ${alb_host:-<load balancer DNS name>}"
+        if [[ "${h}" == "$(custom_domain_hostname api)" ]]; then
+          log "  ${h}  ->  ${gw_lb:-<the api-gateway load balancer: kubectl get svc api-gateway -n ${INFRA_NAMESPACE}>}"
+        else
+          log "  ${h}  ->  ${alb_host:-<load balancer DNS name>}"
+        fi
       done
       log ""
       log "The cluster's VPC (${vpc:-<vpc id>}) must also be able to resolve that zone. Either associate the zone with it:"
