@@ -10611,6 +10611,57 @@ PYEOF
 # cluster. The second part matters most: SSO callbacks and the gateway call the console's own URL from pods, which use the
 # cluster's DNS, not the DNS of an administrator's laptop. A failed check is reported, never fatal: the install itself is
 # complete, the name just is not reachable yet (records not added, zone not associated).
+# --dns-mode private with a zone this installer does not manage (a zone in another AWS account, or on the customer's own DNS): a
+# self-contained set of steps for whoever owns the DNS, printed as a clearly separated block and saved as a file to hand over.
+# $1 = console ALB hostname, $2 = cluster VPC id, $3 = host names (one per line).
+private_dns_handover() {
+  local alb_host=$1 vpc=$2 hosts=$3 domain region gw_lb h file value line
+  domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
+  region="${AWS_REGION}"
+  gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+  [[ -n "${alb_host}" ]] || alb_host="<not ready yet: kubectl get ingress -n ${INFRA_NAMESPACE}>"
+  [[ -n "${gw_lb}" ]] || gw_lb="<not ready yet: kubectl get svc api-gateway -n ${INFRA_NAMESPACE}>"
+  [[ -n "${vpc}" ]] || vpc="<cluster VPC id>"
+  file="${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt"
+  mkdir -p "${HOME}/.straiker"
+  {
+    echo "ACTION REQUIRED BY THE OWNER OF THE DNS ZONE FOR ${domain}"
+    echo "Straiker is installed (cluster ${CLUSTER_NAME}, region ${region}). The console is not reachable until the two steps below are done."
+    echo "The installer changed no DNS: the zone is not managed by it."
+    echo
+    echo "STEP 1 - Add these 3 records to the zone ${domain} (type CNAME, TTL 60; in Route 53: Hosted zones > the zone > Create record):"
+    for h in ${hosts}; do
+      if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+      printf '    %-42s CNAME  %s\n' "${h}" "${value}"
+    done
+    echo
+    echo "STEP 2 - Let the cluster's network resolve the zone."
+    echo "  The cluster's VPC is ${vpc} (region ${region}). Replace <ZONE_ID> with the ID of the zone (Route 53 > Hosted zones)."
+    echo
+    echo "  A. Zone is a Route 53 private hosted zone in ANOTHER AWS account than the cluster: attach the VPC, in this order."
+    echo "     (The Route 53 console cannot do this across accounts: use the AWS CLI.)"
+    echo "     a) In the ZONE's account:"
+    echo "          aws route53 create-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo "     b) In the CLUSTER's account (the one that owns the VPC; wait for PENDING to finish, about a minute):"
+    echo "          aws route53 associate-vpc-with-hosted-zone --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo "     c) In the ZONE's account (cleanup):"
+    echo "          aws route53 delete-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${region},VPCId=${vpc}"
+    echo
+    echo "  B. DNS is somewhere else (on-premises DNS, a central DNS VPC): forward queries for ${domain} from the cluster's VPC to your DNS servers"
+    echo "     (a Route 53 Resolver outbound endpoint plus a forwarding rule for ${domain} associated with ${vpc}, or a CoreDNS forwarder)."
+    echo
+    echo "WHEN DONE - on the machine that ran the installer, check that the names resolve from inside the cluster (expect PASS for all 3 names):"
+    echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
+  } > "${file}"
+  log ""
+  log "################################################################################"
+  log "##  ACTION REQUIRED: DNS for ${domain}"
+  log "################################################################################"
+  while IFS= read -r line; do log "${line}"; done < "${file}"
+  log "################################################################################"
+  log "(This text is saved in ${file} to hand to the DNS owner.)"
+}
+
 private_dns_report() {
   local zmode zid vpc alb_host host hosts unresolved=0 out
   zmode="$(private_zone_mode)"
@@ -10626,26 +10677,7 @@ private_dns_report() {
       log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
       ;;
     *)
-      log "The zone for ${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")} is not managed by this installer. Its owner has to add these records (type CNAME, or an alias A record to the load balancer if the zone is in Route 53):"
-      local h gw_lb
-      # The API gateway has its own internal network load balancer, not the console's ALB.
-      gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
-      for h in ${hosts}; do
-        if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then
-          log "  ${h}  ->  ${gw_lb:-<the api-gateway load balancer: kubectl get svc api-gateway -n ${INFRA_NAMESPACE}>}"
-        else
-          log "  ${h}  ->  ${alb_host:-<load balancer DNS name>}"
-        fi
-      done
-      log ""
-      log "The cluster's VPC (${vpc:-<vpc id>}) must also be able to resolve that zone. Either associate the zone with it:"
-      log "  1. in the account that owns the zone:"
-      log "       aws route53 create-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${AWS_REGION},VPCId=${vpc:-<vpc id>}"
-      log "  2. in this account:"
-      log "       aws route53 associate-vpc-with-hosted-zone --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${AWS_REGION},VPCId=${vpc:-<vpc id>}"
-      log "  3. in the zone's account, once associated (the authorization is no longer needed):"
-      log "       aws route53 delete-vpc-association-authorization --hosted-zone-id <ZONE_ID> --vpc VPCRegion=${AWS_REGION},VPCId=${vpc:-<vpc id>}"
-      log "or forward queries for the domain to the customer's DNS servers (a Route 53 Resolver outbound endpoint and rule, or a CoreDNS forwarder)."
+      private_dns_handover "${alb_host}" "${vpc}" "${hosts}"
       ;;
   esac
 
@@ -10701,6 +10733,7 @@ private_dns_report() {
     fi
     log ""
     log "${unresolved} name(s) do not resolve from the cluster yet. The install is complete, but the console is not reachable until"
+    [[ "${zmode}" == create || "${zmode}" == existing ]] || log "The steps for the DNS owner are in the ACTION REQUIRED block above (saved in ${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt)."
     log "the records exist and the zone is visible to the cluster's VPC. Re-run only this check any time with:"
     log "  scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} --region ${AWS_REGION} --check-dns   (plus --profile if the install used one)"
   else
