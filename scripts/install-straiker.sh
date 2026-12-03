@@ -7205,6 +7205,30 @@ mirrored_image_tag() {
 
 # Installs the vendored platform service charts (opt-in via --data-layer). Images come
 # from the customer's ECR mirror; DSNs/brokers/keys from platform-secret (straiker-data).
+# pathfinder's credentials, from the platform secrets (the chart's own Secret is skipped, see scripts/sync-pathfinder-chart.sh):
+# the internal API key it calls the console with, and the registry S2S key. Values for the model-provider keys and the S2S
+# client are empty on-prem (pathfinder falls back to the default detection mode and Bedrock).
+ensure_pathfinder_inputs() {
+  local internal_key registry_key
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  registry_key="$(kubectl get secret platform-secret -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PLATFORM_INTERNAL_S2S_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" || -z "${registry_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) or PLATFORM_INTERNAL_S2S_API_KEY (platform-secret) is missing. Run phases 'shared-secrets' and 'data-bootstrap' first."
+    return 1
+  fi
+  if [[ -z "$(get_metadata "pathfinder_queue_urls_pathfinder")" ]]; then
+    mark_phase_blocked "No pathfinder queue in install state. Run phase 'aws-data' with --pathfinder first."
+    return 1
+  fi
+  kubectl create secret generic pathfinder-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=S6R_INTERNALAPI_APIKEY="${internal_key}" \
+    --from-literal=S6R_REGISTRY_S2STOKEN="${registry_key}" \
+    --from-literal=S6R_OPENAI_APIKEY="" --from-literal=S6R_ANTHROPIC_APIKEY="" \
+    --from-literal=S6R_S2S_CLIENTID="" --from-literal=S6R_S2S_CLIENTSECRET="" \
+    --from-literal=S6R_FTM_APIKEY="" --from-literal=S6R_POSTHOG_APIKEY="" --from-literal=S6R_POSTHOG_PERSONALAPIKEY="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+}
+
 phase_platform_services() {
   if [[ "${DATA_LAYER}" != "true" ]]; then
     log "--data-layer not set — skipping platform services."
@@ -7226,8 +7250,10 @@ phase_platform_services() {
     return
   fi
 
-  local svc chart tag key
-  for svc in ${PLATFORM_SERVICES}; do
+  local svc chart tag key services="${PLATFORM_SERVICES}"
+  # --pathfinder (aws-data created its queues, streams and buckets): pathfinder joins the platform services.
+  if [[ "$(get_metadata "pathfinder")" == "true" && " ${services} " != *" pathfinder "* ]]; then services+=" pathfinder"; fi
+  for svc in ${services}; do
     if [[ "${svc}" == "api-gateway" ]]; then
       install_api_gateway "${ecr_registry}" || return
       continue
@@ -7272,6 +7298,41 @@ phase_platform_services() {
         fi
         ;;
       portico) extra+=(--set-string "${key}.internalApi.url=http://straiker-frontend-service.${INFRA_NAMESPACE}.svc.cluster.local") ;;
+      pathfinder)
+        if [[ "${tag}" == "unreleased" ]]; then
+          mark_phase_blocked "The pathfinder chart is vendored without a released image (appVersion 'unreleased'). Build and push the onprem-v<version> image, then run scripts/sync-pathfinder-chart.sh <tag>."
+          return
+        fi
+        ensure_pathfinder_inputs || return
+        local pf_ns_url="${INFRA_NAMESPACE}.svc.cluster.local" pf_brokers pf_msk_arn
+        pf_msk_arn="$(get_metadata "msk_cluster_arn")"
+        pf_brokers="$(aws kafka get-bootstrap-brokers --cluster-arn "${pf_msk_arn}" --region "${AWS_REGION}" \
+          --query 'BootstrapBrokerStringSaslIam' --output text 2>/dev/null || true)"
+        if [[ -z "${pf_brokers}" || "${pf_brokers}" == "None" ]]; then
+          mark_phase_blocked "Could not get SASL/IAM bootstrap brokers for ${pf_msk_arn} (pathfinder's grid publisher)."
+          return
+        fi
+        # Queue, streams and bucket made by the data tier (--pathfinder); names are in install state.
+        extra+=(--set-string "${key}.awsRegion=${AWS_REGION}"
+          --set-string "${key}.existingSecret=pathfinder-secrets-onprem"
+          --set-string "${key}.source.sqs.queueUrl=$(get_metadata "pathfinder_queue_urls_pathfinder")"
+          --set-string "${key}.sink.verdict.s3.bucket=$(get_metadata "pathfinder_bucket_names_skywalker")"
+          --set-string "${key}.sink.verdict.s3.region=${AWS_REGION}"
+          --set-string "${key}.sink.verdict.kds.streamArn=$(get_metadata "pathfinder_stream_arns_detection-events")"
+          --set-string "${key}.sink.verdict.kds.awsRegion=${AWS_REGION}"
+          --set-string "${key}.sink.turns.kds.streamArn=$(get_metadata "pathfinder_stream_arns_turns")"
+          --set-string "${key}.sink.turns.kds.awsRegion=${AWS_REGION}"
+          --set-string "${key}.sink.turns.incident_kds.streamArn=$(get_metadata "pathfinder_stream_arns_turns-flagged")"
+          --set-string "${key}.sink.turns.incident_kds.awsRegion=${AWS_REGION}"
+          --set-string "${key}.argus.url=http://argus-service.argus.svc.cluster.local:80"
+          --set-string "${key}.internalAPI.service=http://straiker-frontend-service.${pf_ns_url}"
+          --set-string "${key}.s2s.gatewayUrl=http://api-gateway.${pf_ns_url}:443"
+          --set-string "${key}.s2s.tokenUrl=http://api-gateway.${pf_ns_url}:443/auth/token"
+          --set-string "${key}.registry.url=http://registry.${pf_ns_url}:80"
+          --set-string "${key}.grid.brokers=${pf_brokers//,/\\,}"
+          --set-string "${key}.grid.region=${AWS_REGION}"
+          --set-string "${key}.grid.transcriptBucket=$(get_metadata "grid_artifacts_bucket")")
+        ;;
       grid)
         extra+=(--set-string "${key}.registryBaseURL=http://registry.${INFRA_NAMESPACE}.svc.cluster.local:80")
         # ClickHouse as replicas + Keeper: grid's migrations must create Replicated* tables (init container rewrite).

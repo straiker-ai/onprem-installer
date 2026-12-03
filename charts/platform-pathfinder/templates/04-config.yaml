@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "straiker.name" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+data:
+  AWS_REGION: {{ .Values.straiker.pathfinder.awsRegion | default "us-east-1" }}
+  # Add config.yaml file's contents to the config map
+  config.yaml: |
+    port: {{ .Values.straiker.pathfinder.port | default 8080 }}
+    log_level: {{ .Values.straiker.pathfinder.logLevel | default "info" }}
+    environment: {{ .Values.straiker.pathfinder.environment | default "production" }}
+
+    readonly:
+      enabled: {{ .Values.straiker.readonly.enabled | default false }}
+      configFile: /etc/straiker/config/readonly-config.yaml
+
+    source:
+      sqs:
+        queueUrl: {{ .Values.straiker.pathfinder.source.sqs.queueUrl }}
+        workers: {{ .Values.straiker.pathfinder.source.sqs.workers | default 9 }}
+        maxMessages: {{ .Values.straiker.pathfinder.source.sqs.maxMessages | default 10 }}
+        pollInterval: {{ .Values.straiker.pathfinder.source.sqs.pollInterval | default 10 }}
+
+    sink:
+      verdict:
+        s3:
+          bucketName: {{ .Values.straiker.pathfinder.sink.verdict.s3.bucket }}
+          region: {{ .Values.straiker.pathfinder.sink.verdict.s3.region | default "us-east-1" }}
+        kds:
+          streamArn: {{ .Values.straiker.pathfinder.sink.verdict.kds.streamArn }}
+          awsRegion: {{ .Values.straiker.pathfinder.sink.verdict.kds.awsRegion | default "us-east-1" }}
+      turns:
+        kds:
+          streamArn: {{ .Values.straiker.pathfinder.sink.turns.kds.streamArn }}
+          awsRegion: {{ .Values.straiker.pathfinder.sink.turns.kds.awsRegion | default "us-east-1" }}
+        incident_kds:
+          streamArn: {{ .Values.straiker.pathfinder.sink.turns.incident_kds.streamArn }}
+          awsRegion: {{ .Values.straiker.pathfinder.sink.turns.incident_kds.awsRegion | default "us-east-1" }}
+        publishEnabled: {{ .Values.straiker.pathfinder.sink.turns.publishEnabled }}
+
+    argus:
+      url: {{ .Values.straiker.pathfinder.argus.url }}
+      defaultApp:
+        appId: {{ .Values.straiker.pathfinder.argus.defaultApp.appId }}
+        envId: {{ .Values.straiker.pathfinder.argus.defaultApp.envId }}
+        straikerId: {{ .Values.straiker.pathfinder.argus.defaultApp.straikerId }}
+    internalAPI:
+      service: {{ .Values.straiker.pathfinder.internalAPI.service }}
+
+    gemini:
+      projectId: {{ .Values.straiker.pathfinder.gemini.projectId }}
+      locationId: {{ .Values.straiker.pathfinder.gemini.locationId }}
+      enabled: {{ .Values.straiker.pathfinder.gemini.enabled }}
+
+    extras:
+      agenticAppIds:
+        {{- range .Values.straiker.pathfinder.extras.agenticAppIds }}
+        - {{ . }}
+        {{- end }}
+      useBedrockProvider: {{ .Values.straiker.pathfinder.extras.useBedrockProvider | default false }}
+    
+    s2s:
+      gatewayUrl: {{ if hasKey .Values.straiker.pathfinder.s2s "gatewayUrl" }}{{ .Values.straiker.pathfinder.s2s.gatewayUrl }}{{ else }}http://api-gateway.public:443{{ end }}
+      tokenUrl: {{ .Values.straiker.pathfinder.s2s.tokenUrl }}
+      compassUrl: {{ if hasKey .Values.straiker.pathfinder.s2s "compassUrl" }}{{ .Values.straiker.pathfinder.s2s.compassUrl | quote }}{{ else }}http://api-gateway.public:443/internal/compass/v1{{ end }}
+
+    intentDetection:
+      defaultPromptVersion: {{ .Values.straiker.pathfinder.intentDetection.defaultPromptVersion | default "" }}
+      useCustomPromptHeader: {{ .Values.straiker.pathfinder.intentDetection.useCustomPromptHeader | default false }}
+
+    detectMode: {{ .Values.straiker.pathfinder.detectMode | default "foundation" }}
+    takeDirectArgusFlags: {{ .Values.straiker.pathfinder.takeDirectArgusFlags }}
+
+    z3:
+      baseUrl: {{ .Values.straiker.pathfinder.z3.baseUrl | default "" }}
+
+    ftm:
+      endpoint: {{ .Values.straiker.pathfinder.ftm.endpoint | default "" }}
+      model: {{ .Values.straiker.pathfinder.ftm.model | default "" }}
+      modelName: {{ .Values.straiker.pathfinder.ftm.modelName | default "" }}
+      maxModelLen: {{ .Values.straiker.pathfinder.ftm.maxModelLen | default 12000 }}
+      maxNewTokens: {{ .Values.straiker.pathfinder.ftm.maxNewTokens | default 96 }}
+      inputBuffer: {{ .Values.straiker.pathfinder.ftm.inputBuffer | default 64 }}
+      packBudgetTokens: {{ .Values.straiker.pathfinder.ftm.packBudgetTokens | default 9000 }}
+      packOverlapSpans: {{ .Values.straiker.pathfinder.ftm.packOverlapSpans | default 2 }}
+      maxChunks: {{ .Values.straiker.pathfinder.ftm.maxChunks | default 12 }}
+      chunkConcurrency: {{ .Values.straiker.pathfinder.ftm.chunkConcurrency | default 0 }}
+      maxAdaptiveRounds: {{ .Values.straiker.pathfinder.ftm.maxAdaptiveRounds | default 5 }}
+      maxInflight: {{ .Values.straiker.pathfinder.ftm.maxInflight | default 32 }}
+
+    policyAPI:
+      baseUrl: {{ .Values.straiker.pathfinder.policyAPI.baseUrl | default "" }}
+
+    falcon:
+      baseUrl: {{ .Values.straiker.pathfinder.falcon.baseUrl | default "" }}
+
+    grid:
+      brokers: {{ .Values.straiker.pathfinder.grid.brokers | default "" }}
+      eventsTopic: {{ .Values.straiker.pathfinder.grid.eventsTopic | default "s6r.events" }}
+      findingsTopic: {{ .Values.straiker.pathfinder.grid.findingsTopic | default "s6r.findings" }}
+      region: {{ .Values.straiker.pathfinder.grid.region | default "us-east-1" }}
+      transcriptBucket: {{ .Values.straiker.pathfinder.grid.transcriptBucket | default "" }}
+
+    posthog:
+      apiKey: ""
+      personalApiKey: ""
+      endpoint: {{ .Values.straiker.pathfinder.posthog.endpoint | default "" }}
+
+    registry:
+      url: {{ .Values.straiker.pathfinder.registry.url | default "" }}
+      s2sToken: ""

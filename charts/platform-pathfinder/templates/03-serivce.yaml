@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "straiker.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+  {{- if .Values.straiker.pathfinder.annotations }}
+    {{- toYaml .Values.straiker.pathfinder.annotations | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    app.straiker.io/app: straiker-pathfinder
+    {{- include "straiker.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: {{ .Values.straiker.pathfinder.port }}
+  type: ClusterIP

@@ -1,0 +1,26 @@
+# On-prem overlay for platform-pathfinder (hand-maintained; scripts/sync-pathfinder-chart.sh never touches it).
+# Passed by 'install-straiker.sh' phase 'platform-services' (needs --pathfinder) together with --set for the per-install
+# values: image.registry/version, region, SQS queue, Kinesis streams, S3 bucket, service URLs, existingSecret.
+# Excluded on purpose (not deployed on-prem): falcon, policy-api, compass, z3, scout, tempo; their URLs stay empty and
+# pathfinder runs its default 'foundation' detection mode.
+straiker:
+  pathfinder:
+    environment: onprem
+    serviceAccount: { create: true, name: straiker-pathfinder-sa }   # bound to the Pod Identity role of terraform/aws/data (pathfinder)
+    replicas: 1
+    detectMode: foundation
+    z3: { baseUrl: "" }
+    policyAPI: { baseUrl: "" }
+    falcon: { baseUrl: "" }
+    gemini: { enabled: false }                                        # Gemini via a GCP workload identity pool: SaaS only
+    posthog: { apiKey: "", personalApiKey: "", endpoint: "" }
+    s2s:
+      compassUrl: ""                                                  # compass is not deployed on-prem
+    extras:
+      agenticAppIds: []
+      useBedrockProvider: false
+    sink:
+      turns: { publishEnabled: true }
+    resources:
+      limits: { cpu: "1", memory: 1Gi }
+      requests: { cpu: 500m, memory: 1Gi }
