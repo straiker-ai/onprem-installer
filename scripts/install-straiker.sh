@@ -7704,6 +7704,22 @@ mirrored_image_tag() {
     "${CHARTS_ROOT}/straiker-artifact/values.yaml"
 }
 
+# The gateway client of the pathfinder suite (pathfinder, ingest-api, agent-scanner, bridge): in SaaS one shared S2S client for all of
+# them (ACTIVE_S2S_COGNITO_CLIENT_ID / _SECRET), here the Cognito app client "api" that --saas-auth creates (id and secret in Secrets
+# Manager <cluster>/cognito/s2s/api). Sets S2S_CLIENT_ID / S2S_CLIENT_SECRET (empty, with a warning, without --saas-auth: the services
+# start but their calls to the gateway are refused).
+load_s2s_gateway_client() {
+  S2S_CLIENT_ID=""
+  S2S_CLIENT_SECRET=""
+  if saas_auth_on; then
+    S2S_CLIENT_ID="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
+    S2S_CLIENT_SECRET="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
+  fi
+  if [[ -z "${S2S_CLIENT_ID}" || -z "${S2S_CLIENT_SECRET}" ]]; then
+    log "WARNING: no gateway client for the pathfinder suite (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to the gateway will be refused."
+  fi
+}
+
 # Installs the vendored platform service charts (opt-in via --data-layer). Images come
 # from the customer's ECR mirror; DSNs/brokers/keys from platform-secret (straiker-data).
 # pathfinder's credentials, from the platform secrets (the chart's own Secret is skipped, see scripts/sync-pathfinder-chart.sh):
@@ -7721,11 +7737,12 @@ ensure_pathfinder_inputs() {
     mark_phase_blocked "No pathfinder queue in install state. Run phase 'aws-data' with --pathfinder first."
     return 1
   fi
+  load_s2s_gateway_client
   kubectl create secret generic pathfinder-secrets-onprem -n "${INFRA_NAMESPACE}" \
     --from-literal=S6R_INTERNALAPI_APIKEY="${internal_key}" \
     --from-literal=S6R_REGISTRY_S2STOKEN="${registry_key}" \
     --from-literal=S6R_OPENAI_APIKEY="" --from-literal=S6R_ANTHROPIC_APIKEY="" \
-    --from-literal=S6R_S2S_CLIENTID="" --from-literal=S6R_S2S_CLIENTSECRET="" \
+    --from-literal=S6R_S2S_CLIENTID="${S2S_CLIENT_ID}" --from-literal=S6R_S2S_CLIENTSECRET="${S2S_CLIENT_SECRET}" \
     --from-literal=S6R_FTM_APIKEY="" --from-literal=S6R_POSTHOG_APIKEY="" --from-literal=S6R_POSTHOG_PERSONALAPIKEY="" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
@@ -7875,15 +7892,9 @@ install_bridge() {
     mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) is missing. Run phase 'shared-secrets' first."
     return 1
   fi
-  # The gateway client (as SaaS: the S2S Cognito client "api"). It exists with --saas-auth; without it the bridge starts but its calls
-  # to the gateway are refused, so say so.
-  if saas_auth_on; then
-    client_id="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
-    client_secret="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
-  fi
-  if [[ -z "${client_id}" || -z "${client_secret}" ]]; then
-    log "WARNING: no gateway client for the bridge (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to pathfinder through the gateway will be refused."
-  fi
+  # The gateway client: the shared S2S client (--saas-auth), as for the other pathfinder-suite services.
+  load_s2s_gateway_client
+  client_id="${S2S_CLIENT_ID}"; client_secret="${S2S_CLIENT_SECRET}"
   # Receiver exposure: flag > remembered > private. The NLB terminates TLS, so a certificate is always needed; the AWS Load Balancer
   # Controller provisions it (the Service annotations are controller annotations).
   local mode cert cidrs scheme domain
@@ -8015,15 +8026,16 @@ install_3p_services() {
   fi
   reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
 
-  # Credentials as Secrets (the charts' own are skipped, see scripts/sync-3p-charts.sh). The gateway client (Cognito/S2S) and the
-  # M365 / PostHog values are empty on-prem until a gateway client is provisioned for these services.
+  # Credentials as Secrets (the charts' own are skipped, see scripts/sync-3p-charts.sh). The gateway client is the --saas-auth S2S client
+  # (load_s2s_gateway_client); the M365 / PostHog values are empty on-prem.
+  load_s2s_gateway_client
   kubectl create secret generic agent-scanner-secrets-onprem -n "${INFRA_NAMESPACE}" \
-    --from-literal=S6R_DATABASE_URL="${dsn}" --from-literal=S6R_SINK_COGNITO_CLIENT_ID="" --from-literal=S6R_SINK_COGNITO_CLIENT_SECRET="" \
+    --from-literal=S6R_DATABASE_URL="${dsn}" --from-literal=S6R_SINK_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=S6R_SINK_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
     --from-literal=S6R_M365_CLIENT_ID="" --from-literal=S6R_M365_CLIENT_SECRET="" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
     --from-literal=S6R_SINK_PLATFORM_S2S_TOKEN="${registry_key}" --from-literal=S6R_POSTHOG_API_KEY="" --from-literal=S6R_POSTHOG_PERSONAL_API_KEY="" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl create secret generic ingest-api-secrets-onprem -n "${INFRA_NAMESPACE}" \
-    --from-literal=INGEST_DATABASE_URL="${dsn}" --from-literal=INGEST_COGNITO_CLIENT_ID="" --from-literal=INGEST_COGNITO_CLIENT_SECRET="" \
+    --from-literal=INGEST_DATABASE_URL="${dsn}" --from-literal=INGEST_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=INGEST_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
     --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="" --from-literal=INGEST_M365_CLIENT_SECRET="" \
     --from-literal=INGEST_SENTRY_REGISTRY_S2S_KEY="${registry_key}" --from-literal=INGEST_POSTHOG_API_KEY="" \
     --from-literal=INGEST_POSTHOG_PERSONAL_API_KEY="" --from-literal=INGEST_OTLP_INTERNAL_TOKEN="" \

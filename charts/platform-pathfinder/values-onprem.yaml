@@ -18,9 +18,11 @@ straiker:
       compassUrl: ""                                                  # compass is not deployed on-prem
     extras:
       agenticAppIds: []
-      useBedrockProvider: false
+      useBedrockProvider: true                                        # as SaaS: foundation mode asks Bedrock (Claude Haiku 4.5), not the Anthropic API (no key on-prem)
     sink:
-      turns: { publishEnabled: true }
+      turns: { publishEnabled: false }                                # as every SaaS region: the verbose turns stream is off (flagged turns are still published)
+    argus:
+      defaultApp: { appId: 48, envId: 48, straikerId: 1 }             # the same default application as SaaS (all regions)
     resources:
       limits: { cpu: "1", memory: 1Gi }
       requests: { cpu: 500m, memory: 1Gi }
