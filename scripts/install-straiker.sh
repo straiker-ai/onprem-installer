@@ -187,6 +187,9 @@ SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
 # --data-layer: also create the AWS backends of the pathfinder suite (SQS queues, Kinesis streams, S3 buckets, Pod Identity
 # roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch, like --saas-frontend).
 PATHFINDER="${PATHFINDER:-false}"
+# --data-layer: also create surveyor's AWS backend (blob bucket, Pod Identity roles) and its "prism" Aurora database, and install
+# surveyor (prism, job-watcher, scanners) with platform-services. Remembered in install state; once on it stays on.
+SURVEYOR="${SURVEYOR:-false}"
 
 # Platform api-gateway exposure: public (default; internet-facing NLB with TLS), internal (internal NLB, VPC only: ask for it with
 # --gateway-exposure internal), none (ClusterIP). Remembered in install state. public needs --gateway-cert-arn (ACM certificate in the
@@ -229,6 +232,12 @@ SES_FROM="${SES_FROM:-}"
 SES_CONFIGURATION_SET="${SES_CONFIGURATION_SET:-}"
 # Aurora roles whose passwords live in Secrets Manager "<cluster>/db/passwords" (charts/straiker-data databases + readers).
 DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris bifrost grid_cdc"
+# The roles to create: surveyor adds its "prism" database (see surveyor_on, defined with the other state helpers).
+db_password_roles() {
+  local roles="${DB_PASSWORD_ROLES}"
+  if [[ "${SURVEYOR:-false}" == "true" || "$(get_metadata "surveyor" 2>/dev/null || true)" == "true" ]]; then roles+=" prism"; fi
+  printf '%s' "${roles}"
+}
 # ClickHouse users (chart straiker-clickhouse `users`) whose passwords live in "<cluster>/clickhouse/credentials".
 CLICKHOUSE_PASSWORD_USERS="admin grid_query_ro grid_ingest grid_purge grid_sync"
 # Keys of Secret straiker-secrets (SHARED_SECRETS_NAME) kept in Secrets Manager "<cluster>/platform/shared".
@@ -892,6 +901,9 @@ Options:
                                    them (SQS work and ingest queues, Kinesis turns / turns-flagged / detection-events
                                    streams, kb-artifacts / skywalker / cosmos buckets) and Pod Identity roles for pathfinder,
                                    3rd-party ingest-api and agent-scanner. Remembered in install state.
+  --surveyor                       With --data-layer: also create surveyor's blob bucket, a "prism" Aurora database and Pod
+                                   Identity roles (prism, job-watcher, scanner jobs), and install surveyor (MCP server, model and
+                                   skill scans) with platform-services. Remembered in install state.
   --defend-engine v3               Accepted and ignored (Argus v1 was removed; Argus v3 is the only detection engine and runs on
                                    the AWS data tier). v1 is refused.
   --inference-profile <production|test>
@@ -2150,6 +2162,10 @@ parse_args() {
         ;;
       --pathfinder)
         PATHFINDER=true
+        shift
+        ;;
+      --surveyor)
+        SURVEYOR=true
         shift
         ;;
       --gateway-exposure)
@@ -3898,6 +3914,28 @@ phase_aws_data() {
   [[ "${SAAS_FRONTEND}" == "true" ]] && set_metadata "saas_frontend" "true"
   # Pathfinder backends: remembered, one-way (a later run without the flag must not make Terraform destroy the queues and buckets).
   [[ "${PATHFINDER}" == "true" ]] && set_metadata "pathfinder" "true"
+  # Surveyor: remembered, one-way, like the others.
+  [[ "${SURVEYOR}" == "true" ]] && set_metadata "surveyor" "true"
+  local surveyor_on=false surveyor_identities=""
+  if [[ "$(get_metadata "surveyor")" == "true" ]]; then
+    surveyor_on=true
+    # Service accounts as the surveyor chart names them (straiker-prism, straiker-job-watcher, straiker-scanner-worker).
+    surveyor_identities='"surveyor-prism": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-prism",
+      "surveyor_data": true
+    },
+    "surveyor-job-watcher": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-job-watcher",
+      "surveyor_data": true
+    },
+    "surveyor-worker": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-scanner-worker",
+      "surveyor_data": true
+    },'
+  fi
   local pathfinder_on=false pathfinder_identities=""
   if [[ "$(get_metadata "pathfinder")" == "true" ]]; then
     pathfinder_on=true
@@ -3956,6 +3994,7 @@ phase_aws_data() {
   "pod_identities": {
     ${saas_frontend_identity}
     ${pathfinder_identities}
+    ${surveyor_identities}
     "data-bootstrap": {
       "namespace": "${INFRA_NAMESPACE}",
       "service_account": "straiker-data",
@@ -4020,7 +4059,7 @@ phase_aws_data() {
     },
     "db/passwords": {
       "description": "Aurora role passwords (foundation, registry, ...); synced to K8s by External Secrets",
-      "generated_keys": [$(printf '"%s",' ${DB_PASSWORD_ROLES} | sed 's/,$//')]
+      "generated_keys": [$(printf '"%s",' $(db_password_roles) | sed 's/,$//')]
     },
     "platform/api-gateway": {
       "description": "api-gateway key bundle; PLATFORM_VALIDATE_KEY and SYS__ARGUS_INTERNAL_S2S_KEY are shared with foundation/registry/argus",
@@ -4055,6 +4094,8 @@ EOF
   export TF_VAR_saas_frontend
   if [[ "${pathfinder_on}" == "true" ]]; then TF_VAR_pathfinder='{}'; else TF_VAR_pathfinder='null'; fi
   export TF_VAR_pathfinder
+  if [[ "${surveyor_on}" == "true" ]]; then TF_VAR_surveyor='{}'; else TF_VAR_surveyor='null'; fi
+  export TF_VAR_surveyor
   # --saas-auth: the security groups first (foundation's internal load balancer needs its own before it exists), the triggers
   # themselves once the zip is uploaded and the load balancer has an address (phase cognito-triggers re-runs this phase).
   TF_VAR_cognito_trigger_network=false
@@ -4223,6 +4264,9 @@ EOF
       bucket_names.kb-artifacts bucket_names.skywalker bucket_names.cosmos; do
       set_metadata "pathfinder_${pf_key//./_}" "$(printf '%s' "${pf_json}" | python3 -c 'import json,sys; g,k=sys.argv[1].split(".",1); print(((json.load(sys.stdin) or {}).get(g) or {}).get(k,""))' "${pf_key}" 2>/dev/null || true)"
     done
+  fi
+  if [[ "${surveyor_on}" == "true" ]]; then
+    set_metadata "surveyor_blob_url" "$(tofu -chdir="${DATA_DIR}" output -json surveyor 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("blob_url",""))' 2>/dev/null || true)"
   fi
   local ses_json
   ses_json="$(tofu -chdir="${DATA_DIR}" output -json ses_domains 2>/dev/null || echo '{}')"
@@ -5069,7 +5113,7 @@ EOF
 
 # Aurora role passwords and the platform-internal S2S key (charts/straiker-data reads both).
 ensure_db_passwords_secret() {
-  ensure_synced_secret straiker-db-passwords "${CLUSTER_NAME}/db/passwords" straiker-db-dsn "PASSWORD_%s" "${DB_PASSWORD_ROLES}" || return 1
+  ensure_synced_secret straiker-db-passwords "${CLUSTER_NAME}/db/passwords" straiker-db-dsn "PASSWORD_%s" "$(db_password_roles)" || return 1
   ensure_synced_secret platform-keys "${CLUSTER_NAME}/platform/keys" platform-secret "%s" "PLATFORM_INTERNAL_S2S_API_KEY"
 }
 
@@ -5232,6 +5276,10 @@ phase_data_bootstrap() {
     --set-string "msk.bootstrapBrokers=${brokers//,/\\,}"
   )
   data_sets+=(${aurora_sets[@]+"${aurora_sets[@]}"})
+  # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
+  if [[ "$(get_metadata "surveyor")" == "true" ]]; then
+    data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
+  fi
   # split layout: the iris (Ascend) and bifrost databases live on the "ascend" cluster. Only then: with one cluster they stay on "platform".
   if [[ "$(get_metadata "aurora_layout")" == "split" && -n "$(get_metadata "aurora_ascend_endpoint")" ]]; then
     data_sets+=(--set "databases.iris.cluster=ascend" --set "databases.bifrost.cluster=ascend")
@@ -7639,6 +7687,50 @@ ensure_pathfinder_inputs() {
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
 
+# surveyor (prism, job-watcher, scanner jobs): its chart's values are top-level (prism.*, jobWatcher.*, config.*), so it has its own
+# install instead of the generic platform-service loop. Postgres: the data tier's "prism" database, as Secret prism-postgres-dsn.
+install_surveyor() {
+  local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-surveyor" tag reg blob cache dsn bf_ns
+  [[ -d "${chart}" ]] || { mark_phase_blocked "No ${chart}."; return 1; }
+  tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
+  if [[ "${tag}" == "unreleased" ]]; then
+    mark_phase_blocked "The surveyor chart is vendored without released images (appVersion 'unreleased'). Build and push the onprem-v<version> images, then run scripts/sync-surveyor-chart.sh <tag>."
+    return 1
+  fi
+  blob="$(get_metadata "surveyor_blob_url")"
+  cache="$(get_metadata "data_redis_endpoint")"
+  if [[ -z "${blob}" || -z "${cache}" ]]; then
+    mark_phase_blocked "No surveyor blob bucket or cache endpoint in install state. Run phase 'aws-data' with --surveyor first."
+    return 1
+  fi
+  dsn="$(kubectl get secret straiker-db-dsn -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PRISM_DATABASE_CONNECTION_STRING}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${dsn}" ]]; then
+    mark_phase_blocked "straiker-db-dsn has no PRISM_DATABASE_CONNECTION_STRING. Run phase 'data-bootstrap' with --surveyor first."
+    return 1
+  fi
+  kubectl create secret generic prism-postgres-dsn -n "${INFRA_NAMESPACE}" --from-literal=STRAIKER_POSTGRES_DSN="${dsn}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # Scanner credentials the pipeline mounts (E2B sandbox and Hugging Face tokens): empty unless the customer sets them; never overwritten.
+  if ! kubectl get secret prism-scanner-llm-secrets -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create secret generic prism-scanner-llm-secrets -n "${INFRA_NAMESPACE}" --from-literal=e2b_api_key="" --from-literal=hf_token="" >/dev/null
+  fi
+  # Scanners reach models through the cluster's Bifrost (whatever namespace straiker-core put it in).
+  bf_ns="$(kubectl get svc -A --field-selector metadata.name=straiker-bifrost-service -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)"
+  reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
+  log "Installing surveyor (${tag})..."
+  helm upgrade --install surveyor "${chart}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${chart}/values-onprem.yaml" \
+    --set-string "prism.image.repository=${reg}/prism" --set-string "prism.image.tag=${tag}" \
+    --set-string "jobWatcher.image.repository=${reg}/job-watcher" --set-string "jobWatcher.image.tag=${tag}" \
+    --set-string "config.blobUrl=${blob}" --set-string "config.cacheAddr=${cache}:6379" \
+    --set-string "config.fingerprint.image=${reg}/fingerprint:${tag}" \
+    --set-string "config.scanners.mcpScan.image=${reg}/mcp-scanner:${tag}" \
+    --set-string "config.scanners.modelScan.image=${reg}/llm-model-scanner:${tag}" \
+    --set-string "config.scanners.skillScan.image=${reg}/skill-scanner:${tag}" \
+    ${bf_ns:+--set-string "config.workerEnv.BIFROST_BASE_URL=http://straiker-bifrost-service.${bf_ns}.svc.cluster.local:8090"} \
+    --set-string "config.workerEnv.AWS_REGION=${AWS_REGION}"
+}
+
 phase_platform_services() {
   if [[ "${DATA_LAYER}" != "true" ]]; then
     log "--data-layer not set — skipping platform services."
@@ -7801,6 +7893,7 @@ phase_platform_services() {
         || { mark_phase_blocked "'${svc}' did not become ready after its configuration changed."; return; }
     fi
   done
+  if [[ "$(get_metadata "surveyor")" == "true" ]]; then install_surveyor "${ecr_registry}" || return; fi
   apply_ha_pdbs "${INFRA_NAMESPACE}" foundation-deployment grid-deployment portico-deployment registry-deployment api-gateway api-gateway-deployment
 }
 

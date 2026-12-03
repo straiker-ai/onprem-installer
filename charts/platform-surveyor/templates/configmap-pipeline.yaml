@@ -1,0 +1,34 @@
+# ConfigMap: shared pipeline definition, mounted by both prism and job-watcher.
+# Scanner images come from config.scanners.* — set at deploy time by
+# .github/workflows/CD.yml (--set), same tag as every other image in this
+# release, not by editing values-<env>.yaml. Both Deployments hash this file
+# into a checksum/config pod annotation, so a new tag triggers a normal
+# rolling restart of both.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: straiker-prism
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+data:
+  pipeline.yaml: |
+    pipelines:
+      mcp.inspect:
+        stages:
+          - name: mcp-scan
+            image: {{ required "config.scanners.mcpScan.image is required" .Values.config.scanners.mcpScan.image | quote }}
+            timeout_minutes: {{ .Values.config.scanners.mcpScan.timeoutMinutes | default 30 }}
+            requires_llm: {{ .Values.config.scanners.mcpScan.requiresLlm }}
+      model.inspect:
+        stages:
+          - name: llm-model-scan
+            image: {{ required "config.scanners.modelScan.image is required" .Values.config.scanners.modelScan.image | quote }}
+            timeout_minutes: {{ .Values.config.scanners.modelScan.timeoutMinutes | default 15 }}
+            requires_llm: {{ .Values.config.scanners.modelScan.requiresLlm }}
+      skill.inspect:
+        stages:
+          - name: skill-scan
+            image: {{ required "config.scanners.skillScan.image is required" .Values.config.scanners.skillScan.image | quote }}
+            timeout_minutes: {{ .Values.config.scanners.skillScan.timeoutMinutes | default 15 }}
+            requires_llm: {{ .Values.config.scanners.skillScan.requiresLlm }}
