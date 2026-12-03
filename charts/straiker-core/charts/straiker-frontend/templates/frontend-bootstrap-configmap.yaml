@@ -52,4 +52,23 @@ data:
     ON CONFLICT (email) DO UPDATE SET
     	straiker_id = EXCLUDED.straiker_id,
     	role = EXCLUDED.role;
+
+    -- Installer addition (not in the frontend repo's bootstrap.sql): the default application and environment of the detection
+    -- pipeline. Pathfinder stamps traces that arrive without app context with argus.defaultApp (application 48 / environment 48 of
+    -- tenant 1, the ids every SaaS region uses) and looks them up through the console's internal API, so they must exist here.
+    -- Idempotent; explicit ids, then the identity sequences move past them so apps created in the console never collide.
+    INSERT INTO onprem_argus_environments (environment_id, straiker_id, name, insertion_mode, is_sample, agent_type)
+    SELECT 48, c.id, 'Default environment', 'API', false, ''
+    FROM customers c WHERE c.id = 1
+    ON CONFLICT (environment_id) DO NOTHING;
+
+    INSERT INTO onprem_argus_applications (application_id, straiker_id, environment_id, name, description, is_monitored, is_sample, is_killed)
+    SELECT 48, c.id, 48, 'Default application', 'Default for traces without an application', true, false, false
+    FROM customers c WHERE c.id = 1
+    ON CONFLICT (application_id) DO NOTHING;
+
+    SELECT setval(pg_get_serial_sequence('onprem_argus_environments', 'environment_id'),
+    	GREATEST((SELECT MAX(environment_id) FROM onprem_argus_environments), 48));
+    SELECT setval(pg_get_serial_sequence('onprem_argus_applications', 'application_id'),
+    	GREATEST((SELECT MAX(application_id) FROM onprem_argus_applications), 48));
 {{- end }}
