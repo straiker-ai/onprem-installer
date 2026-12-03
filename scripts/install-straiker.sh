@@ -595,6 +595,10 @@ CREATE_ZONE="${CREATE_ZONE:-}"
 # records and the association commands for its owner). Remembered; first-run-only like the edge type.
 DNS_MODE="${DNS_MODE:-}"
 PRIVATE_ZONE_ID="${PRIVATE_ZONE_ID:-}"
+# --bedrock-vpc-endpoint: for a network with no outbound internet. Creates the bedrock-runtime interface endpoint (private DNS on) in the
+# cluster's VPC (terraform/aws/edge/bedrock_endpoint.tf), so Bedrock calls stay inside it. Skipped, with a note, when the VPC already has
+# one (the customer's). Off by default. Remembered in the install state. Applies in the edge-infra phase.
+BEDROCK_VPC_ENDPOINT="${BEDROCK_VPC_ENDPOINT:-false}"
 # --ca-bundle-file FILE: the customer's own CA certificate(s), PEM. With --dns-mode private and the customer's own certificate on the load
 # balancer, no pod trusts the certificate's CA by default; a pod that calls the console's own https name would fail with "certificate verify
 # failed". The frontend pod is given this CA (charts/straiker-frontend customCa) in addition to the public CAs. Remembered in the install state.
@@ -1058,6 +1062,10 @@ Options:
   --private-zone-id <id>          With --dns-mode private: an existing private hosted zone IN THIS ACCOUNT whose name is the
                                    --custom-domain; the cluster's VPC is associated with it and ExternalDNS writes the records.
                                    Never modified or deleted otherwise (teardown removes only the association).
+  --bedrock-vpc-endpoint          For a network with no outbound internet: create the bedrock-runtime interface endpoint (private DNS
+                                   on) in the cluster's VPC, so Bedrock calls (--inference-mode bedrock, --ai-provider-mode bedrock)
+                                   never leave it. Not created when the VPC already has one. Remembered; applied in phase edge-infra.
+                                   A cluster with no egress at all needs more endpoints too (doc/egress-allowlist.md).
   --xalb-route53                 Only used with --edge-type xalb. Opt-in convenience for the
                                    common case where the domain's Route53 zone is in this same
                                    AWS account: auto-issues+DNS-validates a real ACM
@@ -2275,6 +2283,10 @@ parse_args() {
       --private-zone-id)
         PRIVATE_ZONE_ID=${2:-}
         shift 2
+        ;;
+      --bedrock-vpc-endpoint)
+        BEDROCK_VPC_ENDPOINT=true
+        shift
         ;;
       --ca-bundle-file)
         CA_BUNDLE_FILE=${2:-}
@@ -9992,7 +10004,27 @@ print(json.dumps(out))
     fi
   fi
 
+  # Bedrock interface endpoint (opt-in): not created when the VPC already has one for the service (it is the customer's, and a second
+  # one with private DNS would be refused). A stack that already owns it keeps it, so that teardown removes it.
+  local bve=false bve_vpc bve_existing bve_state
+  if [[ "${BEDROCK_VPC_ENDPOINT}" == true || "$(get_metadata "bedrock_vpc_endpoint")" == "true" ]]; then
+    bve=true
+    bve_state="$(tofu -chdir="${EDGE_INFRA_DIR}" state list 2>/dev/null || true)"
+    if [[ "${bve_state}" != *"aws_vpc_endpoint.bedrock_runtime"* ]]; then
+      bve_vpc="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+      bve_existing="$(aws ec2 describe-vpc-endpoints --region "${AWS_REGION}" \
+        --filters "Name=vpc-id,Values=${bve_vpc}" "Name=service-name,Values=com.amazonaws.${AWS_REGION}.bedrock-runtime" \
+        --query 'VpcEndpoints[0].VpcEndpointId' --output text 2>/dev/null || true)"
+      if [[ -n "${bve_existing}" && "${bve_existing}" != "None" ]]; then
+        bve=false
+        log "The VPC ${bve_vpc} already has a bedrock-runtime endpoint (${bve_existing}): using it, not creating another."
+      fi
+    fi
+    [[ "${bve}" != true ]] || log "Creating the bedrock-runtime VPC endpoint (private DNS) in the cluster's VPC."
+  fi
+
   tofu -chdir="${EDGE_INFRA_DIR}" apply -auto-approve -input=false \
+    -var="bedrock_vpc_endpoint=${bve}" \
     -var="private_zone_mode=${pz_mode}" \
     -var="private_zone_id=${pz_id}" \
     -var="private_zone_associate=${pz_associate}" \
@@ -11288,6 +11320,7 @@ EOF
       exit 1
     fi
     [[ -n "${DNS_MODE}" && -z "$(get_metadata "dns_mode")" ]] && set_metadata "dns_mode" "${DNS_MODE}"
+    [[ "${BEDROCK_VPC_ENDPOINT}" == true ]] && set_metadata "bedrock_vpc_endpoint" "true"
     if dns_private; then
       if [[ ! "${CUSTOM_ORIGIN_DOMAIN}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
         echo "ERROR: --custom-domain must be a lower-case DNS name such as valley.internal (got '${CUSTOM_ORIGIN_DOMAIN}')." >&2
