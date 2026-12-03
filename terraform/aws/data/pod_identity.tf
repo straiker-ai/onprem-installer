@@ -132,6 +132,15 @@ data "aws_iam_policy_document" "pod" {
   }
 
   dynamic "statement" {
+    for_each = each.value.surveyor_data && local.surveyor ? [1] : []
+    content {
+      sid       = "SurveyorBlob"
+      actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListBucket"]
+      resources = [aws_s3_bucket.surveyor_blob[0].arn, "${aws_s3_bucket.surveyor_blob[0].arn}/*"]
+    }
+  }
+
+  dynamic "statement" {
     for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
     content {
       sid = "PathfinderQueues"

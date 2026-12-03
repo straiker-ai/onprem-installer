@@ -592,6 +592,21 @@ variable "pathfinder" {
   default = null
 }
 
+# ---------------------------------------------------------------- Surveyor
+
+variable "surveyor" {
+  description = <<-EOT
+    AWS backend of surveyor (prism, job-watcher, scanner jobs): the blob bucket for scan intake, job manifests and
+    scanner outputs. null (default) = none. Access: pod_identities.<key>.surveyor_data. cors_origins: console origins
+    allowed to PUT uploads through presigned URLs (empty = no CORS rule).
+  EOT
+  type = object({
+    blob_retention_days = optional(number, 90)
+    cors_origins        = optional(list(string), [])
+  })
+  default = null
+}
+
 # ---------------------------------------------------------------- Pod Identity
 
 variable "pod_identities" {
@@ -607,6 +622,7 @@ variable "pod_identities" {
       secret_prefixes_read   Secrets Manager name prefixes this role may read (get/describe)
       dynamodb_query         keys of dynamodb_tables whose apiKey-index this role may query
       saas_frontend_data     read/write the SaaS environment + guardrail tables (and their indexes) and put audit records
+      surveyor_data          read/write the surveyor blob bucket (var.surveyor)
       pathfinder_data        use the pathfinder queues, streams and buckets (var.pathfinder) and invoke Bedrock models (as SaaS's pathfinder role)
       cognito_admin          manage users in the Cognito user pools (console invites, SSO providers, role changes)
       ses_send               allow ses:SendEmail/SendRawEmail on identities in this account (connect email)
@@ -629,6 +645,7 @@ variable "pod_identities" {
     dynamodb_query       = optional(list(string), [])
     saas_frontend_data   = optional(bool, false)
     pathfinder_data      = optional(bool, false)
+    surveyor_data        = optional(bool, false)
     bedrock_invoke       = optional(list(string), [])
     ses_send             = optional(bool, false)
     cognito_admin        = optional(bool, false)

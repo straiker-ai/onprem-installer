@@ -1,0 +1,27 @@
+# On-prem overlay for platform-surveyor (hand-maintained; scripts/sync-surveyor-chart.sh never touches it).
+# Passed by 'install-straiker.sh' phase 'platform-services' (needs --surveyor) together with --set for the per-install
+# values: image repositories and tags, config.blobUrl (the surveyor blob bucket), config.cacheAddr (the data tier's
+# cache), the fingerprint and scanner images, and the scanners' Bifrost URL. Postgres comes from Secret prism-postgres-dsn
+# (the installer builds it from the data tier's "prism" database).
+# Off on purpose: scanCredentials and tunnelScans (they need Registry's scan-credential resolver and the Straiker Broker /
+# Ascend tunnel, none of which run on-prem) and scoutBaseUrl (scout is not deployed).
+prism:
+  replicaCount: 1
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 512Mi }
+jobWatcher:
+  replicaCount: 1
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+secret:
+  create: false           # the installer creates prism-postgres-dsn
+scanCredentials:
+  enabled: false
+tunnelScans:
+  enabled: false
+config:
+  scoutBaseUrl: ""
+  otel:
+    enabled: false

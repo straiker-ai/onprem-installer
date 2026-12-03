@@ -106,6 +106,8 @@ Options:
   --cognito-lambda-zip PATH  foundation's environment-api lambda.zip for --saas-auth (scripts/build-cognito-lambda-zip.sh builds it)
   --pathfinder               also create the AWS backends of the pathfinder suite as SaaS runs them: SQS queues, Kinesis streams,
                              S3 buckets and Pod Identity roles for pathfinder, ingest-api and agent-scanner (remembered)
+  --surveyor                 also create surveyor's blob bucket, a "prism" database and Pod Identity roles, and install surveyor
+                             (MCP server, model and skill scans) with the platform services (remembered)
   --multiarch-override R=U   image whose copy in your ECR lacks arm64, as <repo>:<tag>=<upstream> (repeatable).
                              Default: maximhq/bifrost at the tag pinned in charts/straiker-artifact, from Docker Hub.
                              Pass --multiarch-override none to disable.
@@ -188,7 +190,7 @@ while [[ $# -gt 0 ]]; do
     --ascend-adjustment-worker) ASCEND_ADJUSTMENT_WORKER=true; shift ;;
     --encrypt-node-volumes) ENCRYPT_NODE_VOLUMES=true; shift ;;
     --no-iris-grader-mint) NO_IRIS_GRADER_MINT=true; shift ;;
-    --pathfinder | --saas-auth | --no-saas-auth | --saas-auth-skip-admin-check) EXTRA_FLAGS+=("$1"); shift ;;
+    --pathfinder | --surveyor | --saas-auth | --no-saas-auth | --saas-auth-skip-admin-check) EXTRA_FLAGS+=("$1"); shift ;;
     --cognito-lambda-zip) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --ses-domain | --ses-route53-zone-id | --ses-identity-arn | --ses-from | --ses-configuration-set | --sso-name | --sso-domains \
       | --sso-client-id | --sso-oidc-issuer | --sso-oidc-client-id | --sso-saml-metadata-url | --sso-saml-metadata-file | --sso-email-claim \

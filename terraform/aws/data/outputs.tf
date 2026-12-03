@@ -164,6 +164,14 @@ output "saas_frontend" {
   } : null
 }
 
+output "surveyor" {
+  description = "Surveyor backend (null when var.surveyor is null): the blob bucket name and its s3:// URL (prism's blob.url)."
+  value = local.surveyor ? {
+    blob_bucket = aws_s3_bucket.surveyor_blob[0].bucket
+    blob_url    = "s3://${aws_s3_bucket.surveyor_blob[0].bucket}"
+  } : null
+}
+
 output "pathfinder" {
   description = "Pathfinder backends (null when var.pathfinder is null): queue URLs and names, stream names and ARNs, bucket names."
   value = local.pathfinder ? {
