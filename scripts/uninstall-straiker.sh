@@ -813,6 +813,48 @@ require_aws_identity() {
   log "AWS account ${caller}, profile '${AWS_PROFILE:-<default>}', region ${AWS_REGION:-<unset>}."
 }
 
+# ---- One Terraform state per cluster ----
+# The state bucket is named by --tf-prefix, region and account, and its keys are fixed: a second cluster with the same prefix in the
+# same account and region would read the first one's state, and its apply would replace that cluster's resources. The owner is
+# read from the state itself (the EKS state's cluster_name output, else the data tier's "project" tag); a state with no resources
+# left (destroyed) has no owner.
+tf_state_owner() {
+  local bucket=$1 key owner
+  for key in s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate; do
+    owner="$(aws s3 cp "s3://${bucket}/${key}" - 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+res = [r for r in d.get("resources", []) if r.get("mode") == "managed" and r.get("instances")]
+if not res:
+    sys.exit(0)
+o = ((d.get("outputs") or {}).get("cluster_name") or {}).get("value")
+if o:
+    print(o); sys.exit(0)
+for r in res:
+    for i in r["instances"]:
+        a = i.get("attributes") or {}
+        t = a.get("tags_all") or a.get("tags") or {}
+        if isinstance(t, dict) and t.get("project"):
+            print(t["project"]); sys.exit(0)
+' 2>/dev/null || true)"
+    if [[ -n "${owner}" ]]; then printf '%s' "${owner}"; return 0; fi
+  done
+}
+
+# Blocks the phase when the state bucket already holds another cluster.
+tf_state_guard() {
+  local bucket=$1 owner
+  [[ -n "${bucket}" ]] || return 0
+  owner="$(tf_state_owner "${bucket}")"
+  if [[ -n "${owner}" && "${owner}" != "${CLUSTER_NAME}" ]]; then
+    mark_phase_blocked "The Terraform state bucket ${bucket} already holds cluster '${owner}' (same --tf-prefix '${TF_PREFIX}', account and region). Using it for '${CLUSTER_NAME}' would make Terraform replace that cluster's resources. This uninstall's state file names the same bucket: it would destroy that cluster. Check --cluster-name / --tf-prefix and the state file."
+    return 1
+  fi
+}
+
 # 0 = the state bucket exists; 1 = it is really gone (nothing to destroy); 2 = it could not be checked (phase blocked).
 state_bucket_present() {
   local bucket=$1 out
@@ -1014,6 +1056,7 @@ phase_edge_infra_destroy() {
     bucket_name="$(resolve_bucket_name)"
   fi
   state_bucket_present "${bucket_name}" || return 0
+  tf_state_guard "${bucket_name}" || return 0
 
   write_edge_infra_backend_config "${bucket_name}"
   tofu -chdir="${EDGE_INFRA_DIR}" init -upgrade -input=false -migrate-state -force-copy
@@ -1048,6 +1091,7 @@ phase_observability_destroy() {
   bucket_name="$(get_install_metadata "bootstrap_bucket")"
   [[ -n "${bucket_name}" ]] || bucket_name="$(resolve_bucket_name)"
   state_bucket_present "${bucket_name}" || return 0
+  tf_state_guard "${bucket_name}" || return 0
   write_observability_backend_config "${bucket_name}"
   tofu -chdir="${OBSERVABILITY_DIR}" init -upgrade -input=false -migrate-state -force-copy
   tofu -chdir="${OBSERVABILITY_DIR}" destroy -auto-approve -input=false \
@@ -1171,6 +1215,7 @@ phase_data_destroy() {
   bucket_name="$(get_install_metadata "bootstrap_bucket")"
   [[ -n "${bucket_name}" ]] || bucket_name="$(resolve_bucket_name)"
   state_bucket_present "${bucket_name}" || return 0
+  tf_state_guard "${bucket_name}" || return 0
 
   write_data_backend_config "${bucket_name}"
   tofu -chdir="${DATA_DIR}" init -upgrade -input=false -migrate-state -force-copy
@@ -1251,6 +1296,7 @@ phase_artifacts_destroy() {
   bucket_name="$(get_install_metadata "bootstrap_bucket")"
   [[ -n "${bucket_name}" ]] || bucket_name="$(resolve_bucket_name)"
   state_bucket_present "${bucket_name}" || return 0
+  tf_state_guard "${bucket_name}" || return 0
   write_artifacts_backend_config "${bucket_name}"
   tofu -chdir="${ARTIFACTS_DIR}" init -upgrade -input=false -migrate-state -force-copy
   if [[ -z "$(tofu -chdir="${ARTIFACTS_DIR}" state list 2>/dev/null)" ]]; then
@@ -1310,6 +1356,7 @@ phase_eks_cluster_destroy() {
     bucket_name="$(resolve_bucket_name)"
   fi
   state_bucket_present "${bucket_name}" || return 0
+  tf_state_guard "${bucket_name}" || return 0
 
   write_eks_backend_config "${bucket_name}"
   write_eks_tfvars || return

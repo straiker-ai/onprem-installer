@@ -574,7 +574,7 @@ while true; do
   elif [[ ${pass} -eq 1 ]]; then
     "${INSTALLER}" "${run_args[@]}" || die "installer exited with an error (see above). Fix it and re-run this command to resume."
   else
-    "${INSTALLER}" "${resume_args[@]}" || die "installer exited with an error (see above). Fix it and re-run this command to resume."
+    STRAIKER_RESUME_PASS=1 "${INSTALLER}" "${resume_args[@]}" || die "installer exited with an error (see above). Fix it and re-run this command to resume."
   fi
 
   summary="$(state_summary)"

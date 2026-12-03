@@ -2459,6 +2459,48 @@ sync_terraform_workdir() {
   cp -f "${src}"/*.json "${dest}/" 2>/dev/null || true
 }
 
+# ---- One Terraform state per cluster ----
+# The state bucket is named by --tf-prefix, region and account, and its keys are fixed: a second cluster with the same prefix in the
+# same account and region would read the first one's state, and its apply would replace that cluster's resources. The owner is
+# read from the state itself (the EKS state's cluster_name output, else the data tier's "project" tag); a state with no resources
+# left (destroyed) has no owner.
+tf_state_owner() {
+  local bucket=$1 key owner
+  for key in s6r-onprem/terraform.tfstate s6r-onprem/data.tfstate; do
+    owner="$(aws s3 cp "s3://${bucket}/${key}" - 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+res = [r for r in d.get("resources", []) if r.get("mode") == "managed" and r.get("instances")]
+if not res:
+    sys.exit(0)
+o = ((d.get("outputs") or {}).get("cluster_name") or {}).get("value")
+if o:
+    print(o); sys.exit(0)
+for r in res:
+    for i in r["instances"]:
+        a = i.get("attributes") or {}
+        t = a.get("tags_all") or a.get("tags") or {}
+        if isinstance(t, dict) and t.get("project"):
+            print(t["project"]); sys.exit(0)
+' 2>/dev/null || true)"
+    if [[ -n "${owner}" ]]; then printf '%s' "${owner}"; return 0; fi
+  done
+}
+
+# Blocks the phase when the state bucket already holds another cluster.
+tf_state_guard() {
+  local bucket=$1 owner
+  [[ -n "${bucket}" ]] || return 0
+  owner="$(tf_state_owner "${bucket}")"
+  if [[ -n "${owner}" && "${owner}" != "${CLUSTER_NAME}" ]]; then
+    mark_phase_blocked "The Terraform state bucket ${bucket} already holds cluster '${owner}' (same --tf-prefix '${TF_PREFIX}', account and region). Using it for '${CLUSTER_NAME}' would make Terraform replace that cluster's resources. Give this install its own --tf-prefix (for example --tf-prefix ${CLUSTER_NAME}) and start it with a new state file."
+    return 1
+  fi
+}
+
 write_eks_backend_config() {
   local bucket_name=$1
   cat > "${EKS_DIR}/backend.tf" <<EOF
@@ -3182,6 +3224,7 @@ Fix the route in your VPC, then re-run. For the full set of destinations to allo
     return
   fi
 
+  tf_state_guard "${bucket_name}" || return 0
   write_eks_backend_config "${bucket_name}"
   write_eks_tfvars
   if [[ "${INSTALL_BLOCKED}" == true ]]; then
@@ -3364,6 +3407,7 @@ phase_karpenter() {
       return
     fi
 
+    tf_state_guard "${bucket_name}" || return 0
     write_eks_backend_config "${bucket_name}"
     tofu_init "${EKS_DIR}" -upgrade -input=false -migrate-state -force-copy
 
@@ -3627,6 +3671,7 @@ phase_aws_artifacts() {
     return
   fi
 
+  tf_state_guard "${bucket_name}" || return 0
   write_artifacts_backend_config "${bucket_name}"
 
   tofu_init "${ARTIFACTS_DIR}" -upgrade -input=false -migrate-state -force-copy
@@ -3656,6 +3701,59 @@ phase_aws_artifacts() {
 
 # AWS-managed data tier (opt-in via --data-layer). Runs after aws-artifacts:
 # needs the cluster (Pod Identity associations) and the bootstrap bucket.
+# The data tier's subnets, as a JSON list. Recorded at the first aws-data run and kept. An install made before it was recorded
+# keeps the subnets its Terraform state already uses. Otherwise this install's own private subnets: the cluster's subnets (an
+# installed cluster only uses private ones: --private-subnet-ids, or the installer VPC's), or with your own cluster its private
+# ones. Before, every subnet of the VPC tagged kubernetes.io/role/internal-elb was taken, which in a shared VPC includes other
+# teams' subnets.
+resolve_data_subnets() {
+  local bucket=$1 ids cluster_subnets
+  ids="$(get_metadata "data_subnet_ids")"
+  if [[ -n "${ids}" ]]; then printf '%s' "${ids}"; return 0; fi
+  # An existing data state must be read: guessing instead could move every data service (and rebuild MSK). Returns 2 when it
+  # exists but cannot be read.
+  local head rc=0
+  head="$(aws s3api head-object --bucket "${bucket}" --key s6r-onprem/data.tfstate 2>&1)" || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    ids="$(aws s3 cp "s3://${bucket}/s6r-onprem/data.tfstate" - 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+ids = sorted({i.get("index_key") for r in d.get("resources", [])
+              if r.get("mode") == "data" and r.get("type") == "aws_subnet" and r.get("name") == "private"
+              for i in r.get("instances", []) if i.get("index_key")})
+if ids:
+    print(json.dumps(ids))
+elif not any(r.get("mode") == "managed" and r.get("instances") for r in d.get("resources", [])):
+    print("EMPTY")
+' 2>/dev/null || true)"
+    [[ -n "${ids}" ]] || return 2
+    if [[ "${ids}" != "EMPTY" ]]; then printf '%s' "${ids}"; return 0; fi
+  elif [[ "${head}" != *"404"* && "${head}" != *"Not Found"* && "${head}" != *NoSuchKey* ]]; then
+    return 2
+  fi
+  # Your own VPC: exactly the private subnets you gave.
+  if [[ "${INSTALL_EKS}" == true && -n "$(get_metadata "private_subnet_ids")" ]]; then
+    get_metadata "private_subnet_ids" | python3 -c 'import json, sys; print(json.dumps([x for x in sys.stdin.read().strip().split(",") if x]))'
+    return 0
+  fi
+  cluster_subnets="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" \
+    --query 'cluster.resourcesVpcConfig.subnetIds' --output text 2>/dev/null | tr -s '[:space:]' ' ' | xargs)"
+  [[ -n "${cluster_subnets}" ]] || return 0
+  if [[ "${INSTALL_EKS}" != true ]]; then
+    # Your own cluster may also list public subnets: keep the private ones (tagged internal-elb, else no public IPs on launch).
+    local priv
+    priv="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids ${cluster_subnets} \
+      --filters "Name=tag:kubernetes.io/role/internal-elb,Values=1" --query 'Subnets[].SubnetId' --output text 2>/dev/null | xargs)"
+    [[ -n "${priv}" ]] || priv="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids ${cluster_subnets} \
+      --query 'Subnets[?MapPublicIpOnLaunch==`false`].SubnetId' --output text 2>/dev/null | xargs)"
+    [[ -n "${priv}" ]] && cluster_subnets="${priv}"
+  fi
+  printf '%s' "${cluster_subnets}" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))'
+}
+
 phase_aws_data() {
   if [[ "${DATA_LAYER}" != "true" ]]; then
     log "--data-layer not set — skipping AWS data tier."
@@ -3692,18 +3790,20 @@ phase_aws_data() {
     return
   fi
 
-  # VPC + private subnets come from the live cluster so this works for both our
-  # own VPC and bring-your-own. Private = tagged internal-elb (set by eks-cluster
-  # and required of BYO subnets); fall back to every cluster subnet if untagged.
-  local vpc_id subnet_ids
+  # The data tier's subnets: this install's own (see resolve_data_subnets), never other subnets of a shared VPC.
+  local vpc_id subnet_ids data_bucket
   vpc_id="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" \
     --query 'cluster.resourcesVpcConfig.vpcId' --output text)"
-  subnet_ids="$(aws ec2 describe-subnets --region "${AWS_REGION}" \
-    --filters "Name=vpc-id,Values=${vpc_id}" "Name=tag:kubernetes.io/role/internal-elb,Values=1" \
-    --query 'Subnets[].SubnetId' --output json)"
-  if [[ "${subnet_ids}" == "[]" ]]; then
-    subnet_ids="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" \
-      --query 'cluster.resourcesVpcConfig.subnetIds' --output json)"
+  data_bucket="$(get_metadata "bootstrap_bucket")"
+  [[ -n "${data_bucket}" ]] || data_bucket="$(resolve_bucket_name)"
+  tf_state_guard "${data_bucket}" || return 0
+  if ! subnet_ids="$(resolve_data_subnets "${data_bucket}")"; then
+    mark_phase_blocked "Could not read the data tier's Terraform state (s3://${data_bucket}/s6r-onprem/data.tfstate) to keep the subnets it already uses. Check S3 access, then re-run."
+    return
+  fi
+  if [[ -z "${subnet_ids}" || "${subnet_ids}" == "[]" ]]; then
+    mark_phase_blocked "Could not work out the cluster's private subnets for the data tier (aws eks describe-cluster / ec2 describe-subnets)."
+    return
   fi
 
   # Preflight: MSK/EFS/Aurora need >=2 AZs; Aurora engine version must exist in the region.
@@ -3714,6 +3814,8 @@ phase_aws_data() {
     mark_phase_blocked "The data tier needs private subnets in at least 2 AZs (found ${azs_distinct})."
     return
   fi
+  # Fixed from now on: changing the subnets later would move or rebuild Aurora, OpenSearch, ElastiCache, MSK and EFS.
+  set_metadata "data_subnet_ids" "${subnet_ids}"
   # Default: the newest Aurora PostgreSQL 17.x in this region (the SaaS regions run 17.11). An existing
   # cluster ignores later version changes (minor upgrades are applied by AWS). Set AURORA_ENGINE_VERSION to pin one.
   local aurora_ver="${AURORA_ENGINE_VERSION:-}"
@@ -3729,6 +3831,7 @@ phase_aws_data() {
     return
   fi
 
+  tf_state_guard "${bucket_name}" || return 0
   write_data_backend_config "${bucket_name}"
   resolve_kms_layout
   resolve_aurora_layout
@@ -5314,8 +5417,21 @@ except Exception: pass')
     done
   fi
   # Which controller provisions the gateway's load balancer decides which Service annotations take effect.
-  local gateway_lbc=false
+  local gateway_lbc=false gw_have
   kubectl get deploy aws-load-balancer-controller -n kube-system >/dev/null 2>&1 && gateway_lbc=true
+  if [[ "${service_exposure}" != "none" ]] && ! gateway_via_alb; then
+    # An existing load balancer stays with the controller that made it (its address is what DNS points at), unless the name
+    # follows a new one automatically: then it moves, and the old one is deleted with its Service (never left running unused).
+    gw_have="$(gateway_service_provisioner)"
+    if [[ -n "${gw_have}" && "${gw_have}" != "$([[ "${gateway_lbc}" == true ]] && echo lbc || echo intree)" ]]; then
+      if gateway_dns_automated; then
+        gateway_release_old_lb "$([[ "${gateway_lbc}" == true ]] && echo lbc || echo intree)" || return 1
+      else
+        [[ "${gw_have}" == lbc ]] && gateway_lbc=true || gateway_lbc=false
+        log "api-gateway keeps its current load balancer (its DNS record is not managed by this install, so a new address would break it)."
+      fi
+    fi
+  fi
   if gateway_via_alb; then
     log "Installing platform service 'api-gateway' (${tag}, public through the edge ALB: phase straiker-edge adds its route and DNS)..."
   else
@@ -5441,6 +5557,7 @@ phase_dns_zone() {
     mark_phase_blocked "Bootstrap bucket '${bucket_name}' not found. Run phase 'eks-tfbe' first."
     return
   fi
+  tf_state_guard "${bucket_name}" || return 0
   write_dns_backend_config "${bucket_name}"
 
   # The gateway certificate: only for an internet-facing gateway with a name under the base domain and no certificate of the
@@ -5680,10 +5797,18 @@ phase_gateway_cert() {
   status="$(gateway_cert_status "${cert}")"
   [[ "${status}" == "ISSUED" ]] && { log "The certificate is already issued."; return; }
 
+  gateway_cert_publish_validation "${cert}" "${domain}" || return 0
+}
+
+# Writes the certificate's DNS validation record to the Route53 zone for the name (this account), or prints it for the person
+# who hosts it. Called by gateway-cert and again before the gateway is installed: ACM can take longer than gateway-cert waits to
+# publish the record, and gateway-cert is then already done. Returns 1 when ACM has not published it yet.
+gateway_cert_publish_validation() {
+  local cert=$1 domain=$2 rec rname rtype rvalue zone
   rec="$(gateway_cert_validation_record "${cert}")"
   if [[ -z "${rec}" ]]; then
     log "WARNING: ACM has not published the validation record yet; the gateway step will look again."
-    return
+    return 1
   fi
   read -r rname rtype rvalue <<<"${rec}"
   set_metadata "gateway_cert_validation" "${rname} ${rtype} ${rvalue}"
@@ -5706,6 +5831,12 @@ gateway_cert_require_issued() {
   cert="$(get_metadata "gateway_cert_arn")"
   [[ -n "${cert}" ]] || { mark_phase_blocked "No gateway certificate: run phase gateway-cert."; return 1; }
   [[ -n "$(gateway_find_zone "$(get_metadata "gateway_domain")")" ]] || waits=20 # a person has to add the record: do not wait as long
+  # gateway-cert may have finished before ACM published the record: publish it now.
+  if [[ -z "$(get_metadata "gateway_cert_validation")" && "$(get_metadata "gateway_cert_source")" == "issued" \
+    && "$(gateway_cert_status "${cert}")" == "PENDING_VALIDATION" ]]; then
+    gateway_cert_publish_validation "${cert}" "$(get_metadata "gateway_domain")" || true
+    [[ "${INSTALL_BLOCKED}" == true ]] && return 1
+  fi
   for n in $(seq 1 "${waits}"); do
     status="$(gateway_cert_status "${cert}")"
     [[ "${status}" == "ISSUED" ]] && { log "Gateway certificate is issued."; return 0; }
@@ -5715,6 +5846,108 @@ gateway_cert_require_issued() {
   rec="$(get_metadata "gateway_cert_validation")"
   mark_phase_blocked "The gateway certificate ${cert} is '${status:-unknown}', not ISSUED. DNS validation needs this record where $(get_metadata "gateway_domain") is hosted: ${rec:-(run phase gateway-cert to print it)}. Add it (the sheet ${HOME}/.straiker/gateway-dns-handoff-${CLUSTER_NAME}.md has it), wait a few minutes, then re-run this phase."
   return 1
+}
+
+# Which controller made the api-gateway Service's load balancer: lbc (AWS Load Balancer Controller), intree (the cloud
+# provider's built-in one), or nothing (no Service, or not a LoadBalancer Service).
+gateway_service_provisioner() {
+  local t
+  t="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.spec.type}/{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-type}' 2>/dev/null || true)"
+  case "${t}" in LoadBalancer/external) echo lbc ;; LoadBalancer/*) echo intree ;; esac
+}
+
+# The gateway's DNS name follows a new load balancer automatically: ExternalDNS (private zone of this install) or the installer
+# (public name with a Route53 zone in this account). Only then may the gateway move to a new load balancer on its own.
+gateway_dns_automated() {
+  local domain
+  domain="$(get_metadata "gateway_domain")"
+  [[ -n "${domain}" ]] || return 1
+  if dns_private; then
+    case "$(private_zone_mode)" in create | existing) return 0 ;; esac
+    return 1
+  fi
+  [[ "$(get_metadata "gateway_exposure")" == "public" && -n "$(gateway_find_zone "${domain}")" ]]
+}
+
+# A load balancer made by one controller is never taken over by the other: changing the Service's annotations leaves the old
+# one running, unused (the orphaned NLB seen after V1). So when the controller changes, delete the Service first: its own
+# controller then deletes its load balancer, and helm creates the Service again for the new one. $1 = lbc | intree.
+gateway_release_old_lb() {
+  local want=$1 have
+  have="$(gateway_service_provisioner)"
+  [[ -n "${have}" && "${have}" != "${want}" ]] || return 0
+  log "api-gateway's load balancer moves to $([[ "${want}" == lbc ]] && echo "the AWS Load Balancer Controller" || echo "the built-in cloud provider"): deleting its Service first so the old load balancer is removed with it (the gateway gets a new load balancer address; DNS is updated below or by ExternalDNS)."
+  if ! kubectl delete svc api-gateway -n "${INFRA_NAMESPACE}" --wait=true --timeout=10m >/dev/null; then
+    mark_phase_blocked "Could not delete Service api-gateway (its old load balancer is still there). Check: kubectl describe svc api-gateway -n ${INFRA_NAMESPACE}; then re-run this phase."
+    return 1
+  fi
+}
+
+# Fresh install with edge type alb/xalb: platform-services runs before the AWS Load Balancer Controller exists, so the gateway's
+# load balancer was made by the built-in one. Once the controller is installed, move the gateway to it (one load balancer
+# again, made the same way as on a re-run).
+gateway_adopt_lb_controller() {
+  local have exposure
+  exposure="$(get_metadata "gateway_exposure")"
+  [[ -n "${exposure}" && "${exposure}" != "none" ]] && ! gateway_via_alb || return 0
+  helm status api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || return 0
+  have="$(gateway_service_provisioner)"
+  # lbc: nothing to do. intree: move it, only when its DNS name follows. Empty: an earlier hand-over deleted the Service and
+  # stopped before helm re-created it: finish it.
+  [[ "${have}" == lbc ]] && return 0
+  if [[ "${have}" == intree ]] && ! gateway_dns_automated; then
+    log "api-gateway stays on the load balancer the built-in cloud provider made (its DNS record is not managed by this install, so a new address would break it). It is in use: nothing is left over."
+    return 0
+  fi
+  local chart="${CHARTS_ROOT}/platform-api-gateway" reuse=--reuse-values help
+  [[ -d "${chart}" ]] || return 0
+  help="$(helm upgrade --help 2>/dev/null || true)"
+  [[ "${help}" == *--reset-then-reuse-values* ]] && reuse=--reset-then-reuse-values
+  gateway_release_old_lb lbc || return 1
+  if ! helm upgrade api-gateway "${chart}" --namespace "${INFRA_NAMESPACE}" "${reuse}" --wait --timeout 10m \
+    --set-string straiker.apiGateway.service.awsLoadBalancerController=true >/dev/null; then
+    mark_phase_blocked "Could not re-create the api-gateway Service on the AWS Load Balancer Controller. Re-run phase platform-services (--phase platform-services --rerun-phase)."
+    return 1
+  fi
+  verify_gateway_exposure || return 1
+  gateway_dns_ensure
+}
+
+# Load balancers of this cluster that no Service or Ingress uses any more (left by an older install, or a manual change).
+# Reported, not deleted: deleting one is the operator's call. Only ones older than 15 minutes (a new one may not be in a
+# Service's status yet).
+report_unused_load_balancers() {
+  local vpc used lbs
+  vpc="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+  [[ -n "${vpc}" && "${vpc}" != "None" ]] || return 0
+  used="$(kubectl get svc,ingress -A -o jsonpath='{range .items[*]}{range .status.loadBalancer.ingress[*]}{.hostname}{"\n"}{end}{end}' 2>/dev/null)" || return 0
+  lbs="$(aws elbv2 describe-load-balancers --region "${AWS_REGION}" --output json 2>/dev/null || true)"
+  [[ -n "${lbs}" ]] || return 0
+  local arn dns
+  while IFS=$'\t' read -r arn dns; do
+    [[ -n "${arn}" ]] || continue
+    local tags
+    tags="$(aws elbv2 describe-tags --region "${AWS_REGION}" --resource-arns "${arn}" \
+      --query 'TagDescriptions[0].Tags[].[Key,Value]' --output text 2>/dev/null || true)"
+    printf '%s\n' "${tags}" | grep -qE "^(kubernetes\.io/cluster/${CLUSTER_NAME}[[:space:]]|elbv2\.k8s\.aws/cluster[[:space:]]+${CLUSTER_NAME}$)" || continue
+    printf '%s\n' "${used}" | grep -qxF "${dns}" && continue
+    log "WARNING: load balancer ${dns} belongs to cluster ${CLUSTER_NAME} but no Service or Ingress uses it (left over). Delete it: aws elbv2 delete-load-balancer --region ${AWS_REGION} --load-balancer-arn ${arn}"
+  done < <(VPC="${vpc}" python3 -c '
+import json, os, sys, datetime
+now = datetime.datetime.now(datetime.timezone.utc)
+for lb in json.load(sys.stdin).get("LoadBalancers", []):
+    if lb.get("VpcId") != os.environ["VPC"]:
+        continue
+    try:
+        created = datetime.datetime.fromisoformat(str(lb.get("CreatedTime", "")).replace("Z", "+00:00"))
+    except ValueError:
+        continue
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=datetime.timezone.utc)
+    if (now - created).total_seconds() < 900:
+        continue
+    print("%s\t%s" % (lb["LoadBalancerArn"], lb["DNSName"]))
+' <<<"${lbs}" 2>/dev/null || true)
 }
 
 # After the gateway is up: point the name at the load balancer (Route53 zone in this account), or print the record to add.
@@ -9522,6 +9755,7 @@ phase_alb_controller() {
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
     --wait \
     --timeout "${HELM_TIMEOUT}"
+  gateway_adopt_lb_controller || return 0 # blocked: it says why
 }
 
 # Installs ExternalDNS via its Helm chart — only relevant for EDGE_TYPE=xalb
@@ -9624,6 +9858,7 @@ phase_edge_infra() {
     mark_phase_blocked "Bootstrap bucket '${bucket_name}' not found. Run phase 'eks-tfbe' first."
     return
   fi
+  tf_state_guard "${bucket_name}" || return 0
   write_edge_infra_backend_config "${bucket_name}"
 
   # alb/xalb need the ALB controller's IAM role; tailscale needs
@@ -9998,6 +10233,7 @@ phase_straiker_edge() {
   done
   "${cmd[@]}" || return
   apply_ha_pdbs "${INFRA_NAMESPACE}" straiker-edge
+  report_unused_load_balancers
 
   # The api-gateway on the ALB: wait for the ALB's address, then point the gateway name at it.
   if gateway_via_alb; then
@@ -10078,6 +10314,7 @@ phase_observability() {
     mark_phase_blocked "The EKS add-on eks-pod-identity-agent is not installed on '${CLUSTER_NAME}' (the CloudWatch agent authenticates through Pod Identity). Add it: aws eks create-addon --cluster-name ${CLUSTER_NAME} --addon-name eks-pod-identity-agent --region ${AWS_REGION}"
     return
   fi
+  tf_state_guard "${bucket_name}" || return 0
   write_observability_backend_config "${bucket_name}"
 
   # Alarm subscribers: remembered, new ones added.
@@ -11657,7 +11894,17 @@ run_phase() {
   local status
   status="$(get_phase_status "${phase}")"
 
-  if [[ "${FORCE_RERUN}" != true && "${status}" == "done" ]]; then
+  # --rerun-phase forces each selected phase once: a phase that is started forced leaves the list, so a later pass (the
+  # wrapper resumes without the flag) does not restart one that is waiting, but still forces the ones not reached yet.
+  local force=false pending
+  pending=" $(get_metadata "rerun_pending") "
+  if [[ "${pending}" == *" ${phase} "* ]]; then
+    force=true
+    pending="${pending/ ${phase} / }"
+    set_metadata "rerun_pending" "$(xargs <<<"${pending}")"
+  fi
+  FORCE_RERUN="${force}"
+  if [[ "${force}" != true && "${status}" == "done" ]]; then
     log "Skipping '${phase}' (already done). Use --rerun-phase to force."
     return
   fi
@@ -11822,6 +12069,16 @@ main() {
   fi
   require_resource_ack
   build_phase_list
+  # --rerun-phase: remember which phases to force (and for which selection). A run without it keeps that list only for the same
+  # --phase/--from-phase selection (the wrapper's next passes); any other run drops it.
+  local rerun_selection="${SELECT_PHASE}|${START_PHASE}"
+  if [[ "${FORCE_RERUN}" == true ]]; then
+    set_metadata "rerun_pending" "${RUN_PHASES[*]}"
+    set_metadata "rerun_selection" "${rerun_selection}"
+  elif [[ "${STRAIKER_RESUME_PASS:-}" != "1" || "$(get_metadata "rerun_selection")" != "${rerun_selection}" ]]; then
+    # Only the wrapper's own next passes (STRAIKER_RESUME_PASS) continue a --rerun-phase run; any other run starts clean.
+    set_metadata "rerun_pending" ""
+  fi
   set_install_status "in_progress" "Installer started."
   set_metadata "install_eks" "${INSTALL_EKS}"
   set_metadata "aws_region" "${AWS_REGION}"
@@ -11841,6 +12098,7 @@ main() {
     fi
   done
 
+  set_metadata "rerun_pending" ""
   set_install_status "done" "Installer completed."
   log "Install completed successfully."
   log "State file: ${STATE_FILE}"
