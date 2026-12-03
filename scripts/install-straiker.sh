@@ -7935,6 +7935,13 @@ private_dns_hosts() {
   fi
 }
 
+# The Skywalker bridge receiver's host name (--pathfinder): served by its own internal NLB and its own certificate, so it is not one of
+# private_dns_hosts (the console's certificate does not have to cover it). Empty until the bridge is installed with a name.
+private_dns_bridge_host() {
+  [[ -n "$(get_metadata "bridge_nlb_hostname")" ]] || return 0
+  get_metadata "bridge_domain"
+}
+
 # Application layer — frontend/bifrost/dex/caddy (charts/straiker-core,
 # a standalone chart). Runs after straiker-system since frontend connects
 # to that chart's postgres/opensearch directly (see straiker-core's
@@ -10897,6 +10904,18 @@ private_dns_handover() {
   gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
   [[ -n "${alb_host}" ]] || alb_host="(not ready yet: run  kubectl get ingress -n ${INFRA_NAMESPACE})"
   [[ -n "${gw_lb}" ]] || gw_lb="(not ready yet: run  kubectl get svc api-gateway -n ${INFRA_NAMESPACE})"
+  # The bridge receiver (own internal NLB), when it is one of the hosts.
+  local bridge_host bridge_lb n_hosts
+  bridge_host="$(private_dns_bridge_host)"
+  bridge_lb="$(get_metadata "bridge_nlb_hostname")"
+  [[ -n "${bridge_lb}" ]] || bridge_lb="(not ready yet: run  kubectl get svc bridge-envoy-public -n ${INFRA_NAMESPACE})"
+  n_hosts="$(printf '%s\n' ${hosts} | grep -c .)"
+  # The record value for a host: the console and Ascend ride the ALB, the bridge has its own NLB, everything else is the gateway's.
+  dns_value_for() {
+    if [[ -n "${bridge_host}" && "$1" == "${bridge_host}" ]]; then printf '%s' "${bridge_lb}"
+    elif [[ "$1" != "$(custom_domain_hostname straiker)" && "$1" != "$(custom_domain_hostname straiker-ascend)" ]]; then printf '%s' "${gw_lb}"
+    else printf '%s' "${alb_host}"; fi
+  }
   [[ -n "${vpc}" ]] || vpc="(the cluster's VPC id)"
   file="${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt"
   mkdir -p "${HOME}/.straiker"
@@ -10911,13 +10930,13 @@ private_dns_handover() {
     echo "in your DNS."
     echo
     echo "------------------------------------------------------------------"
-    echo "STEP 1 of 2: Add 3 DNS records"
+    echo "STEP 1 of 2: Add ${n_hosts} DNS records"
     echo "------------------------------------------------------------------"
     echo "Where: your DNS zone \"${domain}\""
     echo "       (in Route 53: Hosted zones > open the zone > Create record)"
-    echo "Type:  CNAME (for all three)      TTL: 60"
+    echo "Type:  CNAME (for all of them)      TTL: 60"
     for h in ${hosts}; do
-      if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+      value="$(dns_value_for "${h}")"
       echo
       echo "  Name:   ${h}"
       echo "  Value:  ${value}"
@@ -10964,7 +10983,7 @@ private_dns_handover() {
     echo "------------------------------------------------------------------"
     echo "WHEN BOTH STEPS ARE DONE: check it worked"
     echo "------------------------------------------------------------------"
-    echo "On the machine that ran the installer (all 3 names must say PASS):"
+    echo "On the machine that ran the installer (all ${n_hosts} names must say PASS):"
     echo
     echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} \\"
     echo "      --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
@@ -10979,7 +10998,7 @@ private_dns_handover() {
       echo "cat > straiker-dns-records.json <<'EOF'"
       echo '{"Changes": ['
       for h in ${hosts}; do
-        if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+        value="$(dns_value_for "${h}")"
         echo "${sep}{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {\"Name\": \"${h}\", \"Type\": \"CNAME\", \"TTL\": 60, \"ResourceRecords\": [{\"Value\": \"${value}\"}]}}"
         sep=","
       done
@@ -11008,6 +11027,10 @@ private_dns_report() {
   zmode="$(private_zone_mode)"
   zid="$(get_metadata "private_zone_id")"
   hosts="$(private_dns_hosts)"
+  # The bridge receiver (--pathfinder) is listed and checked with the rest; its record names its own load balancer.
+  local bridge_host_r
+  bridge_host_r="$(private_dns_bridge_host)"
+  [[ -z "${bridge_host_r}" ]] || hosts="$(printf '%s\n%s' "${hosts}" "${bridge_host_r}")"
   alb_host="$(kubectl get ingress -n "${INFRA_NAMESPACE}" -o jsonpath='{range .items[*]}{.status.loadBalancer.ingress[0].hostname}{"\n"}{end}' 2>/dev/null | awk 'NF {print; exit}')"
   vpc="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
 
