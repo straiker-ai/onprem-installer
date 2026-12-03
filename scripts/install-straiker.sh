@@ -189,9 +189,11 @@ SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
 PATHFINDER="${PATHFINDER:-false}"
 # --pathfinder: the Skywalker bridge's receiver (an NLB customers' gateways send OTLP to). Exposure private (internal NLB, VPC only; the
 # default) or public (internet-facing). The NLB terminates TLS (the bridge's envoy listens plain on 443), so both need an ACM certificate
-# in the cluster's region (--bridge-cert-arn). Remembered in install state.
+# in the cluster's region: the customer's own (--bridge-cert-arn) or one the installer issues for --bridge-domain (DNS validation, as for
+# the gateway). The host name defaults to sink.<custom domain> (SaaS: sink[-region].<env>.straiker.ai). Remembered in install state.
 BRIDGE_EXPOSURE="${BRIDGE_EXPOSURE:-}"
 BRIDGE_CERT_ARN="${BRIDGE_CERT_ARN:-}"
+BRIDGE_DOMAIN="${BRIDGE_DOMAIN:-}"
 BRIDGE_ALLOWED_CIDRS="${BRIDGE_ALLOWED_CIDRS:-}"
 # --data-layer: also create surveyor's AWS backend (blob bucket, Pod Identity roles) and its "prism" Aurora database, and install
 # surveyor (prism, job-watcher, scanners) with platform-services. Remembered in install state; once on it stays on.
@@ -892,8 +894,10 @@ Options:
                                    the frontend. Remembered in install state; needs a SaaS-style frontend image.
   --bridge-exposure <private|public>  With --pathfinder: who can reach the Skywalker bridge receiver. private (default): internal NLB,
                                    VPC only. public: internet-facing NLB (set --bridge-allowed-cidrs). Remembered in install state.
-  --bridge-cert-arn <arn>          ACM certificate (in the cluster's region) for the bridge receiver's host name, for either exposure:
-                                   the NLB terminates TLS. Remembered in install state.
+  --bridge-domain <name>           The bridge receiver's host name, such as sink.customer.com (default sink.<--custom-domain>). The installer
+                                   points it at the load balancer (Route53 zone in this account) or prints the record to add.
+  --bridge-cert-arn <arn>          Your ACM certificate (in the cluster's region) for that name. Without it the installer issues one for
+                                   --bridge-domain (DNS validation; the record goes to the Route53 zone or is printed). The NLB terminates TLS.
   --bridge-allowed-cidrs <a,b>     With --bridge-exposure public: source ranges the receiver accepts (comma-separated). Empty = any
                                    address (a warning is logged).
   --pathfinder                     With --data-layer: also create the AWS backends of the pathfinder suite as SaaS runs
@@ -2140,6 +2144,10 @@ parse_args() {
         ;;
       --bridge-cert-arn)
         BRIDGE_CERT_ARN=${2:-}
+        shift 2
+        ;;
+      --bridge-domain)
+        BRIDGE_DOMAIN=${2:-}
         shift 2
         ;;
       --bridge-allowed-cidrs)
@@ -7356,6 +7364,69 @@ install_surveyor() {
     --set-string "config.workerEnv.AWS_REGION=${AWS_REGION}"
 }
 
+# Bridge receiver certificate without --bridge-cert-arn: request (or reuse) an ACM certificate for the host name, write its DNS
+# validation record to the Route53 zone for the name in this account (or print it for whoever hosts the zone), and wait until it is
+# ISSUED (the NLB's TLS listener needs it). Sets bridge_cert_arn / bridge_cert_source=issued. Same approach as phase gateway-cert.
+bridge_cert_issue() {
+  local domain=$1 cert rec rname rtype rvalue zone status n waits=60
+  cert="$(get_metadata "bridge_cert_arn")"
+  [[ "$(get_metadata "bridge_cert_source")" == "issued" ]] || cert=""
+  [[ -n "${cert}" ]] || cert="$(gateway_cert_find "${domain}")"
+  if [[ -z "${cert}" ]]; then
+    cert="$(aws acm request-certificate --region "${AWS_REGION}" --domain-name "${domain}" --validation-method DNS \
+      --tags "Key=straiker:cluster,Value=${CLUSTER_NAME}" "Key=managed_by,Value=straiker-installer" \
+      --query CertificateArn --output text)" || { mark_phase_blocked "Could not request an ACM certificate for ${domain}."; return 1; }
+    log "Requested ACM certificate for the bridge receiver ${domain}: ${cert}"
+  else
+    log "Reusing ACM certificate for ${domain}: ${cert}"
+  fi
+  set_metadata "bridge_cert_arn" "${cert}"
+  set_metadata "bridge_cert_source" "issued"
+  status="$(gateway_cert_status "${cert}")"
+  if [[ "${status}" != "ISSUED" ]]; then
+    zone="$(gateway_find_zone "${domain}")"
+    rec="$(gateway_cert_validation_record "${cert}")"
+    if [[ -n "${rec}" ]]; then
+      read -r rname rtype rvalue <<<"${rec}"
+      if [[ -n "${zone}" ]]; then
+        route53_upsert "${zone}" "${rname}" "${rtype}" "${rvalue}" \
+          || { mark_phase_blocked "Could not write the validation record to Route53 zone ${zone} (needs route53:ChangeResourceRecordSets)."; return 1; }
+        log "Wrote the bridge certificate's DNS validation record to Route53 zone ${zone}."
+      else
+        waits=20 # a person has to add the record: do not wait as long
+        log "No public Route53 zone for ${domain} in this account. ADD THIS DNS RECORD where ${domain} is hosted (the bridge step waits for it):"
+        log "    ${rname}  ${rtype}  ${rvalue}"
+      fi
+    fi
+    for n in $(seq 1 "${waits}"); do
+      status="$(gateway_cert_status "${cert}")"
+      [[ "${status}" == "ISSUED" ]] && break
+      [[ "${status}" == "FAILED" || "${status}" == "VALIDATION_TIMED_OUT" || "${status}" == "REVOKED" || "${status}" == "EXPIRED" ]] && break
+      sleep 15
+    done
+  fi
+  if [[ "${status}" != "ISSUED" ]]; then
+    mark_phase_blocked "The bridge certificate ${cert} is '${status:-unknown}', not ISSUED. DNS validation needs this record where ${domain} is hosted: ${rname:-?}  ${rtype:-?}  ${rvalue:-?}. Re-run the phase once it is added."
+    return 1
+  fi
+  log "The bridge certificate is issued."
+}
+
+# After the receiver's NLB exists: point the host name at it (Route53 zone for the name in this account), or print the record to add.
+bridge_dns_ensure() {
+  local domain=$1 host=$2 zone
+  [[ -n "${domain}" ]] || { log "Bridge receiver address: ${host}. Point the host name of its certificate at it (CNAME)."; return 0; }
+  zone="$(gateway_find_zone "${domain}")"
+  if [[ -z "${zone}" ]]; then
+    log "ADD THIS DNS RECORD where ${domain} is hosted:  ${domain}  CNAME  ${host}"
+    set_metadata "bridge_dns_record" "${domain} CNAME ${host}"
+    return 0
+  fi
+  route53_upsert "${zone}" "${domain}" CNAME "${host}" \
+    || { log "WARNING: could not write the DNS record for ${domain} (needs route53:ChangeResourceRecordSets): ${domain}  CNAME  ${host}"; return 0; }
+  log "Pointed ${domain} at the bridge receiver (Route53 zone ${zone}). Customers send OTLP to https://${domain}"
+}
+
 # Skywalker bridge (--pathfinder): the L7 detect/protect receiver customers' gateways send traces to. It writes assembled traces to the
 # skywalker bucket and notifies pathfinder through its SQS queue (both made by aws-data with --pathfinder; Pod Identity role bridge_data),
 # and calls pathfinder through the api-gateway with the gateway client. Its chart values are under straiker.bridge, and its credentials
@@ -7389,7 +7460,7 @@ install_bridge() {
   fi
   # Receiver exposure: flag > remembered > private. The NLB terminates TLS, so a certificate is always needed; the AWS Load Balancer
   # Controller provisions it (the Service annotations are controller annotations).
-  local mode cert cidrs scheme
+  local mode cert cidrs scheme domain
   mode="${BRIDGE_EXPOSURE:-$(get_metadata "bridge_exposure")}"
   mode="${mode:-private}"
   case "${mode}" in private | public) ;; *)
@@ -7397,19 +7468,34 @@ install_bridge() {
     return 1
     ;;
   esac
-  cert="${BRIDGE_CERT_ARN:-$(get_metadata "bridge_cert_arn")}"
   cidrs="${BRIDGE_ALLOWED_CIDRS:-$(get_metadata "bridge_allowed_cidrs")}"
-  if [[ -z "${cert}" ]]; then
-    mark_phase_blocked "The bridge receiver needs TLS: pass --bridge-cert-arn <ACM certificate in ${AWS_REGION}> for its host name (the load balancer terminates TLS)."
+  domain="${BRIDGE_DOMAIN:-$(get_metadata "bridge_domain")}"
+  if [[ -z "${domain}" && -n "$(get_metadata "custom_domain")" ]]; then domain="$(custom_domain_hostname sink)"; fi
+  if [[ -n "${domain}" && ! "${domain}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
+    mark_phase_blocked "--bridge-domain must be a lower-case host name such as sink.customer.com (got '${domain}')."
     return 1
   fi
-  if [[ ! "${cert}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
-    mark_phase_blocked "--bridge-cert-arn must be an ACM certificate ARN (got '${cert}')."
-    return 1
-  fi
-  if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
-    mark_phase_blocked "The bridge certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region."
-    return 1
+  if [[ -n "${BRIDGE_CERT_ARN}" ]]; then
+    cert="${BRIDGE_CERT_ARN}"
+    if [[ ! "${cert}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
+      mark_phase_blocked "--bridge-cert-arn must be an ACM certificate ARN (got '${cert}')."
+      return 1
+    fi
+    if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
+      mark_phase_blocked "The bridge certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region."
+      return 1
+    fi
+    set_metadata "bridge_cert_arn" "${cert}"
+    set_metadata "bridge_cert_source" "own"
+  elif [[ "$(get_metadata "bridge_cert_source")" == "own" ]]; then
+    cert="$(get_metadata "bridge_cert_arn")"
+  else
+    if [[ -z "${domain}" ]]; then
+      mark_phase_blocked "The bridge receiver needs TLS and a name: pass --bridge-domain <name> (the installer issues the certificate) or --bridge-cert-arn <ACM certificate in ${AWS_REGION}>; --custom-domain gives the default sink.<domain>."
+      return 1
+    fi
+    bridge_cert_issue "${domain}" || return 1
+    cert="$(get_metadata "bridge_cert_arn")"
   fi
   if ! kubectl get deploy aws-load-balancer-controller -n kube-system >/dev/null 2>&1; then
     mark_phase_blocked "The bridge receiver's load balancer needs the AWS Load Balancer Controller (deployment aws-load-balancer-controller in kube-system)."
@@ -7421,6 +7507,7 @@ install_bridge() {
   set_metadata "bridge_exposure" "${mode}"
   set_metadata "bridge_cert_arn" "${cert}"
   set_metadata "bridge_allowed_cidrs" "${cidrs}"
+  set_metadata "bridge_domain" "${domain}"
   scheme="internal"; [[ "${mode}" == "public" ]] && scheme="internet-facing"
   local -a bridge_lb=(
     --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme=${scheme}"
@@ -7464,7 +7551,8 @@ install_bridge() {
   done
   if [[ -n "${nlb}" ]]; then
     set_metadata "bridge_nlb_hostname" "${nlb}"
-    log "Bridge receiver (${mode}): ${nlb}. Point the certificate's host name at it (CNAME, or a Route53 alias in the zone you manage); customers send OTLP to https://<that host name>."
+    log "Bridge receiver (${mode}): ${nlb}"
+    bridge_dns_ensure "${domain}" "${nlb}"
   else
     log "WARNING: the bridge receiver's load balancer has no address yet: check 'kubectl get svc bridge-envoy-public -n ${INFRA_NAMESPACE}'."
   fi
