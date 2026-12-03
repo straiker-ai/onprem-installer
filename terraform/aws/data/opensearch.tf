@@ -20,9 +20,10 @@ locals {
       instance_type  = coalesce(d.instance_type, local.os_default.instance_type)
       # OpenSearch needs a data-node count that is a multiple of the zone count (2 zones -> even, 3 -> multiple of 3),
       # so round up: ha/max default 3 becomes 4 on a 2-subnet VPC.
-      instance_count = ceil(coalesce(d.instance_count, local.os_default.instance_count) / coalesce(d.availability_zone_count, local.os_default.az_count)) * coalesce(d.availability_zone_count, local.os_default.az_count)
+      instance_count = ceil(coalesce(d.instance_count, local.os_default.instance_count) / min(coalesce(d.availability_zone_count, local.os_default.az_count), length(local.azs))) * min(coalesce(d.availability_zone_count, local.os_default.az_count), length(local.azs))
       master_type    = d.dedicated_master_type != null ? d.dedicated_master_type : local.os_default.master_type
-      az_count       = coalesce(d.availability_zone_count, local.os_default.az_count)
+      # Never more zones than the subnets give (an override larger than that would make slice() below fail).
+      az_count       = min(coalesce(d.availability_zone_count, local.os_default.az_count), length(local.azs))
       volume_size    = coalesce(d.volume_size, local.os_default.volume_size)
       burstable      = can(regex("^t[23]\\.", coalesce(d.instance_type, local.os_default.instance_type)))
     }

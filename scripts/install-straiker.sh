@@ -620,6 +620,7 @@ INTERNAL_LB_SOURCE_RANGES="${INTERNAL_LB_SOURCE_RANGES:-}"
 BIFROST_SERVICE_ACCOUNT="straiker-bifrost"
 
 TF_PREFIX="s6r-onprem"
+TF_PREFIX_EXPLICIT=false
 CLUSTER_NAME=""
 INSTALL_EKS=false
 INSTALL_EKS_EXPLICIT=false
@@ -1218,6 +1219,11 @@ validate_cluster_name() {
   [[ "${DATA_LAYER}" == "true" && -n "${CLUSTER_NAME}" ]] || return 0
   if [[ ! "${CLUSTER_NAME}" =~ ^[a-z]([a-z0-9-]{0,22}[a-z0-9])?$ ]]; then
     echo "ERROR: --cluster-name '${CLUSTER_NAME}' cannot be used with --data-layer: the data tier names S3 buckets, the Cognito domain, OpenSearch, Aurora and ElastiCache after it, which allow only lowercase letters, digits and hyphens (start with a letter, no trailing hyphen, at most 24 characters). Example: '$(printf '%s' "${CLUSTER_NAME}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n-' '-' | cut -c1-24)'." >&2
+    exit 1
+  fi
+  # It also names the Cognito sign-in domain (straiker-<cluster>), where AWS refuses these words.
+  if [[ "${CLUSTER_NAME}" =~ (aws|amazon|cognito) ]]; then
+    echo "ERROR: --cluster-name '${CLUSTER_NAME}' cannot be used with --data-layer: it names the Cognito sign-in domain, which may not contain 'aws', 'amazon' or 'cognito'." >&2
     exit 1
   fi
 }
@@ -1952,6 +1958,7 @@ parse_args() {
         ;;
       --tf-prefix)
         TF_PREFIX=${2:-}
+        TF_PREFIX_EXPLICIT=true
         shift 2
         ;;
       --cluster-name)
@@ -2821,8 +2828,13 @@ EOF
   local az_count=2
   [[ "${PROVISION_STRATEGY}" == "max" ]] && az_count=3
 
-  local azs az_json az1
-  if ! azs="$(resolve_availability_zones "${az_count}")"; then
+  local azs az_json az1 saved_azs
+  # The cluster already exists: keep its zones (recomputing them, e.g. after adding a GPU reservation in another zone, would
+  # replace its subnets and node group).
+  saved_azs="$(get_metadata "availability_zones" | tr ',' ' ' | xargs)"
+  if [[ -n "${saved_azs}" ]] && aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+    azs="${saved_azs}"
+  elif ! azs="$(resolve_availability_zones "${az_count}")"; then
     mark_phase_blocked "$(resolve_availability_zones "${az_count}" 2>&1 >/dev/null)"
     return
   fi
@@ -2916,7 +2928,7 @@ ensure_k8s_ready_for_charts() {
   # kubectl to the wrong cluster. On EKS, point the context at THIS install's cluster first (the cluster is always named by --cluster-name).
   if [[ "${CLOUD_PROVIDER:-aws}" != "gke" && -n "${CLUSTER_NAME:-}" ]] && command -v aws >/dev/null 2>&1; then
     local cur_ctx; cur_ctx="$(kubectl config current-context 2>/dev/null || true)"
-    if [[ "${cur_ctx}" != *"cluster/${CLUSTER_NAME}" && "${cur_ctx}" != "${CLUSTER_NAME}" ]]; then
+    if [[ "${cur_ctx}" != *":eks:${AWS_REGION}:"*":cluster/${CLUSTER_NAME}" && "${cur_ctx}" != "${CLUSTER_NAME}" ]]; then
       if aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
         log "kubectl context is '${cur_ctx:-none}', not cluster ${CLUSTER_NAME}: switching it."
         aws eks update-kubeconfig --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null
@@ -3119,6 +3131,19 @@ phase_eks_cluster() {
       mark_phase_blocked "Could not describe one or more of the supplied subnet IDs in ${AWS_REGION} — either an ID is wrong, or your AWS credentials lack ec2:DescribeSubnets."
       return
     fi
+    local byo_info byo_other_vpc byo_az_count
+    byo_info="$(aws ec2 describe-subnets --subnet-ids "${byo_priv_ids[@]}" ${byo_pub_ids[@]+"${byo_pub_ids[@]}"} --region "${AWS_REGION}" \
+      --query 'Subnets[].[SubnetId,VpcId,AvailabilityZone]' --output text 2>/dev/null || true)"
+    byo_other_vpc="$(awk -v v="${VPC_ID}" '$2 != v {print $1}' <<<"${byo_info}" | xargs)"
+    if [[ -n "${byo_other_vpc}" ]]; then
+      mark_phase_blocked "Subnet(s) ${byo_other_vpc} are not in VPC ${VPC_ID}. Pass subnets of that VPC only."
+      return
+    fi
+    byo_az_count="$(for id in "${byo_priv_ids[@]}"; do awk -v i="${id}" '$1 == i {print $3}' <<<"${byo_info}"; done | sort -u | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ -n "${byo_info}" && "${byo_az_count}" -lt 2 ]]; then
+      mark_phase_blocked "The private subnets (${PRIVATE_SUBNET_IDS}) are all in one Availability Zone; EKS needs subnets in at least two. Add a private subnet in another zone."
+      return
+    fi
     if ! aws ec2 create-tags --resources "${byo_priv_ids[0]}" --tags Key=straiker-byo-vpc-preflight,Value=ok --region "${AWS_REGION}" >/dev/null 2>&1; then
       mark_phase_blocked "Your AWS credentials can describe subnet '${byo_priv_ids[0]}' but cannot tag it (ec2:CreateTags denied). Bring-your-own-VPC needs CreateTags/DeleteTags on the supplied subnets to apply required kubernetes.io/role/* and karpenter.sh/discovery tags."
       return
@@ -3310,6 +3335,7 @@ phase_karpenter() {
 
   require_command helm
   require_command kubectl
+  ensure_k8s_ready_for_charts || return 0 # blocked: it says why
 
   local cluster_name queue_name
   cluster_name="$(get_metadata "cluster_name")"
@@ -3457,6 +3483,9 @@ phase_karpenter_gke() {
 # and unclear compared to catching it here.
 phase_k8s_preflight() {
   require_command kubectl
+  if [[ "${CLOUD_PROVIDER:-aws}" != "gke" && "${INSTALL_EKS}" == true ]]; then
+    ensure_k8s_ready_for_charts || return 0 # points kubectl at this install's cluster; blocked: it says why
+  fi
 
   if ! kubectl cluster-info >/dev/null 2>&1; then
     # See ensure_k8s_ready_for_charts's comment: EKS/GKE auth shells out to
@@ -5113,7 +5142,12 @@ remember_gateway_settings() {
   if dns_private && [[ "${mode}" == "internal" ]]; then
     local base_domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
     if [[ -z "${domain}" && -n "${base_domain}" ]]; then domain="api.${base_domain}"; fi
-    if [[ -z "${cert}" ]]; then cert="${ALB_CERTIFICATE_ARN:-$(get_metadata "alb_certificate_arn")}"; fi
+    if [[ -z "${GATEWAY_CERT_ARN}" && ( -z "${cert}" || "$(get_metadata "gateway_cert_follows_alb")" == "true" ) ]]; then
+      cert="${ALB_CERTIFICATE_ARN:-$(get_metadata "alb_certificate_arn")}"
+      set_metadata "gateway_cert_follows_alb" "true"
+    elif [[ -n "${GATEWAY_CERT_ARN}" ]]; then
+      set_metadata "gateway_cert_follows_alb" "false"
+    fi
     if [[ -n "${cert}" ]]; then
       if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
         mark_phase_blocked "The gateway certificate must be in the cluster's region (${AWS_REGION}): ${cert}"
@@ -6909,7 +6943,9 @@ elif "config" in m:
         --query 'Subnets[].AvailabilityZone' --output text 2>/dev/null | tr -s '[:space:]' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
     fi
     have_zones="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.labels.topology\.kubernetes\.io/zone}{"\n"}{end}' 2>/dev/null | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
-    if [[ "${want_zones}" -gt 0 && "${have_zones}" -ge "${want_zones}" ]]; then
+    if [[ "${want_zones:-0}" -eq 0 ]]; then
+      log "WARN  HA: the cluster's zones are not known to the installer (your own cluster); nodes run in ${have_zones:-0} zone(s)."
+    elif [[ "${have_zones}" -ge "${want_zones}" ]]; then
       log "PASS  HA: nodes run in ${have_zones}/${want_zones} zones."
     else
       log "FAIL  HA: nodes run in ${have_zones:-0} of ${want_zones} zones: an Availability Zone has no node (capacity or subnet problem)."
@@ -7363,7 +7399,10 @@ private_dns_hosts() {
     printf '\n'
   done
   # The platform api-gateway (SDKs, agents) is served at api.<domain> on its own internal load balancer, unless it is switched off.
-  [[ "${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}" == "none" ]] || { custom_domain_hostname api; printf '\n'; }
+  if [[ "${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}" != "none" ]]; then
+    local gw; gw="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+    if [[ -n "${gw}" ]]; then printf '%s\n' "${gw}"; else custom_domain_hostname api; printf '\n'; fi
+  fi
 }
 
 # Application layer — frontend/bifrost/dex/caddy (charts/straiker-core,
@@ -8032,7 +8071,21 @@ PYEOF
 # The AZs GPU nodes will launch in, when the user chose them (empty = not chosen: any AZ of the region). --provision-strategy
 # min confines nodes to the first one.
 gpu_node_azs() {
-  [[ -n "${AVAILABILITY_ZONES_OPT}" && -z "${VPC_ID}" ]] || return 0
+  if [[ -n "${VPC_ID}" && -n "${PRIVATE_SUBNET_IDS}" ]]; then
+    local ids id info out=""
+    IFS=',' read -r -a ids <<<"${PRIVATE_SUBNET_IDS}"
+    info="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids "${ids[@]}" \
+      --query 'Subnets[].[SubnetId,AvailabilityZone]' --output text 2>/dev/null || true)"
+    [[ -n "${info}" ]] || return 0
+    for id in "${ids[@]}"; do
+      local az; az="$(awk -v i="${id}" '$1 == i {print $2}' <<<"${info}")"
+      [[ -n "${az}" && " ${out} " != *" ${az} "* ]] && out+="${az} "
+      [[ "${PROVISION_STRATEGY}" == "min" && -n "${out}" ]] && break
+    done
+    echo "${out% }"
+    return 0
+  fi
+  [[ -n "${AVAILABILITY_ZONES_OPT}" ]] || return 0
   local azs
   azs="$(resolve_availability_zones 2 2>/dev/null)" || return 0
   if [[ "${PROVISION_STRATEGY}" == "min" ]]; then echo "${azs%% *}"; else echo "${azs}"; fi
@@ -8244,6 +8297,8 @@ check_gpu_reservations() {
   done < <(printf '%s' "${out}" | python3 -c '
 import json, sys, datetime
 itypes, nodes, azs = sys.argv[1].split(","), int(sys.argv[2]), sys.argv[3].split()
+byo = len(sys.argv) > 4 and sys.argv[4] == "1"
+late = len(sys.argv) > 5 and sys.argv[5] == "1"
 itype = itypes[0]
 now = datetime.datetime.now(datetime.timezone.utc)
 def ts(v):
@@ -8260,7 +8315,12 @@ for r in json.load(sys.stdin).get("CapacityReservations", []):
     if r.get("Tenancy", "default") != "default":
         bad.append("has %s tenancy (must be default)" % r.get("Tenancy"))
     if azs and az not in azs:
-        bad.append("is in %s but the cluster launches GPU nodes in %s; add --availability-zones %s,<another> (the first AZ is the node AZ)" % (az, " ".join(azs), az))
+        if byo and late:
+            print("WARN:Reservation %s is in %s but the GPU nodes launch in %s: it stays unused and those nodes run on-demand." % (rid, az, " ".join(azs)))
+        elif byo:
+            bad.append("is in %s but the cluster launches GPU nodes in %s; list a private subnet in %s first in --private-subnet-ids (or use --provision-strategy ha)" % (az, " ".join(azs), az))
+        else:
+            bad.append("is in %s but the cluster launches GPU nodes in %s; add --availability-zones %s,<another> (the first AZ is the node AZ)" % (az, " ".join(azs), az))
     if st in ("pending", "scheduled", "assessing", "delayed", "payment-pending"):
         start = ts(r.get("StartDate", "")) if r.get("StartDate") else None
         print("WARN:%s is %s%s; the GPU nodes use on-demand until it is active." % (rid, st, (" until " + start.strftime("%Y-%m-%d %H:%M UTC")) if start else ""))
@@ -8279,7 +8339,7 @@ for r in json.load(sys.stdin).get("CapacityReservations", []):
         print("OK:Reservation %s: %s %s in %s, %s of %s instances free." % (rid, st, r.get("InstanceType"), az, r.get("AvailableInstanceCount"), r.get("TotalInstanceCount")))
 if total < nodes:
     print("WARN:The active reservation(s) have %d free %s instance(s) and the fleet needs %d; the other %d node(s) launch on-demand." % (total, itype, nodes, nodes - total))
-' "${itype}" "${nodes}" "${node_azs}")
+' "${itype}" "${nodes}" "${node_azs}" "$([[ -n "${VPC_ID}" ]] && echo 1 || echo 0)" "$([[ "$(get_phase_status eks-cluster)" == "done" ]] && echo 1 || echo 0)")
   if [[ -n "${errs}" ]]; then
     mark_phase_blocked "${errs}Fix the reservation or drop --gpu-capacity-reservation, then re-run."
     return 1
@@ -9658,7 +9718,9 @@ print(json.dumps(out))
     pz_vpc="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
     pz_vpcs="$(aws route53 get-hosted-zone --id "${pz_id}" --query 'VPCs[].VPCId' --output text 2>/dev/null || true)"
     if [[ -n "${pz_vpc}" && " ${pz_vpcs//$'\t'/ } " == *" ${pz_vpc} "* ]]; then
-      if tofu -chdir="${EDGE_INFRA_DIR}" state list 2>/dev/null | grep -q 'aws_route53_zone_association.private_existing'; then
+      local pz_state
+      pz_state="$(tofu -chdir="${EDGE_INFRA_DIR}" state list 2>/dev/null || true)"
+      if [[ "${pz_state}" == *"aws_route53_zone_association.private_existing"* ]]; then
         log "The cluster's VPC ${pz_vpc} is associated with zone ${pz_id} by this install: keeping it."
       else
         pz_associate=false
@@ -9935,6 +9997,7 @@ phase_straiker_edge() {
     cmd+=(-f "${values_file}")
   done
   "${cmd[@]}" || return
+  apply_ha_pdbs "${INFRA_NAMESPACE}" straiker-edge
 
   # The api-gateway on the ALB: wait for the ALB's address, then point the gateway name at it.
   if gateway_via_alb; then
@@ -10211,6 +10274,10 @@ check_private_dns_inputs() {
     return 1
   fi
   hosts="$(private_dns_hosts)"
+  # The gateway with its own certificate (--gateway-cert-arn) does not need the console's to cover its name.
+  if [[ -n "${GATEWAY_CERT_ARN}" || "$(get_metadata "gateway_cert_follows_alb")" == "false" ]]; then
+    hosts="$(printf '%s\n' "${hosts}" | grep -Fx -e "$(custom_domain_hostname straiker)" -e "$(custom_domain_hostname straiker-ascend)" || true)"
+  fi
   if ! CERT_JSON="${cert_json}" HOSTS="${hosts}" python3 - <<'PYEOF'
 import json, os, sys, datetime
 c = json.loads(os.environ["CERT_JSON"])["Certificate"]
@@ -10291,7 +10358,7 @@ private_dns_report() {
       # The API gateway has its own internal network load balancer, not the console's ALB.
       gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
       for h in ${hosts}; do
-        if [[ "${h}" == "$(custom_domain_hostname api)" ]]; then
+        if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then
           log "  ${h}  ->  ${gw_lb:-<the api-gateway load balancer: kubectl get svc api-gateway -n ${INFRA_NAMESPACE}>}"
         else
           log "  ${h}  ->  ${alb_host:-<load balancer DNS name>}"
@@ -10685,6 +10752,19 @@ normalize_products() {
   printf '%s\n' "${result[@]}" | sort -u | paste -sd, -
 }
 
+# --tf-prefix names the state bucket, ECR repositories and IAM roles, so a re-run must use the install's own one: without the flag it
+# comes from the state file (not the s6r-onprem default), and a different one is refused (it would rename or rebuild everything).
+restore_tf_prefix() {
+  local saved
+  saved="$(get_metadata "tf_prefix" 2>/dev/null || true)"
+  [[ -n "${saved}" ]] || return 0
+  if [[ "${TF_PREFIX_EXPLICIT}" == true && "${TF_PREFIX}" != "${saved}" ]]; then
+    echo "ERROR: this install uses --tf-prefix ${saved}; it cannot change (the state bucket, image repositories and IAM roles are named by it). Re-run with --tf-prefix ${saved}, or leave the flag out." >&2
+    exit 1
+  fi
+  TF_PREFIX="${saved}"
+}
+
 capture_install_config() {
   if [[ "$(get_metadata "config_captured")" != "true" ]]; then
     cat >&2 <<'EOF'
@@ -10771,6 +10851,14 @@ EOF
         ;;
     esac
   fi
+  if [[ "$(get_metadata "dns_mode")" == "private" && "${EDGE_TYPE}" != "alb" ]]; then
+    echo "ERROR: this install is '--dns-mode private' (internal load balancer only); edge type '${EDGE_TYPE}' would replace it with another one. Re-run with --dns-mode private (or --edge-type alb)." >&2
+    exit 1
+  fi
+  if [[ "$(get_metadata "dns_mode")" == "private" && "${GATEWAY_EXPOSURE}" == "public" ]]; then
+    echo "ERROR: this install is '--dns-mode private', which has no public endpoint: --gateway-exposure must be internal or none." >&2
+    exit 1
+  fi
   set_metadata "edge_type" "${EDGE_TYPE}"
 
   if [[ "${EDGE_TYPE}" == "none" ]]; then
@@ -10830,6 +10918,20 @@ EOF
       if [[ ! "${CUSTOM_ORIGIN_DOMAIN}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
         echo "ERROR: --custom-domain must be a lower-case DNS name such as valley.internal (got '${CUSTOM_ORIGIN_DOMAIN}')." >&2
         exit 1
+      fi
+      # The zone choice can be corrected until edge-infra has used it (a first run may have stopped at the zone check); after that
+      # it is fixed, and a flag asking for another one is refused instead of silently ignored.
+      local pz_saved pz_want=""
+      pz_saved="$(get_metadata "private_zone_mode")"
+      if [[ -n "${CREATE_ZONE}" ]]; then pz_want=create; elif [[ -n "${PRIVATE_ZONE_ID}" ]]; then pz_want=existing; fi
+      if [[ -n "${pz_saved}" && -n "${pz_want}" ]] \
+        && [[ "${pz_want}" != "${pz_saved}" || ( "${pz_want}" == existing && "${PRIVATE_ZONE_ID}" != "$(get_metadata "private_zone_id")" ) ]]; then
+        if [[ "$(get_phase_status edge-infra)" == "done" ]]; then
+          echo "ERROR: this install's private zone is already set up (mode ${pz_saved}${PRIVATE_ZONE_ID:+, saved zone $(get_metadata "private_zone_id")}); it cannot change now. Re-run without --create-zone/--private-zone-id." >&2
+          exit 1
+        fi
+        set_metadata "private_zone_mode" ""
+        set_metadata "private_zone_id" ""
       fi
       if [[ -z "$(get_metadata "private_zone_mode")" ]]; then
         if [[ -n "${CREATE_ZONE}" ]]; then
@@ -11098,6 +11200,13 @@ EOF
       set_metadata "provision_strategy" "${PROVISION_STRATEGY}"
       set_metadata "provision_strategy_set" "true"
     fi
+  else
+    # Your own cluster: nothing to ask, but the strategy still sizes the data tier and the replicas, so a re-run keeps it.
+    if [[ "${PROVISION_STRATEGY_EXPLICIT}" == true ]]; then
+      set_metadata "provision_strategy" "${PROVISION_STRATEGY}"
+    elif [[ -n "$(get_metadata "provision_strategy")" ]]; then
+      PROVISION_STRATEGY="$(get_metadata "provision_strategy")"
+    fi
   fi
 
   # API server exposure + NAT topology. First-run-only for the reasons given
@@ -11141,7 +11250,22 @@ EOF
   # invocation (switching VPCs mid-install isn't a thing this installer
   # supports, same reasoning as cloud_provider/provision_strategy).
   if [[ "${INSTALL_EKS}" == true && "${CLOUD_PROVIDER}" != "gke" ]]; then
-    if [[ "$(get_metadata "vpc_id_set")" == "true" ]]; then
+    # Until the cluster exists, a corrected --vpc-id/--private-subnet-ids (the first run may have stopped at the VPC preflight)
+    # replaces the saved choice; once it exists the saved one wins, and a different VPC is refused.
+    local vpc_saved_set vpc_cluster_exists=false
+    vpc_saved_set="$(get_metadata "vpc_id_set")"
+    if [[ "${vpc_saved_set}" == "true" && -n "${VPC_ID}" ]]; then
+      if [[ "$(get_phase_status eks-cluster)" == "done" ]] \
+        || aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+        vpc_cluster_exists=true
+      fi
+      if [[ "${vpc_cluster_exists}" != true ]]; then vpc_saved_set=false; fi
+    fi
+    if [[ "${vpc_saved_set}" == "true" ]]; then
+      if [[ -n "${VPC_ID}" && "${VPC_ID}" != "$(get_metadata "vpc_id")" ]]; then
+        echo "ERROR: the cluster already runs in VPC '$(get_metadata "vpc_id")' (empty = the installer's own VPC); --vpc-id ${VPC_ID} cannot change that." >&2
+        exit 1
+      fi
       VPC_ID="$(get_metadata "vpc_id")"
       PRIVATE_SUBNET_IDS="$(get_metadata "private_subnet_ids")"
       PUBLIC_SUBNET_IDS="$(get_metadata "public_subnet_ids")"
@@ -11660,6 +11784,8 @@ main() {
     if [[ -n "${AWS_PROFILE_OPT}" ]]; then
       export AWS_PROFILE="${AWS_PROFILE_OPT}"
     fi
+    # A re-run without --aws-region/AWS_REGION uses the install's own region, not the shell's default one.
+    if [[ -z "${AWS_REGION}" && -f "${STATE_FILE}" ]]; then AWS_REGION="$(get_metadata "aws_region" 2>/dev/null || true)"; fi
     resolve_aws_region
   fi
   ensure_state_file
@@ -11685,6 +11811,7 @@ main() {
   fi
 
   check_state_matches_cluster
+  restore_tf_prefix
   validate_cluster_name
   capture_install_config
   require_defend_prereqs

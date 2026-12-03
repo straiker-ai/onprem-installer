@@ -253,6 +253,7 @@ fi
 [[ -n "${CLUSTER_NAME}" ]] || die "--cluster-name is required (see --help)"
 [[ -n "${REGION}" ]] || die "--region is required"
 [[ "${CLUSTER_NAME}" =~ ^[a-z]([a-z0-9-]{0,22}[a-z0-9])?$ ]] || die "--cluster-name '${CLUSTER_NAME}' is not usable: the data tier names S3 buckets, the Cognito domain, OpenSearch, Aurora and ElastiCache after it, which allow only lowercase letters, digits and hyphens (start with a letter, no trailing hyphen, at most 24 characters)"
+[[ ! "${CLUSTER_NAME}" =~ (aws|amazon|cognito) ]] || die "--cluster-name '${CLUSTER_NAME}' is not usable: it names the Cognito sign-in domain, which may not contain 'aws', 'amazon' or 'cognito'"
 [[ -n "${CUSTOMER_NAME}" ]] || die "--customer-name is required"
 [[ "${PROVISION_STRATEGY}" =~ ^(min|ha|max)$ ]] || die "--provision-strategy must be min, ha or max"
 [[ -z "${DNS_MODE}" || "${DNS_MODE}" =~ ^(public|private)$ ]] || die "--dns-mode must be public or private"
@@ -461,7 +462,7 @@ report_domain_zone() {
     0) log "zone ${DOMAIN}: not found in account ${ACCOUNT_ID}; the install's dns-zone phase will create it with Terraform" ;;
     1)
       zone="${ids##*/}"
-      want="$(zone_name_servers "${zone}")"
+      want="$(zone_name_servers "${zone}" || true)"
       if zone_delegated "${want}"; then
         log "zone ${DOMAIN} (${zone}): exists and is delegated"
       else
