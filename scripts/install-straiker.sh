@@ -7416,6 +7416,22 @@ bridge_cert_issue() {
 bridge_dns_ensure() {
   local domain=$1 host=$2 zone
   [[ -n "${domain}" ]] || { log "Bridge receiver address: ${host}. Point the host name of its certificate at it (CNAME)."; return 0; }
+  # --dns-mode private: the name lives in the private zone. When the installer owns the zone (create / existing) it writes the record
+  # there; otherwise the private DNS handover page lists it for the customer's DNS team.
+  if [[ "$(get_metadata "dns_mode")" == "private" ]]; then
+    case "$(get_metadata "private_zone_mode")" in
+      create | existing)
+        zone="$(get_metadata "private_zone_id")"
+        if [[ -n "${zone}" ]] && route53_upsert "${zone}" "${domain}" CNAME "${host}"; then
+          log "Pointed ${domain} at the bridge receiver (private zone ${zone})."
+        else
+          log "WARNING: could not write the DNS record for ${domain} into private zone ${zone:-?}: add  ${domain}  CNAME  ${host}"
+        fi
+        ;;
+      *) log "The bridge receiver's record (${domain} CNAME ${host}) is on the private DNS handover page." ;;
+    esac
+    return 0
+  fi
   zone="$(gateway_find_zone "${domain}")"
   if [[ -z "${zone}" ]]; then
     log "ADD THIS DNS RECORD where ${domain} is hosted:  ${domain}  CNAME  ${host}"
@@ -7489,6 +7505,10 @@ install_bridge() {
     set_metadata "bridge_cert_source" "own"
   elif [[ "$(get_metadata "bridge_cert_source")" == "own" ]]; then
     cert="$(get_metadata "bridge_cert_arn")"
+  elif [[ "$(get_metadata "dns_mode")" == "private" ]]; then
+    # ACM validates a public certificate through public DNS, which a private name does not have.
+    mark_phase_blocked "--dns-mode private: the bridge receiver's name has no public DNS, so the installer cannot issue its certificate. Pass --bridge-cert-arn <your ACM certificate in ${AWS_REGION}> for ${domain:-the bridge host name}."
+    return 1
   else
     if [[ -z "${domain}" ]]; then
       mark_phase_blocked "The bridge receiver needs TLS and a name: pass --bridge-domain <name> (the installer issues the certificate) or --bridge-cert-arn <ACM certificate in ${AWS_REGION}>; --custom-domain gives the default sink.<domain>."
