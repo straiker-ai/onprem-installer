@@ -9045,7 +9045,7 @@ phase_straiker_inference() {
   # member before the next batch starts rather than refilling slots as they
   # free up — simpler to get right than a true worker pool, at the cost of
   # some idle concurrency within a batch.
-  local failed=()
+  local failed=() helm_lock_seen=false
   local model release
   local total=${#models[@]}
   local capacity_verdict gpu_nodes_needed
@@ -9158,6 +9158,7 @@ phase_straiker_inference() {
         log "Inference model '${batch_models[k]}' FAILED."
       fi
       echo "----- ${batch_models[k]} output -----"
+      grep -q "another operation (install/upgrade/rollback) is in progress" "${batch_logs[k]}" 2>/dev/null && helm_lock_seen=true
       cat "${batch_logs[k]}"
       echo "----- end ${batch_models[k]} output -----"
       rm -f "${batch_logs[k]}"
@@ -9183,6 +9184,11 @@ phase_straiker_inference() {
       *) why="AWS has no capacity for the GPU instances right now (no GPU node came up)." ;;
     esac
     mark_phase_blocked "Stopped waiting for the model servers after $((v_elapsed / 60)) min instead of the full Helm timeout: ${why} Nothing is broken: the releases stay, Karpenter keeps retrying, and re-running this phase (--phase straiker-inference --rerun-phase) continues from here."
+    return
+  fi
+  if [[ ${#failed[@]} -gt 0 && "${helm_lock_seen}" == true ]]; then
+    # Not a GPU problem: helm refused because an earlier run was interrupted and left the release pending. The next run clears it.
+    mark_phase_blocked "Inference model(s) ${failed[*]} could not be installed: helm says another operation is in progress (an earlier run was interrupted and left the release pending). This is not a GPU capacity problem. Re-run this phase (--phase straiker-inference --rerun-phase): it clears the stuck release first."
     return
   fi
   if [[ ${#failed[@]} -gt 0 ]]; then
