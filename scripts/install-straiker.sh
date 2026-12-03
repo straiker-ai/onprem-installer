@@ -6903,6 +6903,11 @@ elif "config" in m:
   if ha_enabled; then
     local want_zones have_zones svc_az
     want_zones="$(get_metadata "availability_zones" | tr ',' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+    # Your own VPC: no zone list is recorded (the installer did not choose them), so count the zones of the private subnets.
+    if [[ "${want_zones}" -eq 0 && -n "$(get_metadata "private_subnet_ids")" ]]; then
+      want_zones="$(aws ec2 describe-subnets --region "${AWS_REGION}" --subnet-ids $(get_metadata "private_subnet_ids" | tr ',' ' ') \
+        --query 'Subnets[].AvailabilityZone' --output text 2>/dev/null | tr -s '[:space:]' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+    fi
     have_zones="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.labels.topology\.kubernetes\.io/zone}{"\n"}{end}' 2>/dev/null | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
     if [[ "${want_zones}" -gt 0 && "${have_zones}" -ge "${want_zones}" ]]; then
       log "PASS  HA: nodes run in ${have_zones}/${want_zones} zones."
