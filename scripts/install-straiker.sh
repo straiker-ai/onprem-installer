@@ -8939,6 +8939,26 @@ inference_models_for_products() {
 # release covering all of them, so a GPU-capacity problem with one model
 # doesn't block the others from installing, and each can be checked
 # independently via `helm status <model>`.
+# A helm run that was stopped half-way (the GPU watcher stops the installs on a verdict, Ctrl-C, a dropped session) leaves its release
+# in a "pending" state, and helm then refuses every later run with "another operation (install/upgrade/rollback) is in progress".
+# Clear it first: a first install that never finished is removed (it has nothing worth keeping), an upgrade is rolled back to the
+# last good revision. Skipped while a helm process for that release is really running.
+helm_clear_pending_release() {
+  local rel=$1 ns=$2 st
+  st="$(helm status "${rel}" --namespace "${ns}" -o json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["status"])' 2>/dev/null || true)"
+  case "${st}" in
+    pending-install | pending-upgrade | pending-rollback) ;;
+    *) return 0 ;;
+  esac
+  if pgrep -f "helm (upgrade|install|rollback).* ${rel} " >/dev/null 2>&1; then return 0; fi
+  log "Release '${rel}' was left ${st} by an interrupted run: clearing it so helm can continue."
+  if [[ "${st}" == pending-install ]]; then
+    helm uninstall "${rel}" --namespace "${ns}" >/dev/null 2>&1 || true
+  else
+    helm rollback "${rel}" --namespace "${ns}" >/dev/null 2>&1 || helm uninstall "${rel}" --namespace "${ns}" >/dev/null 2>&1 || true
+  fi
+}
+
 phase_straiker_inference() {
   require_command helm
   require_command kubectl
@@ -9039,6 +9059,7 @@ phase_straiker_inference() {
       # Capacity can take hours: every release waits for its pods until the 6-hour limit (GPU_WAIT_HOURS) from the start of this phase.
       local gpu_wait_left=$(( ${GPU_WAIT_HOURS:-6} * 3600 - (SECONDS - gpu_wait_start) ))
       (( gpu_wait_left < 60 )) && gpu_wait_left=60
+      helm_clear_pending_release "${release}" "${INFRA_NAMESPACE}"
       log "Installing inference model '${model}' as release '${release}'..."
       local cmd=(
         helm upgrade --install "${release}" "$(chart_ref "${INFERENCE_CHART_NAME}")"
