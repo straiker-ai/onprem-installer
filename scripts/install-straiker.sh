@@ -187,6 +187,12 @@ SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
 # --data-layer: also create the AWS backends of the pathfinder suite (SQS queues, Kinesis streams, S3 buckets, Pod Identity
 # roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch, like --saas-frontend).
 PATHFINDER="${PATHFINDER:-false}"
+# --pathfinder: the Skywalker bridge's receiver (an NLB customers' gateways send OTLP to). Exposure private (internal NLB, VPC only; the
+# default) or public (internet-facing). The NLB terminates TLS (the bridge's envoy listens plain on 443), so both need an ACM certificate
+# in the cluster's region (--bridge-cert-arn). Remembered in install state.
+BRIDGE_EXPOSURE="${BRIDGE_EXPOSURE:-}"
+BRIDGE_CERT_ARN="${BRIDGE_CERT_ARN:-}"
+BRIDGE_ALLOWED_CIDRS="${BRIDGE_ALLOWED_CIDRS:-}"
 # --data-layer: also create surveyor's AWS backend (blob bucket, Pod Identity roles) and its "prism" Aurora database, and install
 # surveyor (prism, job-watcher, scanners) with platform-services. Remembered in install state; once on it stays on.
 SURVEYOR="${SURVEYOR:-false}"
@@ -884,6 +890,12 @@ Options:
   --saas-frontend                  With --data-layer: also create the AWS backends of the SaaS frontend (DynamoDB
                                    environment + guardrail tables, Kinesis audit stream) and a Pod Identity role for
                                    the frontend. Remembered in install state; needs a SaaS-style frontend image.
+  --bridge-exposure <private|public>  With --pathfinder: who can reach the Skywalker bridge receiver. private (default): internal NLB,
+                                   VPC only. public: internet-facing NLB (set --bridge-allowed-cidrs). Remembered in install state.
+  --bridge-cert-arn <arn>          ACM certificate (in the cluster's region) for the bridge receiver's host name, for either exposure:
+                                   the NLB terminates TLS. Remembered in install state.
+  --bridge-allowed-cidrs <a,b>     With --bridge-exposure public: source ranges the receiver accepts (comma-separated). Empty = any
+                                   address (a warning is logged).
   --pathfinder                     With --data-layer: also create the AWS backends of the pathfinder suite as SaaS runs
                                    them (SQS work and ingest queues, Kinesis turns / turns-flagged / detection-events
                                    streams, kb-artifacts / skywalker / cosmos buckets) and Pod Identity roles for pathfinder,
@@ -2121,6 +2133,18 @@ parse_args() {
       --pathfinder)
         PATHFINDER=true
         shift
+        ;;
+      --bridge-exposure)
+        BRIDGE_EXPOSURE=${2:-}
+        shift 2
+        ;;
+      --bridge-cert-arn)
+        BRIDGE_CERT_ARN=${2:-}
+        shift 2
+        ;;
+      --bridge-allowed-cidrs)
+        BRIDGE_ALLOWED_CIDRS=${2:-}
+        shift 2
         ;;
       --surveyor)
         SURVEYOR=true
@@ -7363,6 +7387,51 @@ install_bridge() {
   if [[ -z "${client_id}" || -z "${client_secret}" ]]; then
     log "WARNING: no gateway client for the bridge (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to pathfinder through the gateway will be refused."
   fi
+  # Receiver exposure: flag > remembered > private. The NLB terminates TLS, so a certificate is always needed; the AWS Load Balancer
+  # Controller provisions it (the Service annotations are controller annotations).
+  local mode cert cidrs scheme
+  mode="${BRIDGE_EXPOSURE:-$(get_metadata "bridge_exposure")}"
+  mode="${mode:-private}"
+  case "${mode}" in private | public) ;; *)
+    mark_phase_blocked "--bridge-exposure must be private or public (got '${mode}')."
+    return 1
+    ;;
+  esac
+  cert="${BRIDGE_CERT_ARN:-$(get_metadata "bridge_cert_arn")}"
+  cidrs="${BRIDGE_ALLOWED_CIDRS:-$(get_metadata "bridge_allowed_cidrs")}"
+  if [[ -z "${cert}" ]]; then
+    mark_phase_blocked "The bridge receiver needs TLS: pass --bridge-cert-arn <ACM certificate in ${AWS_REGION}> for its host name (the load balancer terminates TLS)."
+    return 1
+  fi
+  if [[ ! "${cert}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
+    mark_phase_blocked "--bridge-cert-arn must be an ACM certificate ARN (got '${cert}')."
+    return 1
+  fi
+  if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
+    mark_phase_blocked "The bridge certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region."
+    return 1
+  fi
+  if ! kubectl get deploy aws-load-balancer-controller -n kube-system >/dev/null 2>&1; then
+    mark_phase_blocked "The bridge receiver's load balancer needs the AWS Load Balancer Controller (deployment aws-load-balancer-controller in kube-system)."
+    return 1
+  fi
+  if [[ "${mode}" == "public" && -z "${cidrs}" ]]; then
+    log "WARNING: --bridge-exposure public without --bridge-allowed-cidrs: the bridge receiver accepts connections from any address."
+  fi
+  set_metadata "bridge_exposure" "${mode}"
+  set_metadata "bridge_cert_arn" "${cert}"
+  set_metadata "bridge_allowed_cidrs" "${cidrs}"
+  scheme="internal"; [[ "${mode}" == "public" ]] && scheme="internet-facing"
+  local -a bridge_lb=(
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme=${scheme}"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-type=external"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-cert=${cert}"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-ports=443"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-negotiation-policy=ELBSecurityPolicy-TLS13-1-2-2021-06"
+  )
+  if [[ "${mode}" == "public" && -n "${cidrs}" ]]; then
+    bridge_lb+=(--set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/load-balancer-source-ranges=${cidrs//,/\\,}")
+  fi
   gw="http://api-gateway.${ns_url}:443"
   kubectl create secret generic bridge-secrets-onprem -n "${INFRA_NAMESPACE}" \
     --from-literal=COGNITO_TOKEN_URL="${gw}/auth/token" --from-literal=COGNITO_CLIENT_ID="${client_id}" \
@@ -7384,7 +7453,21 @@ install_bridge() {
     --set-string "straiker.bridge.cognito.tokenUrl=${gw}/auth/token" \
     --set-string "straiker.bridge.vercelAPI.service=http://straiker-frontend-service.${ns_url}" \
     --set-string "straiker.bridge.envoy.image.repository=${reg}/envoyproxy/envoy" \
-    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-name=$(printf '%s' "${CLUSTER_NAME}-sink" | cut -c1-32)"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-name=$(printf '%s' "${CLUSTER_NAME}-sink" | cut -c1-32)" \
+    ${bridge_lb[@]+"${bridge_lb[@]}"}
+  # The receiver's address: the customer points the host name of the certificate at it (CNAME / Route53 alias).
+  local nlb="" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    nlb="$(kubectl get svc bridge-envoy-public -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+    [[ -n "${nlb}" ]] && break
+    sleep 10
+  done
+  if [[ -n "${nlb}" ]]; then
+    set_metadata "bridge_nlb_hostname" "${nlb}"
+    log "Bridge receiver (${mode}): ${nlb}. Point the certificate's host name at it (CNAME, or a Route53 alias in the zone you manage); customers send OTLP to https://<that host name>."
+  else
+    log "WARNING: the bridge receiver's load balancer has no address yet: check 'kubectl get svc bridge-envoy-public -n ${INFRA_NAMESPACE}'."
+  fi
 }
 
 # pathfinder's 3rd-party services (--pathfinder): agent-scanner (scheduler + worker; Liquibase schema first) and ingest-api (webhook +

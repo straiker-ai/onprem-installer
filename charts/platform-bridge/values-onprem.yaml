@@ -20,11 +20,12 @@ straiker:
     serviceAccount:
       create: true
       name: straiker-bridge-sa
-    # The OTLP receiver customers' gateways send to: an internal NLB (needs the AWS Load Balancer Controller).
+    # The OTLP receiver customers' gateways send to: an NLB from the AWS Load Balancer Controller. The installer sets its scheme
+    # (internal or internet-facing: --bridge-exposure), the ACM certificate (the NLB terminates TLS; envoy listens plain on 443),
+    # the name and the allowed source ranges.
     service:
       createLoadBalancer: true
       annotations:
-        service.beta.kubernetes.io/aws-load-balancer-scheme: internal
         service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
         service.beta.kubernetes.io/aws-load-balancer-backend-protocol: tcp
         service.beta.kubernetes.io/aws-load-balancer-alpn-policy: HTTP2Preferred
