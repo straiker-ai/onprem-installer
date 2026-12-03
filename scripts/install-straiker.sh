@@ -10635,6 +10635,19 @@ private_dns_handover() {
       printf '    %-42s CNAME  %s\n' "${h}" "${value}"
     done
     echo
+    echo "  The same with the AWS CLI (in the zone's account; replace <ZONE_ID> with the zone's ID):"
+    echo "cat > straiker-dns-records.json <<'EOF'"
+    echo '{"Changes": ['
+    local sep=""
+    for h in ${hosts}; do
+      if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+      echo "${sep}{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {\"Name\": \"${h}\", \"Type\": \"CNAME\", \"TTL\": 60, \"ResourceRecords\": [{\"Value\": \"${value}\"}]}}"
+      sep=","
+    done
+    echo ']}'
+    echo "EOF"
+    echo "aws route53 change-resource-record-sets --hosted-zone-id <ZONE_ID> --change-batch file://straiker-dns-records.json"
+    echo
     echo "STEP 2 - Let the cluster's network resolve the zone."
     echo "  The cluster's VPC is ${vpc} (region ${region}). Replace <ZONE_ID> with the ID of the zone (Route 53 > Hosted zones)."
     echo
