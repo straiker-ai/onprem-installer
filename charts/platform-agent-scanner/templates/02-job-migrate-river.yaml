@@ -1,0 +1,74 @@
+{{- if .Values.straiker.agentscanner.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "straiker.name" . }}-river-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.straiker.io/app: agent-scanner
+    app.straiker.io/component: river-migrate
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+    # Run on install (after resources created) and before upgrade
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+    "helm.sh/hook-weight": "-5"
+spec:
+  template:
+    metadata:
+      labels:
+        app.straiker.io/app: agent-scanner
+        app.straiker.io/component: river-migrate
+        {{- include "straiker.selectorLabels" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ .Values.straiker.agentscanner.serviceAccount.name }}
+      
+      containers:
+      - name: river-migrate
+        image: "{{ .Values.straiker.agentscanner.image.registry }}/{{ .Values.straiker.agentscanner.image.name }}:{{ .Values.straiker.agentscanner.image.version }}"
+        imagePullPolicy: {{ .Values.straiker.agentscanner.image.pullPolicy }}
+        command: ["/app/scanner", "-migrate"]
+
+        envFrom:
+          - secretRef:
+              name: {{ .Values.straiker.agentscanner.existingSecret | default (printf "%s-secrets" (include "straiker.name" .)) }}
+          - secretRef:
+              name: otel-secret
+              optional: true
+        
+        env:
+          - name: S6R_ENVIRONMENT
+            value: "{{ .Values.straiker.environment }}"
+          - name: OTEL_SERVICE_NAME
+            value: "agent-runtime-scheduler"
+          - name: PGAPPNAME
+            value: "agent-runtime-scheduler"
+          - name: OTEL_RESOURCE_ATTRIBUTES
+            value: "service.environment={{ .Values.straiker.environment }},service.version={{ .Values.straiker.agentscanner.image.version }}"
+
+            
+        volumeMounts:
+          - name: config
+            mountPath: /etc/scanner/config.yaml
+            subPath: config.yaml
+            readOnly: true
+            
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "straiker.name" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+            
+      {{- with .Values.straiker.agentscanner.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.straiker.agentscanner.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

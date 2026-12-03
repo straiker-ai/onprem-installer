@@ -236,6 +236,8 @@ DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris b
 db_password_roles() {
   local roles="${DB_PASSWORD_ROLES}"
   if [[ "${SURVEYOR:-false}" == "true" || "$(get_metadata "surveyor" 2>/dev/null || true)" == "true" ]]; then roles+=" prism"; fi
+  # --pathfinder: ingest-api and agent-scanner share one "agent_scanner" database.
+  if [[ "${PATHFINDER:-false}" == "true" || "$(get_metadata "pathfinder" 2>/dev/null || true)" == "true" ]]; then roles+=" agent_scanner"; fi
   printf '%s' "${roles}"
 }
 # ClickHouse users (chart straiker-clickhouse `users`) whose passwords live in "<cluster>/clickhouse/credentials".
@@ -5280,6 +5282,10 @@ phase_data_bootstrap() {
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then
     data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
   fi
+  # pathfinder's ingest-api and agent-scanner database (key AGENT_SCANNER_DATABASE_CONNECTION_STRING).
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then
+    data_sets+=(--set-string "databases.agent_scanner.envKey=AGENT_SCANNER_DATABASE_CONNECTION_STRING")
+  fi
   # split layout: the iris (Ascend) and bifrost databases live on the "ascend" cluster. Only then: with one cluster they stay on "platform".
   if [[ "$(get_metadata "aurora_layout")" == "split" && -n "$(get_metadata "aurora_ascend_endpoint")" ]]; then
     data_sets+=(--set "databases.iris.cluster=ascend" --set "databases.bifrost.cluster=ascend")
@@ -7731,6 +7737,96 @@ install_surveyor() {
     --set-string "config.workerEnv.AWS_REGION=${AWS_REGION}"
 }
 
+# pathfinder's 3rd-party services (--pathfinder): agent-scanner (scheduler + worker; Liquibase schema first) and ingest-api (webhook +
+# SQS consumer). Both use the data tier's "agent_scanner" database and the SQS ingest queue made by aws-data. Their charts' values
+# are under straiker.agentscanner / straiker.ingestapi, so they have their own install instead of the platform-service loop.
+install_3p_services() {
+  local ecr_registry=$1 ns_url="${INFRA_NAMESPACE}.svc.cluster.local" reg dsn tag_as tag_ia queue
+  local ch_as="${CHARTS_ROOT}/platform-agent-scanner" ch_ia="${CHARTS_ROOT}/platform-ingest-api"
+  tag_as="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${ch_as}/Chart.yaml")"
+  tag_ia="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${ch_ia}/Chart.yaml")"
+  if [[ "${tag_as}" == "unreleased" || "${tag_ia}" == "unreleased" ]]; then
+    mark_phase_blocked "The ingest-api / agent-scanner charts are vendored without released images (appVersion 'unreleased'). Build and push the onprem-v<version> images, then run scripts/sync-3p-charts.sh <tag>."
+    return 1
+  fi
+  queue="$(get_metadata "pathfinder_queue_urls_ingest")"
+  dsn="$(kubectl get secret straiker-db-dsn -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.AGENT_SCANNER_DATABASE_CONNECTION_STRING}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${queue}" || -z "${dsn}" ]]; then
+    mark_phase_blocked "No ingest queue in install state or no AGENT_SCANNER_DATABASE_CONNECTION_STRING in straiker-db-dsn. Run phases 'aws-data' and 'data-bootstrap' with --pathfinder first."
+    return 1
+  fi
+  local internal_key registry_key
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  registry_key="$(kubectl get secret platform-secret -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PLATFORM_INTERNAL_S2S_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" || -z "${registry_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) or PLATFORM_INTERNAL_S2S_API_KEY (platform-secret) is missing. Run phases 'shared-secrets' and 'data-bootstrap' first."
+    return 1
+  fi
+  reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
+
+  # Credentials as Secrets (the charts' own are skipped, see scripts/sync-3p-charts.sh). The gateway client (Cognito/S2S) and the
+  # M365 / PostHog values are empty on-prem until a gateway client is provisioned for these services.
+  kubectl create secret generic agent-scanner-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=S6R_DATABASE_URL="${dsn}" --from-literal=S6R_SINK_COGNITO_CLIENT_ID="" --from-literal=S6R_SINK_COGNITO_CLIENT_SECRET="" \
+    --from-literal=S6R_M365_CLIENT_ID="" --from-literal=S6R_M365_CLIENT_SECRET="" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
+    --from-literal=S6R_SINK_PLATFORM_S2S_TOKEN="${registry_key}" --from-literal=S6R_POSTHOG_API_KEY="" --from-literal=S6R_POSTHOG_PERSONAL_API_KEY="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl create secret generic ingest-api-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=INGEST_DATABASE_URL="${dsn}" --from-literal=INGEST_COGNITO_CLIENT_ID="" --from-literal=INGEST_COGNITO_CLIENT_SECRET="" \
+    --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="" --from-literal=INGEST_M365_CLIENT_SECRET="" \
+    --from-literal=INGEST_SENTRY_REGISTRY_S2S_KEY="${registry_key}" --from-literal=INGEST_POSTHOG_API_KEY="" \
+    --from-literal=INGEST_POSTHOG_PERSONAL_API_KEY="" --from-literal=INGEST_OTLP_INTERNAL_TOKEN="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  # The Liquibase schema (SaaS CD runs it from a runner): a Job from the migrations image, derived from the same DSN.
+  log "Migrating the agent-scanner database (${tag_as})..."
+  kubectl create secret generic agent-scanner-migrate-env -n "${INFRA_NAMESPACE}" --from-literal=AGENT_SCANNER_DATABASE_CONNECTION_STRING="${dsn}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl delete job agent-scanner-migrate -n "${INFRA_NAMESPACE}" --ignore-not-found >/dev/null
+  kubectl apply -n "${INFRA_NAMESPACE}" -f - >/dev/null <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-scanner-migrate
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: ${reg}/agent-scanner-migrations:${tag_as}
+          args: ["update"]
+          envFrom:
+            - secretRef:
+                name: agent-scanner-migrate-env
+EOF
+  kubectl wait --for=condition=complete job/agent-scanner-migrate -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null 2>&1 \
+    || { mark_phase_blocked "The agent-scanner database migration did not complete: kubectl logs job/agent-scanner-migrate -n ${INFRA_NAMESPACE}"; return 1; }
+
+  log "Installing agent-scanner (${tag_as})..."
+  helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${ch_as}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
+    --set-string "straiker.agentscanner.image.registry=${reg}" --set-string "straiker.agentscanner.image.version=${tag_as}" \
+    --set-string "straiker.agentscanner.existingSecret=agent-scanner-secrets-onprem" \
+    --set-string "straiker.agentscanner.sqs.queueUrl=${queue}" --set-string "straiker.agentscanner.sqs.region=${AWS_REGION}" \
+    --set-string "straiker.agentscanner.sink.pathfinder.url=http://api-gateway.${ns_url}:443/internal/detection" \
+    --set-string "straiker.agentscanner.sink.cognito.tokenUrl=http://api-gateway.${ns_url}:443/auth/token" \
+    --set-string "straiker.agentscanner.sink.platform.url=http://registry.${ns_url}:80" \
+    --set-string "straiker.agentscanner.internalAPI.service=http://straiker-frontend-service.${ns_url}" || return 1
+  log "Installing ingest-api (${tag_ia})..."
+  helm upgrade --install ingest-api "${ch_ia}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${ch_ia}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
+    --set-string "straiker.ingestapi.image.registry=${reg}" --set-string "straiker.ingestapi.image.version=${tag_ia}" \
+    --set-string "straiker.ingestapi.existingSecret=ingest-api-secrets-onprem" \
+    --set-string "straiker.ingestapi.sqs.queueUrl=${queue}" --set-string "straiker.ingestapi.sqs.region=${AWS_REGION}" \
+    --set-string "straiker.ingestapi.cognito.tokenUrl=http://api-gateway.${ns_url}:443/auth/token" \
+    --set-string "straiker.ingestapi.agentScanner.url=http://api-gateway.${ns_url}:443/internal/agent-config" \
+    --set-string "straiker.ingestapi.internalApi.service=http://straiker-frontend-service.${ns_url}" \
+    --set-string "straiker.ingestapi.sentry.registryUrl=http://registry.${ns_url}:80"
+}
+
 phase_platform_services() {
   if [[ "${DATA_LAYER}" != "true" ]]; then
     log "--data-layer not set — skipping platform services."
@@ -7894,6 +7990,7 @@ phase_platform_services() {
     fi
   done
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then install_surveyor "${ecr_registry}" || return; fi
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_3p_services "${ecr_registry}" || return; fi
   apply_ha_pdbs "${INFRA_NAMESPACE}" foundation-deployment grid-deployment portico-deployment registry-deployment api-gateway api-gateway-deployment
 }
 

@@ -1,0 +1,19 @@
+apiVersion: v2
+name: platform-ingest-api
+version: "0.1.0"
+appVersion: "unreleased"
+description: Straiker third-party ingest API - Webhook receiver and event aggregation service
+home: https://straiker.ai
+
+keywords:
+  - straiker
+  - ingest
+  - webhook
+  - aggregation
+  - third-party
+kubeVersion: '>= 1.29.0-0'
+maintainers:
+  - email: info@straiker.ai
+    name: Straiker AI Security
+type: application
+# vendored from straiker-ai/pathfinder @ 13331c78 by scripts/sync-3p-charts.sh
