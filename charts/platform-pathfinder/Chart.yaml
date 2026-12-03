@@ -1,0 +1,21 @@
+apiVersion: v2
+name: platform-pathfinder
+description: Helm chart for Pathfinder service
+type: application
+version: "0.1.0"
+appVersion: "unreleased"
+home: https://straiker.ai
+keywords:
+  - straiker
+  - observability
+  - ai security
+  - llm
+  - pathfinder
+kubeVersion: '>= 1.29.0-0'
+maintainers:
+  - email: info@straiker.ai
+    name: Straiker AI Security
+    url: https://straiker.ai
+sources:
+  - https://github.com/straiker-ai/pathfinder/tree/main/deploy/helm/pathfinder
+# vendored from straiker-ai/pathfinder @ 13331c78 by scripts/sync-pathfinder-chart.sh
