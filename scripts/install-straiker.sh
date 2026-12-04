@@ -7653,9 +7653,13 @@ by = {}
 for p in pods:
     if p["status"].get("phase") != "Running":
         continue
-    app = p["metadata"].get("labels", {}).get("app.straiker.io/app") or p["metadata"].get("labels", {}).get("app")
+    lab = p["metadata"].get("labels", {})
+    app = lab.get("app.straiker.io/app") or lab.get("app")
     if not app:
         continue
+    # A service can have several components (agent-scanner: scheduler and worker), each its own Deployment: judge each on its own.
+    if lab.get("app.straiker.io/component"):
+        app += "/" + lab["app.straiker.io/component"]
     by.setdefault(app, []).append(z.get(p["spec"].get("nodeName", ""), ""))
 for app, zs in sorted(by.items()):
     if len(zs) >= 2 and len(set(zs)) < 2:
@@ -8117,9 +8121,9 @@ EOF
       "meta.helm.sh/release-namespace=${INFRA_NAMESPACE}" --overwrite >/dev/null
     kubectl label serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "app.kubernetes.io/managed-by=Helm" --overwrite >/dev/null
   fi
-  # HA: the workers (2 replicas) spread across the zones (the chart's default is off; verify-data-layer fails when replicas share a zone).
+  # HA: 2 workers, spread across the zones (the chart's default is off; verify-data-layer fails when replicas share a zone).
   local -a as_ha=()
-  ha_enabled && as_ha=(--set "straiker.agentscanner.worker.topologySpread.enabled=true")
+  ha_enabled && as_ha=(--set "straiker.agentscanner.worker.replicas=2" --set "straiker.agentscanner.worker.topologySpread.enabled=true")
   log "Installing agent-scanner (${tag_as})..."
   helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m ${as_ha[@]+"${as_ha[@]}"} \
     -f "${ch_as}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
