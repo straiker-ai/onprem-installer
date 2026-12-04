@@ -4,7 +4,8 @@
 #             -> ONE artifact images:<version>, one layer (an OCI-layout tar, all platforms) per image
 #   charts  : this repo's charts/ + the third-party charts the installer uses (versions from install-straiker.sh)
 #             -> ONE artifact charts:<version>, one layer (.tgz) per chart
-#   installer: this repo's scripts + terraform + charts, as one tarball
+#   installer: this repo's scripts + terraform + charts, as one tarball (+ lambda/cognito-lambda.zip, the --saas-auth Cognito trigger
+#             code, when --cognito-lambda-zip is given; install-straiker.sh uses it when --cognito-lambda-zip is not passed)
 #   models  : S3 onprem-artifact-models (charts/straiker-artifact/values.yaml modelSync list), one artifact per model
 #   release : release.json listing every artifact with its digest (signed with cosign when --sign-key is given)
 # A layer that is already in the registry is not uploaded again, so a new version re-uploads only what changed.
@@ -14,6 +15,7 @@
 #   scripts/release/publish-to-distr.sh --version onprem-2026.12.0 --sizes --source-profile <p>   # plan + sizes from ECR/S3
 #   scripts/release/publish-to-distr.sh --version onprem-2026.12.0 --push --source-profile <p> [--only images,charts,...]
 #
+# Build the trigger zip first (from the foundation commit the release pins): scripts/build-cognito-lambda-zip.sh <foundation>/environment-api OUT.zip
 # Push needs: crane, helm, oras, aws, yq, jq (cosign for --sign-key). Distr login from DISTR_USER + DISTR_TOKEN
 # (a vendor personal access token), or an existing login of crane/helm/oras to the registry. Run the push from an
 # EC2 instance in us-east-1: every byte streams through this machine (the models alone are tens of GB).
@@ -33,6 +35,7 @@ MODE="plan"
 SIZES=false
 ONLY="images,charts,installer,models,release"
 SIGN_KEY=""
+LAMBDA_ZIP=""
 CHUNK_GIB=1 # layers/files above this are uploaded as parts (the Distr gateway times out finalizing one huge blob)
 
 usage() { sed -n 2,22p "$0" | sed 's/^# \{0,1\}//'; }
@@ -48,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --sizes) SIZES=true; shift ;;
     --only) ONLY="${2:-}"; shift 2 ;;
     --sign-key) SIGN_KEY="${2:-}"; shift 2 ;;
+    --cognito-lambda-zip) LAMBDA_ZIP="${2:-}"; shift 2 ;;
     --chunk-gib) CHUNK_GIB="${2:-}"; shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "ERROR: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -69,6 +73,8 @@ need=(yq jq)
 [[ "${MODE}" == push || "${SIZES}" == true ]] && need+=(crane aws)
 [[ "${MODE}" == push ]] && need+=(helm oras)
 [[ -n "${SIGN_KEY}" ]] && need+=(cosign)
+[[ -z "${LAMBDA_ZIP}" ]] || [[ -s "${LAMBDA_ZIP}" ]] || { echo "ERROR: --cognito-lambda-zip ${LAMBDA_ZIP} is missing or empty." >&2; exit 2; }
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 for c in "${need[@]}"; do command -v "$c" >/dev/null 2>&1 || { echo "ERROR: '$c' is required." >&2; exit 2; }; done
 
 CHUNK_BYTES=$((CHUNK_GIB * 1024 * 1024 * 1024))
@@ -158,6 +164,9 @@ plan() {
       printf '  %-12s %s\n      -> %s\n' "$([[ "${s:--1}" -ge 0 ]] && human "${s}" || echo MISSING)" "${src}" "${dst}"
     else printf '  %s\n      -> %s\n' "${src}" "${dst}"; fi
   done < <(jq -r '.models[] | [.source, .dest] | @tsv' "${LIST}")
+  echo; echo "COGNITO TRIGGER LAMBDA (inside the installer tarball as lambda/cognito-lambda.zip)"
+  if [[ -n "${LAMBDA_ZIP}" ]]; then echo "  ${LAMBDA_ZIP}  sha256 $(sha256_of "${LAMBDA_ZIP}")"
+  else echo "  NOT GIVEN (--cognito-lambda-zip): customers would have to build it themselves for --saas-auth"; fi
   echo; echo "CHARTS"; jq -r '.charts[] | "  \(.name) \(.version)"' "${LIST}"
   echo "THIRD-PARTY CHARTS"; jq -r '.thirdPartyCharts[] | "  \(.name) \(.version)  (from \(.from // .repo))"' "${LIST}"
   [[ "${SIZES}" == true ]] && { echo; echo "TOTAL (images compressed, all platforms + models): $(human "${total}")"; }
@@ -304,11 +313,16 @@ push_installer() {
   already_published "$(jq -r '.installer.dest' "${LIST}")" installer && return 0
   local tarball="${WORK_DIR}/straiker-installer-${VERSION}.tar.gz"
   build_chart_deps
+  local stage="${WORK_DIR}/installer-stage"
+  rm -rf "${stage}"; mkdir -p "${stage}/lambda"
+  if [[ -n "${LAMBDA_ZIP}" ]]; then cp "${LAMBDA_ZIP}" "${stage}/lambda/cognito-lambda.zip"
+  else log "WARN  no --cognito-lambda-zip: the installer tarball carries no Cognito trigger code (--saas-auth then needs the customer's own zip)."; fi
   log "pack  installer -> ${tarball}"
   tar -czf "${tarball}" -C "${REPO_ROOT}" \
     --exclude='.terraform' --exclude='.terraform.lock.hcl.bak' --exclude='*.tfstate*' --exclude='.terragrunt-cache' \
     --exclude='scripts/release' --exclude='scripts/tests' --exclude='scripts/protected-clusters.txt' --exclude='*/*.md' \
-    scripts terraform charts $(cd "${REPO_ROOT}" && ls LICENSE THIRD_PARTY_LICENSES.md 2>/dev/null)
+    scripts terraform charts $(cd "${REPO_ROOT}" && ls LICENSE THIRD_PARTY_LICENSES.md 2>/dev/null) \
+    -C "${stage}" $([[ -n "${LAMBDA_ZIP}" ]] && echo lambda)
   log "push  installer -> $(jq -r '.installer.dest' "${LIST}")"
   (cd "${WORK_DIR}" && oras push "$(jq -r '.installer.dest' "${LIST}")" \
     --artifact-type application/vnd.straiker.onprem.installer.v1 \
@@ -346,10 +360,12 @@ push_release() {
   md="$(jq -r '.models[].dest' "${LIST}" | while read -r ref; do printf '%s\t%s\n' "${ref}" "$(crane digest "${ref}")"; done \
     | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {(.[0]): .[1]}) | add // {}')"
   jq --argjson layers "${layers}" --argjson md "${md}" --arg ir "${img_ref}" --arg di "$(crane digest "${img_ref}")" \
-    --arg cr "${ch_ref}" --arg dc "$(crane digest "${ch_ref}")" --arg dinst "$(crane digest "$(jq -r '.installer.dest' "${LIST}")")" '
+    --arg cr "${ch_ref}" --arg dc "$(crane digest "${ch_ref}")" --arg dinst "$(crane digest "$(jq -r '.installer.dest' "${LIST}")")" \
+    --arg lz "$([[ -n "${LAMBDA_ZIP}" ]] && sha256_of "${LAMBDA_ZIP}" || true)" '
     del(.charts[].path)
     | .imagesArtifact = {dest: $ir, digest: $di} | .chartsArtifact = {dest: $cr, digest: $dc}
     | .installer.digest = $dinst
+    | (if $lz == "" then . else .installer.cognitoLambda = {file: "lambda/cognito-lambda.zip", sha256: $lz} end)
     | .images |= map(. as $i | ($layers | map(select(.repo == $i.repo and .tag == $i.tag)) | sort_by(.part)) as $l
         | $i + {digest: $l[0].sourceDigest, layerDigest: $l[0].layerDigest, layers: ($l | map(.layerDigest))})
     | .models |= map(.digest = $md[.dest])

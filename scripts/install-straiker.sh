@@ -1026,7 +1026,7 @@ Options:
   --saas-auth-skip-admin-check     Phase cognito-triggers: enable the triggers even if the first admin is not an active user in foundation (it then
                                    cannot sign in with email and password).
   --cognito-lambda-zip <path>      foundation's environment-api lambda.zip (scripts/build-cognito-lambda-zip.sh builds it). Uploaded to the install's
-                                   state bucket; only read with --saas-auth.
+                                   state bucket; only read with --saas-auth. Optional in a release bundle: lambda/cognito-lambda.zip is used.
   --ascend-adjustment-worker       Run Ascend's adjustment worker (applies finding disputes to reports; always one replica). Needs an iris image
                                    that contains run_adjustment_worker.py (onprem-v2026.11.18 or newer). Remembered; off by default.
   --bifrost-postgres               Bifrost keeps its configuration and request logs in its Postgres database (needed to share state
@@ -5648,8 +5648,14 @@ phase_cognito_triggers() {
 
   local zip bucket sha key
   zip="$(get_metadata "cognito_lambda_zip")"
+  # A release ships the trigger code inside the installer bundle (lambda/cognito-lambda.zip): use it when no --cognito-lambda-zip was given.
+  if [[ -z "${zip}" && -s "${REPO_ROOT}/lambda/cognito-lambda.zip" ]]; then
+    zip="${REPO_ROOT}/lambda/cognito-lambda.zip"
+    set_metadata "cognito_lambda_zip" "${zip}"
+    log "Using the Cognito trigger code shipped with this release: ${zip}"
+  fi
   if [[ -z "${zip}" || ! -s "${zip}" ]]; then
-    mark_phase_blocked "--saas-auth needs --cognito-lambda-zip PATH: foundation's environment-api lambda.zip (scripts/build-cognito-lambda-zip.sh builds it from the foundation repo)."
+    mark_phase_blocked "--saas-auth needs the Cognito trigger code: this installer bundle has no lambda/cognito-lambda.zip, so pass --cognito-lambda-zip PATH (foundation's environment-api lambda.zip; scripts/build-cognito-lambda-zip.sh builds it from the foundation repo)."
     return
   fi
   bucket="$(get_metadata "bootstrap_bucket")"
