@@ -8196,6 +8196,9 @@ phase_platform_services() {
           fi
           # The first admin must exist in foundation's user directory: with the triggers, email/password sign-in is refused for anyone
           # who is not a platform user. Foundation ensures this operator at every start (ensure-only; the Users page owns the rest).
+          # admin_email is otherwise only remembered by phase straiker-edge (later): on a first run it is still empty here, so
+          # take --admin-email and remember it now.
+          if [[ -n "${ADMIN_EMAIL}" ]]; then set_metadata "admin_email" "${ADMIN_EMAIL}"; fi
           if [[ -n "$(get_metadata "admin_email")" ]]; then
             extra+=(--set-string "${key}.authz.bootstrapOperators=$(get_metadata "admin_email")")
           fi
