@@ -705,7 +705,9 @@ STRAIKER_CUSTOMER_KEY=""
 PRODUCTS_OPT=""
 
 declare -a VALUES_FILES=()
-declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "edge-infra" "cert-manager" "alb-controller" "external-dns" "cognito-triggers" "straiker-edge" "observability")
+# edge-infra and alb-controller run before the application charts: foundation's internal NLB (--saas-auth) and the bridge receiver's load
+# balancer are made by the AWS Load Balancer Controller, and the release's --wait would time out (or the phase block) without it.
+declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
 declare -a RUN_PHASES=()
 
 CURRENT_PHASE=""
@@ -1024,7 +1026,7 @@ Options:
   --saas-auth-skip-admin-check     Phase cognito-triggers: enable the triggers even if the first admin is not an active user in foundation (it then
                                    cannot sign in with email and password).
   --cognito-lambda-zip <path>      foundation's environment-api lambda.zip (scripts/build-cognito-lambda-zip.sh builds it). Uploaded to the install's
-                                   state bucket; only read with --saas-auth.
+                                   state bucket; only read with --saas-auth. Optional in a release bundle: lambda/cognito-lambda.zip is used.
   --ascend-adjustment-worker       Run Ascend's adjustment worker (applies finding disputes to reports; always one replica). Needs an iris image
                                    that contains run_adjustment_worker.py (onprem-v2026.11.18 or newer). Remembered; off by default.
   --bifrost-postgres               Bifrost keeps its configuration and request logs in its Postgres database (needed to share state
@@ -5561,6 +5563,12 @@ saas_auth_provisioned() { saas_auth_on || [[ -n "$(get_metadata "foundation_nlb_
 
 # An ELB name is at most 32 characters and cannot start with "internal-".
 foundation_nlb_name() { local n="${CLUSTER_NAME}-foundation-nlb"; printf '%s' "${n:0:32}"; }
+# True when the AWS Load Balancer Controller is running (ours: phase alb-controller, or an existing one). A Service with
+# loadBalancerClass service.k8s.aws/nlb gets no address without it, and helm --wait would then time out on it.
+lb_controller_present() {
+  kubectl get deploy "${ALB_CONTROLLER_RELEASE}" -n "${ALB_CONTROLLER_NAMESPACE}" >/dev/null 2>&1 \
+    || kubectl get ingressclass alb >/dev/null 2>&1
+}
 
 remember_saas_auth() {
   # Back out: the next aws-data run removes the triggers from the pool (and the next platform-services run puts the gateway back on
@@ -5640,8 +5648,14 @@ phase_cognito_triggers() {
 
   local zip bucket sha key
   zip="$(get_metadata "cognito_lambda_zip")"
+  # A release ships the trigger code inside the installer bundle (lambda/cognito-lambda.zip): use it when no --cognito-lambda-zip was given.
+  if [[ -z "${zip}" && -s "${REPO_ROOT}/lambda/cognito-lambda.zip" ]]; then
+    zip="${REPO_ROOT}/lambda/cognito-lambda.zip"
+    set_metadata "cognito_lambda_zip" "${zip}"
+    log "Using the Cognito trigger code shipped with this release: ${zip}"
+  fi
   if [[ -z "${zip}" || ! -s "${zip}" ]]; then
-    mark_phase_blocked "--saas-auth needs --cognito-lambda-zip PATH: foundation's environment-api lambda.zip (scripts/build-cognito-lambda-zip.sh builds it from the foundation repo)."
+    mark_phase_blocked "--saas-auth needs the Cognito trigger code: this installer bundle has no lambda/cognito-lambda.zip, so pass --cognito-lambda-zip PATH (foundation's environment-api lambda.zip; scripts/build-cognito-lambda-zip.sh builds it from the foundation repo)."
     return
   fi
   bucket="$(get_metadata "bootstrap_bucket")"
@@ -5699,7 +5713,18 @@ phase_cognito_triggers() {
     log "NOTE: with the triggers, SSO users ($(get_metadata "sso_type"), $(get_metadata "sso_domains")) must be invited on the Users page before their first sign-in; pre-sign-up refuses unknown users (SaaS behaviour). The console no longer creates them on first sign-in."
   fi
 
-  # Foundation's internal NLB (installed by platform-services with --saas-auth; the load balancer controller provisions it).
+  # Foundation's internal NLB (added by platform-services when the load balancer controller was already running, otherwise here).
+  if ! kubectl get svc foundation-internal-nlb -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    if ! lb_controller_present; then
+      mark_phase_blocked "Foundation's internal NLB needs the AWS Load Balancer Controller, which is not installed: run phase alb-controller (after edge-infra), then re-run cognito-triggers."
+      return
+    fi
+    log "Adding foundation's internal NLB (the load balancer controller is running now)..."
+    helm upgrade foundation "${CHARTS_ROOT}/platform-foundation" --namespace "${INFRA_NAMESPACE}" --reuse-values --wait --timeout "${HELM_TIMEOUT}" \
+      --set "straiker.foundation.internalNlb.enabled=true" --set-string "straiker.foundation.internalNlb.name=$(foundation_nlb_name)" \
+      --set-string "straiker.foundation.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")" \
+      || { mark_phase_blocked "helm upgrade of foundation (internal NLB) failed: see above."; return; }
+  fi
   local nlb_host="" try
   log "Waiting for foundation's internal NLB (up to 10 minutes)..."
   for try in $(seq 1 60); do
@@ -5878,7 +5903,7 @@ except Exception: pass')
   if [[ -n "${gw_subnets}" && "${service_exposure}" != "none" ]]; then
     cur_subnets="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-subnets}' 2>/dev/null || true)"
     if ! kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || [[ -n "${cur_subnets}" ]]; then
-      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\,}")
+      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\\,}")
     fi
   fi
   # Private DNS mode: ExternalDNS writes api.<domain> into the private zone from this annotation.
@@ -7634,9 +7659,13 @@ by = {}
 for p in pods:
     if p["status"].get("phase") != "Running":
         continue
-    app = p["metadata"].get("labels", {}).get("app.straiker.io/app") or p["metadata"].get("labels", {}).get("app")
+    lab = p["metadata"].get("labels", {})
+    app = lab.get("app.straiker.io/app") or lab.get("app")
     if not app:
         continue
+    # A service can have several components (agent-scanner: scheduler and worker), each its own Deployment: judge each on its own.
+    if lab.get("app.straiker.io/component"):
+        app += "/" + lab["app.straiker.io/component"]
     by.setdefault(app, []).append(z.get(p["spec"].get("nodeName", ""), ""))
 for app, zs in sorted(by.items()):
     if len(zs) >= 2 and len(set(zs)) < 2:
@@ -8045,16 +8074,18 @@ install_3p_services() {
   reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
 
   # Credentials as Secrets (the charts' own are skipped, see scripts/sync-3p-charts.sh). The gateway client is the --saas-auth S2S client
-  # (load_s2s_gateway_client); the M365 / PostHog values are empty on-prem.
+  # (load_s2s_gateway_client); PostHog is empty on-prem. The M365 app credentials are Straiker's own SaaS integration (not used on-prem),
+  # but both services refuse to start with them empty ("M365 client ID and secret are required"): an inert placeholder is set instead.
+  local PF_UNUSED_PLACEHOLDER="not-configured-onprem"
   load_s2s_gateway_client
   kubectl create secret generic agent-scanner-secrets-onprem -n "${INFRA_NAMESPACE}" \
     --from-literal=S6R_DATABASE_URL="${dsn}" --from-literal=S6R_SINK_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=S6R_SINK_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
-    --from-literal=S6R_M365_CLIENT_ID="" --from-literal=S6R_M365_CLIENT_SECRET="" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
+    --from-literal=S6R_M365_CLIENT_ID="${PF_UNUSED_PLACEHOLDER}" --from-literal=S6R_M365_CLIENT_SECRET="${PF_UNUSED_PLACEHOLDER}" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
     --from-literal=S6R_SINK_PLATFORM_S2S_TOKEN="${registry_key}" --from-literal=S6R_POSTHOG_API_KEY="" --from-literal=S6R_POSTHOG_PERSONAL_API_KEY="" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl create secret generic ingest-api-secrets-onprem -n "${INFRA_NAMESPACE}" \
     --from-literal=INGEST_DATABASE_URL="${dsn}" --from-literal=INGEST_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=INGEST_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
-    --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="" --from-literal=INGEST_M365_CLIENT_SECRET="" \
+    --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="${PF_UNUSED_PLACEHOLDER}" --from-literal=INGEST_M365_CLIENT_SECRET="${PF_UNUSED_PLACEHOLDER}" \
     --from-literal=INGEST_SENTRY_REGISTRY_S2S_KEY="${registry_key}" --from-literal=INGEST_POSTHOG_API_KEY="" \
     --from-literal=INGEST_POSTHOG_PERSONAL_API_KEY="" --from-literal=INGEST_OTLP_INTERNAL_TOKEN="" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -8086,8 +8117,21 @@ EOF
   kubectl wait --for=condition=complete job/agent-scanner-migrate -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null 2>&1 \
     || { mark_phase_blocked "The agent-scanner database migration did not complete: kubectl logs job/agent-scanner-migrate -n ${INFRA_NAMESPACE}"; return 1; }
 
+  # The chart's river-migrate Job is a pre-install hook that runs as the chart's ServiceAccount, but the ServiceAccount is an ordinary
+  # release resource, created after the hooks: on a fresh install the Job's pod is forbidden ("serviceaccount not found") and the hook
+  # times out. Create it first, labelled for Helm to adopt (name pinned by values-onprem.yaml: serviceAccount.name).
+  local sa_as="straiker-3p-scanner-sa"
+  if ! kubectl get serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" >/dev/null || { mark_phase_blocked "Cannot create ServiceAccount ${sa_as}."; return 1; }
+    kubectl annotate serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "meta.helm.sh/release-name=agent-scanner" \
+      "meta.helm.sh/release-namespace=${INFRA_NAMESPACE}" --overwrite >/dev/null
+    kubectl label serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "app.kubernetes.io/managed-by=Helm" --overwrite >/dev/null
+  fi
+  # HA: 2 workers, spread across the zones (the chart's default is off; verify-data-layer fails when replicas share a zone).
+  local -a as_ha=()
+  ha_enabled && as_ha=(--set "straiker.agentscanner.worker.replicas=2" --set "straiker.agentscanner.worker.topologySpread.enabled=true")
   log "Installing agent-scanner (${tag_as})..."
-  helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+  helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m ${as_ha[@]+"${as_ha[@]}"} \
     -f "${ch_as}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
     --set-string "straiker.agentscanner.image.registry=${reg}" --set-string "straiker.agentscanner.image.version=${tag_as}" \
     --set-string "straiker.agentscanner.existingSecret=agent-scanner-secrets-onprem" \
@@ -8147,10 +8191,20 @@ phase_platform_services() {
         extra+=(--set-string "${key}.bus.saslRegion=${AWS_REGION}")
         if saas_auth_on; then
           # Internal NLB for the Cognito trigger Lambdas (they resolve users through foundation); its security group admits only them.
-          extra+=(--set "${key}.internalNlb.enabled=true" --set-string "${key}.internalNlb.name=$(foundation_nlb_name)"
-            --set-string "${key}.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")")
+          # It needs the AWS Load Balancer Controller, which phase alb-controller installs later: until then the Service has no address
+          # and this release's --wait would time out. Without the controller foundation is installed without the NLB, and phase
+          # cognito-triggers (after alb-controller) adds it.
+          if lb_controller_present; then
+            extra+=(--set "${key}.internalNlb.enabled=true" --set-string "${key}.internalNlb.name=$(foundation_nlb_name)"
+              --set-string "${key}.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")")
+          else
+            log "AWS Load Balancer Controller not installed yet: foundation's internal NLB is added by phase cognito-triggers."
+          fi
           # The first admin must exist in foundation's user directory: with the triggers, email/password sign-in is refused for anyone
           # who is not a platform user. Foundation ensures this operator at every start (ensure-only; the Users page owns the rest).
+          # admin_email is otherwise only remembered by phase straiker-edge (later): on a first run it is still empty here, so
+          # take --admin-email and remember it now.
+          if [[ -n "${ADMIN_EMAIL}" ]]; then set_metadata "admin_email" "${ADMIN_EMAIL}"; fi
           if [[ -n "$(get_metadata "admin_email")" ]]; then
             extra+=(--set-string "${key}.authz.bootstrapOperators=$(get_metadata "admin_email")")
           fi
