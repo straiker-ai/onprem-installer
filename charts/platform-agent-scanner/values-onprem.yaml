@@ -9,7 +9,6 @@ straiker:
   agentscanner:
     enabled: true
     serviceAccount: { create: true, name: straiker-3p-scanner-sa }   # bound to the Pod Identity role of terraform/aws/data (3p-scanner)
-    image: { name: agent-scanner }
     sink:
       compass: { url: "" }
       configScanner: { url: "" }

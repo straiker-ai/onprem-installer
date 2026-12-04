@@ -7,7 +7,6 @@ straiker:
   ingestapi:
     enabled: true
     serviceAccount: { create: true, name: straiker-3p-ingest-api-sa }   # bound to the Pod Identity role of terraform/aws/data (3p-ingest-api)
-    image: { name: ingest-api }
     z3: { url: "" }
     falcon: { url: "" }
     policyApi: { url: "" }
