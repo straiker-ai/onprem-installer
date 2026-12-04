@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-watcher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "job-watcher.labels" . | nindent 4 }}
+spec:
+  # job-watcher uses leader election — safe to run multiple replicas for HA.
+  # Only the elected leader processes Job events; standbys wait for the lease.
+  replicas: {{ .Values.jobWatcher.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "job-watcher.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "job-watcher.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Forces a rolling restart whenever either ConfigMap job-watcher reads
+        # changes — since pipeline.yaml/job-watcher.yaml are only read once
+        # at process startup (cmd/job-watcher/main.go), not watched/reloaded.
+        # Both ConfigMaps are rendered by this same chart/release, so Helm's
+        # own checksum trigger covers both Deployments from one `helm upgrade`.
+        checksum/pipeline-config: {{ include (print $.Template.BasePath "/configmap-pipeline.yaml") . | sha256sum }}
+        checksum/job-watcher-config: {{ include (print $.Template.BasePath "/configmap-job-watcher.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: straiker-job-watcher
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: job-watcher
+          image: "{{ .Values.jobWatcher.image.repository }}:{{ .Values.jobWatcher.image.tag }}"
+          imagePullPolicy: {{ .Values.jobWatcher.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - "-c"
+            - "/etc/straiker-prism/job-watcher.yaml"
+          env:
+            # Downward API — used as the leader election identity.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Scanner Job TTL — how long K8s keeps completed Jobs for log inspection.
+            - name: WORKER_JOB_TTL_SECONDS
+              value: {{ .Values.jobWatcher.workerJobTTLSeconds | quote }}
+            {{- if .Values.tunnelScans.enabled }}
+            {{- if not (or .Values.tunnelScans.leaseUrl .Values.tunnelScans.brokerLeaseUrl) }}
+            {{- fail "tunnelScans.leaseUrl or tunnelScans.brokerLeaseUrl is required" }}
+            {{- end }}
+            {{- with .Values.tunnelScans.leaseUrl }}
+            - name: TUNNEL_LEASE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.tunnelScans.brokerLeaseUrl }}
+            - name: BROKER_LEASE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            # Sensitive values from Secret
+            - name: STRAIKER_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: prism-postgres-dsn
+                  key: STRAIKER_POSTGRES_DSN
+          volumeMounts:
+            - name: config
+              mountPath: /etc/straiker-prism
+              readOnly: true
+            - name: pipeline
+              mountPath: /etc/straiker
+              readOnly: true
+          # No liveness probe: job-watcher is a distroless binary with no shell
+          # and no HTTP server. K8s restarts the pod automatically when PID 1 exits.
+          {{- with .Values.jobWatcher.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: straiker-job-watcher-config
+        - name: pipeline
+          configMap:
+            name: straiker-prism
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpread }}
+      {{- if .enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .maxSkew }}
+          {{- with .minDomains }}
+          minDomains: {{ . }}
+          {{- end }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "job-watcher.selectorLabels" $ | nindent 14 }}
+          {{- with .matchLabelKeys }}
+          matchLabelKeys:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -14,23 +14,26 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GW_REPO="${API_GATEWAY_REPO:-${HOME}/Desktop/Git_Repo/api-gateway}"
-tag=""
+tag=""; ref=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) GW_REPO="$2"; shift 2 ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
-    v*) tag="$1"; shift ;;
+    # onprem-vX: the git tag that triggers the on-prem build; its image tag (and the chart's appVersion) drop the "onprem-" prefix.
+    # Use it instead of a plain vX tag: a plain v<semver> tag starts api-gateway's SaaS pipeline (CD).
+    onprem-v*) ref="$1"; tag="${1#onprem-}"; shift ;;
+    v*) tag="$1"; ref="$1"; shift ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 [[ -n "${tag}" ]] || { echo "usage: $0 vX.Y.Z [--repo PATH]" >&2; exit 1; }
-git -C "${GW_REPO}" rev-parse --verify --quiet "refs/tags/${tag}^{commit}" >/dev/null \
-  || { echo "tag ${tag} not found in ${GW_REPO}" >&2; exit 1; }
+git -C "${GW_REPO}" rev-parse --verify --quiet "refs/tags/${ref}^{commit}" >/dev/null \
+  || { echo "tag ${ref} not found in ${GW_REPO}" >&2; exit 1; }
 
 src="deploy/helm/api-gateway"
 dest="${REPO_ROOT}/charts/platform-api-gateway"
 tmp="$(mktemp -d)"
-git -C "${GW_REPO}" archive "${tag}" "${src}" | tar -x -C "${tmp}"
+git -C "${GW_REPO}" archive "${ref}" "${src}" | tar -x -C "${tmp}"
 mkdir -p "${dest}"
 find "${dest}" -mindepth 1 -maxdepth 1 ! -name values-onprem.yaml -exec rm -rf {} +
 cp -R "${tmp}/${src}/." "${dest}/"

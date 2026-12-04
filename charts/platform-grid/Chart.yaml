@@ -1,7 +1,7 @@
 apiVersion: v2
 name: platform-grid
-version: "2026.11.1704"
-appVersion: "v2026.11.17.4"
+version: "2026.12.0"
+appVersion: "v2026.12.0"
 description: Straiker Grid - read/query plane over the AI event-fact spine (inventory / activity / insights)
 home: https://straiker.ai
 keywords:

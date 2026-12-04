@@ -347,6 +347,16 @@ routes:
       - Path=/api/v3/api-keys/**,/api/v3/account/**,/api/v3/auth/**,/api/v3/openapi.yaml,/api/v3/docs,/api/v3/operator/openapi.yaml,/api/v3/operator/docs,/api/v3/operator/tenants/**,/api/v3/operator/users/**,/api/v3/operator/roles/**,/api/v3/operator/directory/**
     filters:
       - RemoveRequestHeader=Authorization
+  # Provider OAuth browser redirect. No bearer token, so it cannot sit on /api/**.
+  # /public/** is already permitAll; connect checks the signed state. GET only.
+  - id: platform-connect-oauth-callback
+    uri: http://connect-connect.{{ .Release.Namespace }}:80
+    order: -10
+    predicates:
+      - Path=/public/v3/connect/oauth/*/callback
+      - Method=GET
+    filters:
+      - RemoveRequestHeader=Authorization
   - id: platform-connect-v3
     uri: http://connect-connect.{{ .Release.Namespace }}:80
     order: -10
@@ -369,6 +379,16 @@ routes:
     order: -10
     predicates:
       - Path=/api/v3/broker/**
+    filters:
+      - RemoveRequestHeader=Authorization
+  # Session forensics: the admin console's Session Debugger. Scope operator:forensics is enforced
+  # by the service. Raw-file downloads stream tens of MB; the global 300s response-timeout covers
+  # the service's 120s write timeout. Not deployed in prod-euc1 or prod-aps1 yet.
+  - id: platform-forensics-v3
+    uri: http://forensics.{{ .Release.Namespace }}:80
+    order: -10
+    predicates:
+      - Path=/api/v3/operator/forensics/**
     filters:
       - RemoveRequestHeader=Authorization
   - id: platform-grid-v3
@@ -394,6 +414,8 @@ routes:
   # integration:write) + per-agent control CONFIGURATION (control:read on GET,
   # control:write on mutations — both served by registry, so no method split) +
   # tenant/agent SETTINGS + branding (account:read/write, /api/v3/settings) +
+  # workforce directory (POST /api/v3/directory is account:write, GET is
+  # directory:read — both served by registry, so no method split) +
   # SCAN submission and results (scan:read on GET, scan:write on mutations —
   # registry serves both, so no method split; the scanner engines are reached by
   # registry in-cluster, never through this gateway) + operator control-plane
@@ -409,6 +431,14 @@ routes:
       - Path=/api/v3/integrations/**,/api/v3/onboard/**,/api/v3/controls/**,/api/v3/settings/**,/api/v3/directory/**,/api/v3/scans/**,/api/v3/operator/catalog/**,/api/v3/operator/registry/**,/api/v3/operator/estate/**
     filters:
       - RemoveRequestHeader=Authorization
+  # SCIM 2.0 push from the customer's IdP. Registry authenticates the bearer
+  # itself, so Authorization is forwarded. This path is not under /api, so it
+  # does not enter the customer-token chain.
+  - id: platform-registry-scim
+    uri: http://registry.{{ .Release.Namespace }}:80
+    order: -10
+    predicates:
+      - Path=/scim/v2/**
   # Registry controls for platform services (S2S). The /internal/** chain takes a
   # Cognito client-credentials token plus X-Straiker-Id and forwards tokenType SERVICE;
   # registry serves the same /api/v3/controls handlers and skips scope checks for

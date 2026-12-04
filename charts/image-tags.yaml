@@ -17,10 +17,10 @@
 # used, independent of this manifest.
 images:
   straiker/frontend:
-    tag: onprem-v2026.11.8-rc8
+    tag: onprem-v2026.12.0
   straiker/frontend-migrate:
-    tag: onprem-v2026.11.8-rc8
+    tag: onprem-v2026.12.0
   straiker/iris:
-    tag: onprem-v2026.11.18
+    tag: onprem-v2026.12.0
   straiker/vllm:
     tag: v0.27.0-5

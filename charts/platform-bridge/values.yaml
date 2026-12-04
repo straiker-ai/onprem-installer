@@ -1,0 +1,86 @@
+straiker:
+  readonly:
+    enabled: false
+    configMapName: straiker-readonly-environments
+
+  bridge:
+    app:
+      region: us-east-1
+      deployMode: store
+    exporter:
+      bucket:
+      commsStreamName:
+      sdkEventStream:
+      traceS3Path: trace-pathfinder/sdk
+      traceSqsUrl:
+    compass:
+      url: http://api-gateway.public:443/internal/compass/v1
+    pathfinder:
+      url: http://api-gateway.public:443/internal/detection
+      scopes: detection_v2/read
+    policies:
+      url: http://api-gateway.public:443
+      scopes: ""
+    cognito:
+      tokenUrl: http://api-gateway.public:443/auth/token
+      clientId:
+      clientSecret:
+    honeycomb:
+      apiKey:
+      dataset:
+      serviceName:
+      environment:
+    vercelAPI:
+      service: ""
+      apiKey:
+    internalOtlpExportToken: ""
+    cache:
+      expiryDuration: 5m
+
+    annotations: {}
+    labels: {}
+    service:
+      createLoadBalancer: false
+      annotations: {}
+    serviceAccount:
+      create: true
+      name: straiker-backend-service-account
+      annotations: {}
+    image:
+      pullPolicy: IfNotPresent
+      imagePullSecrets: []
+      registry: ""
+      version: 563da3d-local
+    replicas: 1
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+      requests:
+        cpu: 100m
+        memory: 256Mi
+
+    # Node Selector, Affinity, Tolerations, and Topology Spread Constraints
+    nodeSelector: {}
+    affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/os
+                    operator: In
+                    values:
+                      - linux
+    tolerations:
+      - operator: Exists
+        effect: NoExecute
+      - operator: Exists
+        effect: NoSchedule
+
+    topologySpreadConstraints: {}
+    envoy:
+      replicas: 1
+      image:
+        repository: envoyproxy/envoy
+        tag: v1.39.1
+        imagePullSecrets: []

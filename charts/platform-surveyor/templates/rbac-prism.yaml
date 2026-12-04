@@ -1,0 +1,73 @@
+{{- $workerNs := .Values.workerNamespace | default .Release.Namespace -}}
+---
+# Role in the worker namespace (same as release namespace when workerNamespace is
+# unset — the default for single-namespace deployments).
+# prism creates the initial K8s Job for each assessment (first stage).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: straiker-prism-worker
+  namespace: {{ $workerNs }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+
+---
+# RoleBinding: binds the prism ServiceAccount to the Role.
+# When workerNamespace == Release.Namespace this is an ordinary same-namespace
+# binding. When they differ it is a cross-namespace binding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: straiker-prism-worker
+  namespace: {{ $workerNs }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: straiker-prism
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: straiker-prism-worker
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# Role in the release namespace for leader election lease management.
+# prism elects a single replica to run the Scout sync scheduler (Lease
+# "prism-sync-leader") so we don't fan out the same syncs from N replicas.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: straiker-prism-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+
+---
+# RoleBinding: grants the prism ServiceAccount lease management in its own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: straiker-prism-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: straiker-prism
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: straiker-prism-leader-election
+  apiGroup: rbac.authorization.k8s.io

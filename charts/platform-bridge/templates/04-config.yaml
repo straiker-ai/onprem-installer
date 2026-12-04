@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "straiker.name" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+data:
+  DEPLOY_MODE: store
+  EXPORTER_BUCKET: {{ .Values.straiker.bridge.exporter.bucket }}
+  EXPORTER_COMMS_STREAM_NAME: {{ .Values.straiker.bridge.exporter.commsStreamName }}
+  EXPORTER_SDK_EVENT_STREAM: {{ .Values.straiker.bridge.exporter.sdkEventStream }}
+  EXPORTER_TRACE_S3_PATH: {{ .Values.straiker.bridge.exporter.traceS3Path }}
+  EXPORTER_TRACE_SQS_URL: {{ .Values.straiker.bridge.exporter.traceSqsUrl }}
+  OTEL_RESOURCE_ATTRIBUTES: "service.name={{ .Values.straiker.bridge.honeycomb.serviceName }},deployment.environment={{ .Values.straiker.bridge.honeycomb.environment }},service.version={{ .Values.straiker.bridge.image.version }}"
+  # Add config.yaml file's contents to the config map
+  config.yaml: |
+    readonly:
+      enabled: {{ .Values.straiker.readonly.enabled | default false }}
+      configFile: /etc/straiker/config/readonly-config.yaml
+    app:
+      region: {{ .Values.straiker.bridge.app.region }}
+      deployMode: {{ .Values.straiker.bridge.app.deployMode }}
+      spanFilters:
+        - conditions:
+            - key: headers.User-Agent
+              value: ELB-HealthChecker
+              operator: contains
+    exporter:
+      interval: 5m
+      bufferSize: 10000
+      bucket: {{ .Values.straiker.bridge.exporter.bucket }}
+      commsStreamName: {{ .Values.straiker.bridge.exporter.commsStreamName }}
+    pathfinder:
+      url: {{ .Values.straiker.bridge.pathfinder.url }}
+      scopes: {{ .Values.straiker.bridge.pathfinder.scopes }}
+    policies:
+      url: {{ .Values.straiker.bridge.policies.url }}
+      scopes: {{ .Values.straiker.bridge.policies.scopes }}
+    compass:
+      url: {{ .Values.straiker.bridge.compass.url }}
+    vercelAPI:
+      service: {{ .Values.straiker.bridge.vercelAPI.service }}
+    cache:
+      expiryDuration: {{ .Values.straiker.bridge.cache.expiryDuration | default "5m" }}

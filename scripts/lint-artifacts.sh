@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-# Three checks, run together:
+# Four checks, run together:
 #  1. charts/image-tags.yaml (source of truth for Straiker-owned image tags)
 #     vs. the values.yaml files that actually declare them.
 #  2. Every local (non-remote) subchart's Chart.yaml version vs. its parent's
@@ -20,6 +20,7 @@ cd "${REPO_ROOT}"
 # targets, then re-runs all three checks to report the resulting state.
 # Check #3 has no `--fix` — it flags drift for images this script doesn't
 # own the source of truth for, which needs a human decision, not a rewrite.
+#  4. Every mirrored image has an ECR repo in terraform/aws/artifacts/locals.tf.
 
 if ! command -v helm >/dev/null 2>&1; then
   echo "ERROR: helm is required." >&2
@@ -420,6 +421,23 @@ if gaps or render_failures:
 PY
 }
 
+# Every image the mirror Job copies (imageMirror.images[].destRepository) needs an ECR repo in the customer's account, created by
+# terraform/aws/artifacts from locals.tf's image_names. A missing entry makes the Job fail at that image (NAME_UNKNOWN) after most of
+# the sync has run, so catch it here.
+check_ecr_repo_coverage() {
+  local locals_tf="$REPO_ROOT/terraform/aws/artifacts/locals.tf" missing=0 repo
+  [[ -f "$locals_tf" ]] || { echo "  skipped: $locals_tf not found"; return 0; }
+  while IFS= read -r repo; do
+    [[ -n "$repo" ]] || continue
+    if ! grep -Fq "\"${repo}\"," "$locals_tf"; then
+      echo "  - [NO ECR REPO] ${repo}: add it to image_names in terraform/aws/artifacts/locals.tf"
+      missing=1
+    fi
+  done < <(yq -r '.imageMirror.images[].destRepository' "$ARTIFACT_VALUES" | sort -u)
+  [[ "$missing" -eq 0 ]] && echo "  ok: every mirrored image has an ECR repo"
+  return "$missing"
+}
+
 FAILED=0
 
 if $FIX; then
@@ -438,5 +456,9 @@ echo
 
 echo "=== Rendered-image drift check (vs charts/straiker-artifact) ==="
 check_render_drift || FAILED=1
+echo
+
+echo "=== ECR repo coverage check (terraform/aws/artifacts) ==="
+check_ecr_repo_coverage || FAILED=1
 
 exit "$FAILED"
