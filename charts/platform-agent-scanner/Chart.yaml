@@ -1,7 +1,7 @@
 apiVersion: v2
 name: platform-agent-scanner
-version: "0.1.0"
-appVersion: "unreleased"
+version: "2026.12.0"
+appVersion: "onprem-v2026.12.0"
 description: Straiker Agent Runtime Scanner - Agent discovery and monitoring for multiple platforms
 home: https://app.straiker.ai
 
@@ -18,4 +18,4 @@ maintainers:
 sources:
   - https://github.com/straiker-ai/agent-runtime-scanner
 type: application
-# vendored from straiker-ai/pathfinder @ 13331c78 by scripts/sync-3p-charts.sh
+# vendored from straiker-ai/pathfinder @ fad6ecf5 by scripts/sync-3p-charts.sh

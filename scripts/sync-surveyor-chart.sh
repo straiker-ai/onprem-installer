@@ -38,7 +38,10 @@ git -C "${SV_REPO}" archive "${ref}" "${src}" | tar -x -C "${tmp}"
 mkdir -p "${dest}"
 find "${dest}" -mindepth 1 -maxdepth 1 ! -name values-onprem.yaml -exec rm -rf {} +
 cp -R "${tmp}/${src}/." "${dest}/"
-rm -rf "${dest}/tests" "${dest}"/values-*.yaml
+# Drop the per-environment values files (Straiker's account IDs, buckets, caches) but keep our hand-maintained values-onprem.yaml
+# (a plain values-*.yaml glob removed it too).
+rm -rf "${dest}/tests"
+find "${dest}" -maxdepth 1 -name 'values-*.yaml' ! -name values-onprem.yaml -delete
 sha="$(git -C "${SV_REPO}" rev-parse --short "${ref}")"
 
 python3 - "${dest}" "${app_version}" "${sha}" <<'PY'

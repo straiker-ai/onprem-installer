@@ -31,14 +31,48 @@ data:
   {{- end }}
   {{- with $c.oauth }}
   # Connection-establishment OAuth (non-secret). The HMAC state secret + Slack
-  # client secret come from the platform-secret
-  # (CONNECT_OAUTH_STATE_SECRET / CONNECT_OAUTH_SLACK_CLIENT_SECRET).
+  # client secrets come from the platform-secret
+  # (CONNECT_OAUTH_STATE_SECRET / CONNECT_OAUTH_SLACK_CLIENT_SECRET /
+  # CONNECT_OAUTH_TEAMS_CLIENT_SECRET).
   # Empty redirect base URL disables OAuth.
   CONNECT_OAUTH_REDIRECT_BASE_URL: {{ .redirectBaseURL | default "" | quote }}
   CONNECT_OAUTH_RETURN_URL: {{ .returnURL | default "" | quote }}
   {{- if .slackClientID }}
   CONNECT_OAUTH_SLACK_CLIENT_ID: {{ .slackClientID | quote }}
   {{- end }}
+  {{- if .teamsClientID }}
+  CONNECT_OAUTH_TEAMS_CLIENT_ID: {{ .teamsClientID | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with $c.teams }}
+  {{- if .appManifestID }}
+  # Teams app package identity used by the single-Team installation API.
+  CONNECT_TEAMS_APP_MANIFEST_ID: {{ .appManifestID | quote }}
+  {{- end }}
+  {{- if .botTenantID }}
+  # Home Entra tenant for an Azure Bot configured as SingleTenant.
+  CONNECT_TEAMS_BOT_TENANT_ID: {{ .botTenantID | quote }}
+  {{- end }}
+  {{- if .botServiceURL }}
+  # Regional Bot Framework service URL used when a resync reconstructs an
+  # installation's conversation reference (overwritten by the real installation
+  # activity when it arrives).
+  CONNECT_TEAMS_BOT_SERVICE_URL: {{ .botServiceURL | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with $c.bus }}
+  # Connect's bus: durable Teams deletion commands and the audit relay
+  # (audit_outbox -> platform.audit). Broker list and optional credentials are
+  # supplied by platform-secret as CONNECT_BUS_*.
+  CONNECT_BUS_TLS: {{ .tls | default false | quote }}
+  CONNECT_BUS_SASL_MECHANISM: {{ .sasl.mechanism | default "" | quote }}
+  CONNECT_BUS_SASL_REGION: {{ .sasl.region | default "" | quote }}
+  {{- end }}
+  {{- with $c.topics }}
+  CONNECT_TOPICS_DELETION: {{ .deletion | quote }}
+  CONNECT_TOPICS_CONSUMER_GROUP: {{ .consumerGroup | quote }}
+  CONNECT_TOPICS_PARTITIONS: {{ .partitions | int | quote }}
+  CONNECT_TOPICS_RETENTION_SECONDS: {{ .retentionSeconds | int | quote }}
   {{- end }}
   {{- with $c.email }}
   # SES email delivery (non-secret). connect owns the SES connector, the
