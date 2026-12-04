@@ -10730,6 +10730,9 @@ phase_alb_controller() {
   helm repo add --force-update "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}" >/dev/null
   helm repo update "${ALB_CONTROLLER_HELM_REPO_NAME}" >/dev/null
 
+  # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only nodes are
+  # the tainted system nodes (CriticalAddonsOnly): without this toleration the controller pods stay Pending until Helm's wait times
+  # out ("context deadline exceeded"). Same reason as the external-secrets phase.
   helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${ALB_CONTROLLER_HELM_REPO_NAME}/aws-load-balancer-controller" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
@@ -10737,6 +10740,10 @@ phase_alb_controller() {
     --set "clusterName=${cluster_name}" \
     --set "serviceAccount.create=true" \
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
+    --set-string "tolerations[0].key=CriticalAddonsOnly" \
+    --set-string "tolerations[0].operator=Equal" \
+    --set-string "tolerations[0].value=true" \
+    --set-string "tolerations[0].effect=NoSchedule" \
     --wait \
     --timeout "${HELM_TIMEOUT}"
   gateway_adopt_lb_controller || return 0 # blocked: it says why
