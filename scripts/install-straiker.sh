@@ -8117,8 +8117,11 @@ EOF
       "meta.helm.sh/release-namespace=${INFRA_NAMESPACE}" --overwrite >/dev/null
     kubectl label serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "app.kubernetes.io/managed-by=Helm" --overwrite >/dev/null
   fi
+  # HA: the workers (2 replicas) spread across the zones (the chart's default is off; verify-data-layer fails when replicas share a zone).
+  local -a as_ha=()
+  ha_enabled && as_ha=(--set "straiker.agentscanner.worker.topologySpread.enabled=true")
   log "Installing agent-scanner (${tag_as})..."
-  helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+  helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m ${as_ha[@]+"${as_ha[@]}"} \
     -f "${ch_as}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
     --set-string "straiker.agentscanner.image.registry=${reg}" --set-string "straiker.agentscanner.image.version=${tag_as}" \
     --set-string "straiker.agentscanner.existingSecret=agent-scanner-secrets-onprem" \
