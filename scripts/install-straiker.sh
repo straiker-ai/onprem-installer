@@ -5561,6 +5561,12 @@ saas_auth_provisioned() { saas_auth_on || [[ -n "$(get_metadata "foundation_nlb_
 
 # An ELB name is at most 32 characters and cannot start with "internal-".
 foundation_nlb_name() { local n="${CLUSTER_NAME}-foundation-nlb"; printf '%s' "${n:0:32}"; }
+# True when the AWS Load Balancer Controller is running (ours: phase alb-controller, or an existing one). A Service with
+# loadBalancerClass service.k8s.aws/nlb gets no address without it, and helm --wait would then time out on it.
+lb_controller_present() {
+  kubectl get deploy "${ALB_CONTROLLER_RELEASE}" -n "${ALB_CONTROLLER_NAMESPACE}" >/dev/null 2>&1 \
+    || kubectl get ingressclass alb >/dev/null 2>&1
+}
 
 remember_saas_auth() {
   # Back out: the next aws-data run removes the triggers from the pool (and the next platform-services run puts the gateway back on
@@ -5699,7 +5705,18 @@ phase_cognito_triggers() {
     log "NOTE: with the triggers, SSO users ($(get_metadata "sso_type"), $(get_metadata "sso_domains")) must be invited on the Users page before their first sign-in; pre-sign-up refuses unknown users (SaaS behaviour). The console no longer creates them on first sign-in."
   fi
 
-  # Foundation's internal NLB (installed by platform-services with --saas-auth; the load balancer controller provisions it).
+  # Foundation's internal NLB (added by platform-services when the load balancer controller was already running, otherwise here).
+  if ! kubectl get svc foundation-internal-nlb -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    if ! lb_controller_present; then
+      mark_phase_blocked "Foundation's internal NLB needs the AWS Load Balancer Controller, which is not installed: run phase alb-controller (after edge-infra), then re-run cognito-triggers."
+      return
+    fi
+    log "Adding foundation's internal NLB (the load balancer controller is running now)..."
+    helm upgrade foundation "${CHARTS_ROOT}/platform-foundation" --namespace "${INFRA_NAMESPACE}" --reuse-values --wait --timeout "${HELM_TIMEOUT}" \
+      --set "straiker.foundation.internalNlb.enabled=true" --set-string "straiker.foundation.internalNlb.name=$(foundation_nlb_name)" \
+      --set-string "straiker.foundation.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")" \
+      || { mark_phase_blocked "helm upgrade of foundation (internal NLB) failed: see above."; return; }
+  fi
   local nlb_host="" try
   log "Waiting for foundation's internal NLB (up to 10 minutes)..."
   for try in $(seq 1 60); do
@@ -8147,8 +8164,15 @@ phase_platform_services() {
         extra+=(--set-string "${key}.bus.saslRegion=${AWS_REGION}")
         if saas_auth_on; then
           # Internal NLB for the Cognito trigger Lambdas (they resolve users through foundation); its security group admits only them.
-          extra+=(--set "${key}.internalNlb.enabled=true" --set-string "${key}.internalNlb.name=$(foundation_nlb_name)"
-            --set-string "${key}.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")")
+          # It needs the AWS Load Balancer Controller, which phase alb-controller installs later: until then the Service has no address
+          # and this release's --wait would time out. Without the controller foundation is installed without the NLB, and phase
+          # cognito-triggers (after alb-controller) adds it.
+          if lb_controller_present; then
+            extra+=(--set "${key}.internalNlb.enabled=true" --set-string "${key}.internalNlb.name=$(foundation_nlb_name)"
+              --set-string "${key}.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")")
+          else
+            log "AWS Load Balancer Controller not installed yet: foundation's internal NLB is added by phase cognito-triggers."
+          fi
           # The first admin must exist in foundation's user directory: with the triggers, email/password sign-in is refused for anyone
           # who is not a platform user. Foundation ensures this operator at every start (ensure-only; the Users page owns the rest).
           if [[ -n "$(get_metadata "admin_email")" ]]; then
