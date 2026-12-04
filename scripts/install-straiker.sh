@@ -2526,6 +2526,31 @@ on_interrupt() {
   exit 130
 }
 
+# After a failed Helm command (typically `--wait` ending in "context deadline exceeded"): say which pods are not running and why.
+# Without this the operator sees only the timeout and has to run kubectl to find, for example, "untolerated taint(s)". Best effort:
+# never fails, and prints nothing when kubectl cannot reach the cluster or every pod is fine.
+report_stuck_pods() {
+  command -v kubectl >/dev/null 2>&1 || return 0
+  local not_ready ns pod status line msg shown=0
+  not_ready="$(kubectl --request-timeout=15s get pods -A --no-headers 2>/dev/null \
+    | awk '$4 != "Running" && $4 != "Completed" && $4 != "Succeeded" { print $1, $2, $4 }' | head -10 || true)"
+  [[ -n "${not_ready}" ]] || return 0
+  echo "       Pods that are not running (the failed Helm step was most likely waiting for these):" >&2
+  while read -r ns pod status; do
+    [[ -n "${pod}" ]] || continue
+    line="${ns}/${pod}: ${status}"
+    msg="$(kubectl --request-timeout=15s get events -n "${ns}" --field-selector "involvedObject.name=${pod}" \
+      -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | tail -1 || true)"
+    [[ -z "${msg}" ]] || line="${line} - ${msg}"
+    echo "         ${line}" >&2
+    if [[ "${msg}" == *"untolerated taint"* && ${shown} -eq 0 ]]; then
+      echo "         Every node has a taint this pod does not tolerate (the system nodes carry CriticalAddonsOnly): the chart needs a toleration." >&2
+      shown=1
+    fi
+  done <<<"${not_ready}"
+  return 0
+}
+
 # EXIT handler: a command that fails under `set -e` ends the installer with no message and leaves its phase "in_progress" (seen on
 # the first clean install: a ConfigMap read in platform-services). Name the failing command and function, and mark the phase
 # failed so state, --status and the wrapper show it. Phases that already recorded blocked/failed, interrupts and clean exits are
@@ -2539,6 +2564,7 @@ on_exit_report() {
   set_phase_status "${CURRENT_PHASE}" "failed" "${message}" 2>/dev/null || true
   set_install_status "failed" "${message}" 2>/dev/null || true
   echo "ERROR: ${message}" >&2
+  [[ "${cmd}" == *helm* ]] && report_stuck_pods
   echo "       Re-run the same command after fixing this; the phase starts again from its beginning." >&2
   return 0
 }
@@ -10730,6 +10756,9 @@ phase_alb_controller() {
   helm repo add --force-update "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}" >/dev/null
   helm repo update "${ALB_CONTROLLER_HELM_REPO_NAME}" >/dev/null
 
+  # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only nodes are
+  # the tainted system nodes (CriticalAddonsOnly): without this toleration the controller pods stay Pending until Helm's wait times
+  # out ("context deadline exceeded"). Same reason as the external-secrets phase.
   helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${ALB_CONTROLLER_HELM_REPO_NAME}/aws-load-balancer-controller" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
@@ -10737,6 +10766,10 @@ phase_alb_controller() {
     --set "clusterName=${cluster_name}" \
     --set "serviceAccount.create=true" \
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
+    --set-string "tolerations[0].key=CriticalAddonsOnly" \
+    --set-string "tolerations[0].operator=Equal" \
+    --set-string "tolerations[0].value=true" \
+    --set-string "tolerations[0].effect=NoSchedule" \
     --wait \
     --timeout "${HELM_TIMEOUT}"
   gateway_adopt_lb_controller || return 0 # blocked: it says why
