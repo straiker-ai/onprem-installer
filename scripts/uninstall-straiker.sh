@@ -1260,6 +1260,24 @@ phase_data_destroy() {
     log "Lifting deletion protection on Aurora cluster '${cl}'."
     aws rds modify-db-cluster --db-cluster-identifier "${cl}" --no-deletion-protection --apply-immediately --region "${AWS_REGION}" >/dev/null 2>&1 || true
   done
+  # The change leaves the cluster briefly not "available", and the destroy then fails ("can't create a snapshot because the cluster
+  # isn't in the available state"): wait for it.
+  for cl in $(aws rds describe-db-clusters --region "${AWS_REGION}" \
+      --query "DBClusters[?starts_with(DBClusterIdentifier, '${CLUSTER_NAME}-')].DBClusterIdentifier" --output text 2>/dev/null); do
+    aws rds wait db-cluster-available --db-cluster-identifier "${cl}" --region "${AWS_REGION}" >/dev/null 2>&1 || true
+  done
+  # DynamoDB tables and the Cognito user pool carry deletion protection under ha/max too.
+  local ddb pool
+  while IFS= read -r ddb; do
+    [[ -n "${ddb}" ]] || continue
+    log "Lifting deletion protection on DynamoDB table '${ddb}'."
+    aws dynamodb update-table --table-name "${ddb}" --no-deletion-protection-enabled --region "${AWS_REGION}" >/dev/null 2>&1 || true
+  done < <(state_resource_names "${DATA_DIR}" aws_dynamodb_table name)
+  while IFS= read -r pool; do
+    [[ -n "${pool}" ]] || continue
+    log "Lifting deletion protection on Cognito user pool '${pool}'."
+    aws cognito-idp update-user-pool --user-pool-id "${pool}" --deletion-protection INACTIVE --region "${AWS_REGION}" >/dev/null 2>&1 || true
+  done < <(state_resource_names "${DATA_DIR}" aws_cognito_user_pool id)
 
   tofu -chdir="${DATA_DIR}" destroy -auto-approve -input=false \
     -var="region=${AWS_REGION}" \
