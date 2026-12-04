@@ -1276,7 +1276,14 @@ phase_data_destroy() {
   while IFS= read -r pool; do
     [[ -n "${pool}" ]] || continue
     log "Lifting deletion protection on Cognito user pool '${pool}'."
-    aws cognito-idp update-user-pool --user-pool-id "${pool}" --deletion-protection INACTIVE --region "${AWS_REGION}" >/dev/null 2>&1 || true
+    # update-user-pool replaces every setting that is not passed: pass the auto-verified attributes back, or AWS refuses
+    # ("AttributesRequireVerificationBeforeUpdate must exist in AutoVerifiedAttributes").
+    local av
+    av="$(aws cognito-idp describe-user-pool --user-pool-id "${pool}" --region "${AWS_REGION}" --query 'UserPool.AutoVerifiedAttributes' --output text 2>/dev/null || true)"
+    [[ "${av}" != "None" ]] || av=""
+    # shellcheck disable=SC2086
+    aws cognito-idp update-user-pool --user-pool-id "${pool}" --deletion-protection INACTIVE ${av:+--auto-verified-attributes ${av}} --region "${AWS_REGION}" >/dev/null 2>&1 \
+      || log "WARNING: could not lift deletion protection on Cognito user pool '${pool}'; the destroy may stop on it (aws cognito-idp update-user-pool --user-pool-id ${pool} --deletion-protection INACTIVE --auto-verified-attributes email)."
   done < <(state_resource_names "${DATA_DIR}" aws_cognito_user_pool id)
 
   tofu -chdir="${DATA_DIR}" destroy -auto-approve -input=false \
