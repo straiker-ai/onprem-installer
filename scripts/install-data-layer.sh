@@ -34,6 +34,7 @@ EDGE_TYPE="xalb"
 EDGE_TYPE_EXPLICIT=false
 DNS_MODE=""
 PRIVATE_ZONE_ID=""
+BEDROCK_VPC_ENDPOINT=false
 CHECK_DNS=false
 DOMAIN=""
 CERT_ARN=""
@@ -112,6 +113,8 @@ Options:
                              by default; one that calls the console's own https name would fail with "certificate verify failed". The
                              frontend pod is given this CA on top of the public ones. CA certificates only (a private key is refused).
   --private-zone-id ID       with --dns-mode private: an existing private hosted zone in this account named like --domain
+  --bedrock-vpc-endpoint     for a network with no outbound internet: create the bedrock-runtime VPC endpoint (private DNS) in the
+                             cluster's VPC so Bedrock calls stay inside it (only with --edge-type alb/xalb or --dns-mode private)
   --check-dns                after a --dns-mode private install: print what is left for the owner of the DNS zone and test, from
                              a pod, that the console names resolve. Changes nothing. Needs --region and --cluster-name.
   --certificate-arn ARN      without --route53: your ACM certificate (this region) covering the console hosts; the
@@ -190,6 +193,7 @@ while [[ $# -gt 0 ]]; do
     --edge-type) EDGE_TYPE="${2:-}"; EDGE_TYPE_EXPLICIT=true; shift 2 ;;
     --dns-mode) DNS_MODE="${2:-}"; shift 2 ;;
     --private-zone-id) PRIVATE_ZONE_ID="${2:-}"; shift 2 ;;
+    --bedrock-vpc-endpoint) BEDROCK_VPC_ENDPOINT=true; shift ;;
     --check-dns) CHECK_DNS=true; shift ;;
     --domain) DOMAIN="${2:-}"; shift 2 ;;
     --route53) ROUTE53=true; shift ;;
@@ -554,6 +558,7 @@ fi
 [[ "${CREATE_ZONE}" == true ]] && run_args+=(--create-zone)
 [[ -n "${DNS_MODE}" ]] && run_args+=(--dns-mode "${DNS_MODE}")
 [[ -n "${PRIVATE_ZONE_ID}" ]] && run_args+=(--private-zone-id "${PRIVATE_ZONE_ID}")
+[[ "${BEDROCK_VPC_ENDPOINT}" == true ]] && run_args+=(--bedrock-vpc-endpoint)
 if [[ "${ROUTE53}" == true ]]; then
   [[ "${EDGE_TYPE}" == "xalb" ]] && run_args+=(--xalb-route53)
   [[ "${EDGE_TYPE}" == "alb" ]] && run_args+=(--alb-route53)
