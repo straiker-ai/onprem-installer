@@ -705,7 +705,9 @@ STRAIKER_CUSTOMER_KEY=""
 PRODUCTS_OPT=""
 
 declare -a VALUES_FILES=()
-declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "edge-infra" "cert-manager" "alb-controller" "external-dns" "cognito-triggers" "straiker-edge" "observability")
+# edge-infra and alb-controller run before the application charts: foundation's internal NLB (--saas-auth) and the bridge receiver's load
+# balancer are made by the AWS Load Balancer Controller, and the release's --wait would time out (or the phase block) without it.
+declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
 declare -a RUN_PHASES=()
 
 CURRENT_PHASE=""
