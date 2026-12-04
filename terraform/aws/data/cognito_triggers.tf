@@ -150,6 +150,13 @@ data "aws_iam_policy_document" "cognito_trigger" {
     resources = [aws_dynamodb_table.this[local.trg.dynamodb_table].arn, "${aws_dynamodb_table.this[local.trg.dynamodb_table].arn}/index/*"]
   }
 
+  # The table is encrypted with the stack's data key (dynamodb.tf): reading it needs kms:Decrypt, and sign-up also writes.
+  statement {
+    sid       = "DynamoDbKey"
+    actions   = each.key == "sign-up" ? ["kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"] : ["kms:Decrypt", "kms:DescribeKey"]
+    resources = [local.kms_key_arn]
+  }
+
   dynamic "statement" {
     for_each = each.key == "sign-up" ? [1] : []
     content {
