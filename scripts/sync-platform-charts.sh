@@ -3,7 +3,7 @@
 # release tag, so they publish through the same chart-releaser flow as every other
 # chart and customers never need access to the platform repo.
 #
-#   scripts/sync-platform-charts.sh v2026.11.3 [--platform-repo PATH] [svc ...]
+#   scripts/sync-platform-charts.sh onprem-v2026.12.0 [--platform-repo PATH] [svc ...]   (or an older plain vYYYY.M.D tag)
 #
 # Per chart: copies services/<svc>/deploy/helm/<svc> from the tag (git archive; the
 # platform working tree is not touched), drops values/ (Straiker's per-environment
@@ -25,19 +25,22 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLATFORM_REPO="${PLATFORM_REPO:-${HOME}/Desktop/Git_Repo/platform}"
 DEFAULT_SERVICES=(foundation registry databridge grid portico connect)
 
-tag=""; services=()
+tag=""; ref=""; services=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --platform-repo) PLATFORM_REPO="$2"; shift 2 ;;
     -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
-    v*) tag="$1"; shift ;;
+    # onprem-vX: the git tag that triggers the on-prem build. Its image tag drops the "onprem-" prefix (see platform's buildspec.yml),
+    # and so does the chart's appVersion. Use this, never a plain vX tag: a plain v<date> tag starts platform's SaaS pipeline (CD).
+    onprem-v*) ref="$1"; tag="${1#onprem-}"; shift ;;
+    v*) tag="$1"; ref="$1"; shift ;;
     *) services+=("$1"); shift ;;
   esac
 done
 [[ -n "${tag}" ]] || { echo "usage: $0 vYYYY.M.D[.N] [--platform-repo PATH] [svc ...]" >&2; exit 1; }
 [[ ${#services[@]} -gt 0 ]] || services=("${DEFAULT_SERVICES[@]}")
-git -C "${PLATFORM_REPO}" rev-parse --verify --quiet "refs/tags/${tag}^{commit}" >/dev/null \
-  || { echo "tag ${tag} not found in ${PLATFORM_REPO}" >&2; exit 1; }
+git -C "${PLATFORM_REPO}" rev-parse --verify --quiet "refs/tags/${ref}^{commit}" >/dev/null \
+  || { echo "tag ${ref} not found in ${PLATFORM_REPO}" >&2; exit 1; }
 
 chart_version="$(python3 - "${tag}" <<'PY'
 import re, sys
@@ -52,7 +55,7 @@ for svc in "${services[@]}"; do
   src="services/${svc}/deploy/helm/${svc}"
   dest="${REPO_ROOT}/charts/platform-${svc}"
   tmp="$(mktemp -d)"
-  git -C "${PLATFORM_REPO}" archive "${tag}" "${src}" | tar -x -C "${tmp}"
+  git -C "${PLATFORM_REPO}" archive "${ref}" "${src}" | tar -x -C "${tmp}"
   mkdir -p "${dest}"
   keep="${dest}/values-onprem.yaml"
   [[ -f "${keep}" ]] && cp "${keep}" "${tmp}/values-onprem.yaml.keep"
@@ -86,7 +89,7 @@ done
 # ClickHouse CDC target DDL for charts/straiker-ch-sync (see doc/clickhouse-ingestion-design.md).
 ddl_out="${REPO_ROOT}/charts/straiker-ch-sync/files/cdc_targets.sql"
 mkdir -p "$(dirname "${ddl_out}")"
-git -C "${PLATFORM_REPO}" show "${tag}:services/grid/deploy/harness/seed/cdc_snapshot.sql" | python3 -c '
+git -C "${PLATFORM_REPO}" show "${ref}:services/grid/deploy/harness/seed/cdc_snapshot.sql" | python3 -c '
 import re, sys
 src = sys.stdin.read()
 src = re.sub(r"(?m)--[^\n]*$", "", src)          # drop comments (none inside string literals in the CREATE TABLEs)
