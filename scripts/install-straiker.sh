@@ -8103,6 +8103,16 @@ EOF
   kubectl wait --for=condition=complete job/agent-scanner-migrate -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null 2>&1 \
     || { mark_phase_blocked "The agent-scanner database migration did not complete: kubectl logs job/agent-scanner-migrate -n ${INFRA_NAMESPACE}"; return 1; }
 
+  # The chart's river-migrate Job is a pre-install hook that runs as the chart's ServiceAccount, but the ServiceAccount is an ordinary
+  # release resource, created after the hooks: on a fresh install the Job's pod is forbidden ("serviceaccount not found") and the hook
+  # times out. Create it first, labelled for Helm to adopt (name pinned by values-onprem.yaml: serviceAccount.name).
+  local sa_as="straiker-3p-scanner-sa"
+  if ! kubectl get serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" >/dev/null || { mark_phase_blocked "Cannot create ServiceAccount ${sa_as}."; return 1; }
+    kubectl annotate serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "meta.helm.sh/release-name=agent-scanner" \
+      "meta.helm.sh/release-namespace=${INFRA_NAMESPACE}" --overwrite >/dev/null
+    kubectl label serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "app.kubernetes.io/managed-by=Helm" --overwrite >/dev/null
+  fi
   log "Installing agent-scanner (${tag_as})..."
   helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
     -f "${ch_as}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
