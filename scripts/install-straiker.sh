@@ -8062,16 +8062,18 @@ install_3p_services() {
   reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
 
   # Credentials as Secrets (the charts' own are skipped, see scripts/sync-3p-charts.sh). The gateway client is the --saas-auth S2S client
-  # (load_s2s_gateway_client); the M365 / PostHog values are empty on-prem.
+  # (load_s2s_gateway_client); PostHog is empty on-prem. The M365 app credentials are Straiker's own SaaS integration (not used on-prem),
+  # but both services refuse to start with them empty ("M365 client ID and secret are required"): an inert placeholder is set instead.
+  local PF_UNUSED_PLACEHOLDER="not-configured-onprem"
   load_s2s_gateway_client
   kubectl create secret generic agent-scanner-secrets-onprem -n "${INFRA_NAMESPACE}" \
     --from-literal=S6R_DATABASE_URL="${dsn}" --from-literal=S6R_SINK_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=S6R_SINK_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
-    --from-literal=S6R_M365_CLIENT_ID="" --from-literal=S6R_M365_CLIENT_SECRET="" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
+    --from-literal=S6R_M365_CLIENT_ID="${PF_UNUSED_PLACEHOLDER}" --from-literal=S6R_M365_CLIENT_SECRET="${PF_UNUSED_PLACEHOLDER}" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
     --from-literal=S6R_SINK_PLATFORM_S2S_TOKEN="${registry_key}" --from-literal=S6R_POSTHOG_API_KEY="" --from-literal=S6R_POSTHOG_PERSONAL_API_KEY="" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl create secret generic ingest-api-secrets-onprem -n "${INFRA_NAMESPACE}" \
     --from-literal=INGEST_DATABASE_URL="${dsn}" --from-literal=INGEST_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=INGEST_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
-    --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="" --from-literal=INGEST_M365_CLIENT_SECRET="" \
+    --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="${PF_UNUSED_PLACEHOLDER}" --from-literal=INGEST_M365_CLIENT_SECRET="${PF_UNUSED_PLACEHOLDER}" \
     --from-literal=INGEST_SENTRY_REGISTRY_S2S_KEY="${registry_key}" --from-literal=INGEST_POSTHOG_API_KEY="" \
     --from-literal=INGEST_POSTHOG_PERSONAL_API_KEY="" --from-literal=INGEST_OTLP_INTERNAL_TOKEN="" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
