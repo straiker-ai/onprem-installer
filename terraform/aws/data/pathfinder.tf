@@ -33,7 +33,8 @@ resource "aws_sqs_queue" "pathfinder" {
   fifo_queue                 = each.value.fifo ? true : null
   deduplication_scope        = each.value.fifo ? "messageGroup" : null
   fifo_throughput_limit      = each.value.fifo ? "perMessageGroupId" : null
-  max_message_size           = each.value.fifo ? 1048576 : 262144
+  # 262144 (256 KiB) is the most the pinned AWS provider (~> 5.0) accepts; SaaS uses 1 MiB on the FIFO ingest queue (newer provider).
+  max_message_size           = 262144
   visibility_timeout_seconds = 30
   message_retention_seconds  = var.pathfinder.queue_retention_seconds
   sqs_managed_sse_enabled    = true
