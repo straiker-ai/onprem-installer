@@ -5895,7 +5895,7 @@ except Exception: pass')
   if [[ -n "${gw_subnets}" && "${service_exposure}" != "none" ]]; then
     cur_subnets="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-subnets}' 2>/dev/null || true)"
     if ! kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || [[ -n "${cur_subnets}" ]]; then
-      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\,}")
+      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\\,}")
     fi
   fi
   # Private DNS mode: ExternalDNS writes api.<domain> into the private zone from this annotation.
