@@ -1,7 +1,7 @@
 apiVersion: v2
 name: platform-bridge
-version: "0.1.0"
-appVersion: "unreleased"
+version: "2026.12.0"
+appVersion: "onprem-v2026.12.0"
 description: Backend bridge for Hermes
 home: https://straiker.ai
 keywords:
@@ -18,4 +18,4 @@ sources:
   - https://github.com/straiker-ai/skywalker/tree/main/deploy/helm/bridge
 type: application
 icon: https://raw.githubusercontent.com/straiker-ai/skywalker/main/assets/logo.png
-# vendored from straiker-ai/skywalker @ 0454ce3 by scripts/sync-bridge-chart.sh
+# vendored from straiker-ai/skywalker @ 68d89d6 by scripts/sync-bridge-chart.sh

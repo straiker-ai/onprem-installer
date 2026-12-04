@@ -173,6 +173,14 @@ straiker:
     # the Genie spaces are re-read.
     databricks:
       sweepHours: 6
+    # Snowflake: each tenant's Discover, Ascend and Defend users' keys live with the integration; this is only how often the
+    # Cortex Agents and MCP servers are re-read.
+    snowflake:
+      sweepHours: 6
+    # Defender for Endpoint: each tenant's Entra app lives with its integration; this is only how often machines are re-read.
+    # Each pass runs advanced hunting queries against the customer's own per-tenant quota, so it stays infrequent.
+    defender:
+      sweepHours: 6
     scan:
       # The address is the same in every cluster —
       # http://prism.surveyor.svc.cluster.local:8080, an in-cluster ClusterIP in the
@@ -198,6 +206,21 @@ straiker:
       # opposite zero-sense to maxInFlight: 0 here means NO per-tenant limit, which is
       # safe because the fleet cap above is still the backstop.
       maxPerTenantInFlight: 5
+      # Server-side queue for uploaded (push) scans. Off: a push reserves an engine slot
+      # inline and is refused at maxPerTenantInFlight. On: it waits in the staging bucket
+      # (s6r-<env>-scan-uploads) and is released as capacity frees. Needs the bucket and
+      # platform-sa's grant (infra create_scan_uploads_bucket) first.
+      # To turn it OFF once it has been on, set drainOnly: true and keep enabled, bucket
+      # and region: new pushes go back to the inline path while queued runs still drain.
+      # Flip enabled to false only once nothing is queued; queued runs are then failed
+      # unrun, and agents that recorded them as sent do not resend.
+      uploadQueue:
+        enabled: false
+        drainOnly: false
+        bucket: ""
+        region: ""
+        maxQueuedPerTenant: 10000
+        stagedTtlHours: 168
 
     # Outbound event bus (Kafka API): the registry PUBLISHES each agent's
     # agent_config document (control overrides + kill switch) to the compacted
@@ -220,6 +243,10 @@ straiker:
       # straiker_id:agent_id; tombstone when the agent has no config). Infra
       # provisions it with cleanup.policy=compact.
       agentConfig: "platform.agent_config"
+      # Controls enforcement (contracts/policy-topics). Empty disables each; set the
+      # name once infra has created the topic (compacted, 6 partitions).
+      policyRules: ""
+      policyDirectives: ""
 
     # Shared platform Kubernetes Secret (one per env, synced by ESO from the env's
     # {env}/platform Secrets Manager blob) consumed via envFrom; keys are namespaced
@@ -285,6 +312,26 @@ straiker:
       only: []
       force: false
 
+    # One-off `registry backfill-bedrock-account` run (docs/BEDROCK_ACCOUNT_BACKFILL.md): records
+    # aws_account on Bedrock access-key integrations onboarded before it was recorded for keys.
+    # Off by default. Turn it on for one deploy, read the Job's log, turn it off again. While it
+    # is on, a deploy that changes any registry value runs it again, as a new Job.
+    bedrockAccountBackfill:
+      enabled: false
+      # false runs it as Job <name>-bedrock-account-backfill-dry-run-<hash>, which reads the
+      # rows and asks AWS but writes nothing. true writes, as <name>-bedrock-account-backfill-<hash>.
+      apply: false
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 604800
+      resources:
+        limits:
+          cpu: 500m
+          memory: 256Mi
+        requests:
+          cpu: 50m
+          memory: 64Mi
+
     # Assume-role CloudFormation URLs for Bedrock and log-ingest setup.
     # The assumer role ARN is the same deployment value agent-scanner uses.
     # Empty ARN leaves the routes up; handlers return 503.
@@ -292,6 +339,14 @@ straiker:
       assumerRoleArn: ""
       bedrockIamRoleTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-iam.yaml"
       bedrockIamUserTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-iam-user.yaml"
+      bedrockAscendRoleTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-ascend.yaml"
+      bedrockDefendRoleTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-defend.yaml"
+      # Private bucket straiker-integrations releases copy their templates to (infra
+      # s3_integration_templates.tf). Set, setup links name a presigned
+      # cft/<templatesRelease>/ URL from it instead of the template URLs above.
+      templatesBucket: ""
+      templatesRegion: ""
+      templatesRelease: ""
       logIngestTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-log-ingest-s3-reader.yaml"
 
     # Customer-managed KMS keys for grid-artifacts transcripts (/settings/encryption).

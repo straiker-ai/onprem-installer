@@ -7,6 +7,6 @@ description: >
   checksum-annotation restart trigger now covers both, cross-release
   workarounds no longer needed) and deploy/roll back together.
 type: application
-version: "0.1.0"
-appVersion: "unreleased"
-# vendored from straiker-ai/surveyor @ 76e40ff by scripts/sync-surveyor-chart.sh
+version: "2026.12.0"
+appVersion: "onprem-v2026.12.0"
+# vendored from straiker-ai/surveyor @ 2c899ab by scripts/sync-surveyor-chart.sh

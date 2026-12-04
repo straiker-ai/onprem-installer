@@ -1,7 +1,7 @@
 apiVersion: v2
 name: platform-ingest-api
-version: "0.1.0"
-appVersion: "unreleased"
+version: "2026.12.0"
+appVersion: "onprem-v2026.12.0"
 description: Straiker third-party ingest API - Webhook receiver and event aggregation service
 home: https://straiker.ai
 
@@ -16,4 +16,4 @@ maintainers:
   - email: info@straiker.ai
     name: Straiker AI Security
 type: application
-# vendored from straiker-ai/pathfinder @ 13331c78 by scripts/sync-3p-charts.sh
+# vendored from straiker-ai/pathfinder @ fad6ecf5 by scripts/sync-3p-charts.sh
