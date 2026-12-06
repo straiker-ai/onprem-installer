@@ -4089,6 +4089,7 @@ phase_aws_data() {
       "service_account": "straiker-frontend",
       "cognito_admin": true,
       "ses_send": true,
+      "artifacts_read": true,
       "saas_frontend_data": true
     },'
 
@@ -4365,6 +4366,7 @@ EOF
   for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
     set_metadata "saas_${cf}" "$(printf '%s' "${saas_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("'"${cf}"'",""))' 2>/dev/null || true)"
   done
+  set_metadata "artifacts_bucket" "$(tofu -chdir="${DATA_DIR}" output -raw artifacts_bucket 2>/dev/null || true)"
   if [[ "${pathfinder_on}" == "true" ]]; then
     # Queue URLs, stream names and bucket names for the pathfinder charts (read back with get_metadata "pathfinder_<name>").
     local pf_json pf_key
@@ -5833,6 +5835,20 @@ import json,sys
 k,now=sys.argv[1:3]
 print(json.dumps({"pk":{"S":"CUS#1"},"sk":{"S":"ENV#1"},"straikerId":{"N":"1"},"environmentId":{"N":"1"},"name":{"S":"Default environment"},
   "insertionMode":{"S":"API"},"apiKey":{"S":k},"isSample":{"BOOL":False},"agentType":{"S":""},"tags":{"M":{}},"_ct":{"S":now},"_md":{"S":now}}))' "${env_key}" "${now}")"
+}
+
+# Hook packages for the console's coding-agent connector pages: vendored from SaaS (artifacts/), rewritten to this install's
+# gateway host and published into the artifacts bucket the frontend reads (AWS_ARTIFACTS_BUCKET). Idempotent.
+sync_console_artifacts() {
+  local bucket host
+  bucket="$(get_metadata "artifacts_bucket")"
+  host="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+  if [[ -z "${bucket}" || -z "${host}" ]]; then
+    log "WARNING: console download artifacts not published: $([[ -z "${bucket}" ]] && echo "artifacts bucket" || echo "gateway domain") unknown (run phase aws-data and set the gateway domain). The connector pages show no downloads until then."
+    return 0
+  fi
+  python3 "${SCRIPT_DIR}/sync-console-artifacts.py" "${REPO_ROOT}/artifacts" "${bucket}" "${AWS_REGION}" "${host}" \
+    || { log "WARNING: publishing the console download artifacts to ${bucket} failed; the connector pages show no downloads until it succeeds."; return 0; }
 }
 
 # The first admin, the customer, the pipeline's default environment/application (48/48, the ids every SaaS region uses: pathfinder
@@ -9012,7 +9028,9 @@ phase_straiker_core() {
       --set-string "straiker-frontend.frontend.saasBackends.dynamodbTable=$(get_metadata "saas_dynamodb_table_name")"
       --set-string "straiker-frontend.frontend.saasBackends.dynamodbGuardrailsTable=$(get_metadata "saas_dynamodb_guardrails_table_name")"
       --set-string "straiker-frontend.frontend.saasBackends.auditLogsStream=$(get_metadata "saas_audit_logs_stream")"
+      --set-string "straiker-frontend.frontend.saasBackends.artifactsBucket=$(get_metadata "artifacts_bucket")"
     )
+    sync_console_artifacts
     local cg_secret cg_email
     cg_secret="$(get_metadata "cognito_secret_name")"
     if [[ -n "${cg_secret}" ]]; then

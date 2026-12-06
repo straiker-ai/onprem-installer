@@ -627,6 +627,7 @@ variable "pod_identities" {
       secret_prefixes_read   Secrets Manager name prefixes this role may read (get/describe)
       dynamodb_query         keys of dynamodb_tables whose apiKey-index this role may query
       saas_frontend_data     read/write the SaaS environment + guardrail tables (and their indexes) and put audit records
+      artifacts_read         read the console download artifacts bucket (coding-agent hook packages and manifests)
       surveyor_data          read/write the surveyor blob bucket (var.surveyor)
       pathfinder_data        use the pathfinder queues, streams and buckets (var.pathfinder) and invoke Bedrock models (as SaaS's pathfinder role)
       bridge_data            Skywalker Bridge: put assembled traces under trace-pathfinder/sdk/ in the skywalker bucket and send to the pathfinder queue (needs var.pathfinder)
@@ -650,6 +651,7 @@ variable "pod_identities" {
     secret_prefixes_read = optional(list(string), [])
     dynamodb_query       = optional(list(string), [])
     saas_frontend_data   = optional(bool, false)
+    artifacts_read       = optional(bool, false)
     pathfinder_data      = optional(bool, false)
     surveyor_data        = optional(bool, false)
     bridge_data          = optional(bool, false)

@@ -131,6 +131,10 @@ spec:
             - name: AUDIT_LOGS_STREAM
               value: {{ .auditLogsStream | quote }}
             {{- end }}
+            {{- if .artifactsBucket }}
+            - name: AWS_ARTIFACTS_BUCKET
+              value: {{ .artifactsBucket | quote }}
+            {{- end }}
             {{- if .region }}
             - name: AWS_REGION
               value: {{ .region | quote }}

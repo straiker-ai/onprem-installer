@@ -164,6 +164,11 @@ output "saas_frontend" {
   }
 }
 
+output "artifacts_bucket" {
+  description = "Console download artifacts bucket (frontend AWS_ARTIFACTS_BUCKET); the installer uploads coding_agents/ packages into it."
+  value       = aws_s3_bucket.artifacts.id
+}
+
 output "surveyor" {
   description = "Surveyor backend (null when var.surveyor is null): the blob bucket name and its s3:// URL (prism's blob.url)."
   value = local.surveyor ? {
