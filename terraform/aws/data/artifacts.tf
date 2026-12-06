@@ -3,8 +3,14 @@
 # bucket with this module's conventions (name "<cluster>-<account>-artifacts", SSE-KMS, TLS only). The installer uploads
 # the vendored packages (artifacts/coding_agents) after apply. Read access: pod_identities.<key>.artifacts_read.
 
+locals {
+  # Built from the name (not the resource) so policies that grant it are known at plan time.
+  artifacts_bucket_name = "${local.name}-${data.aws_caller_identity.current.account_id}-artifacts"
+  artifacts_bucket_arn  = "arn:aws:s3:::${local.artifacts_bucket_name}"
+}
+
 resource "aws_s3_bucket" "artifacts" {
-  bucket = "${local.name}-${data.aws_caller_identity.current.account_id}-artifacts"
+  bucket = local.artifacts_bucket_name
 
   tags = merge(local.common_tags, { Name = "${local.name}-artifacts" })
 }
