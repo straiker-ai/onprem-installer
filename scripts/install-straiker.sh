@@ -246,7 +246,7 @@ CONNECT_OAUTH_USE_EXISTING_SECRET="${CONNECT_OAUTH_USE_EXISTING_SECRET:-false}"
 # Set by remember_connect_oauth_settings when this run changed connect's OAuth settings (its pods must restart to read them).
 CONNECT_OAUTH_CHANGED=false
 # Aurora roles whose passwords live in Secrets Manager "<cluster>/db/passwords" (charts/straiker-data databases + readers).
-DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris bifrost grid_cdc"
+DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris bifrost grid_cdc policy_consumer"
 # The roles to create: surveyor adds its "prism" database (see surveyor_on, defined with the other state helpers).
 db_password_roles() {
   local roles="${DB_PASSWORD_ROLES}"
@@ -1616,7 +1616,8 @@ Installer phases:
   8c) platform-services   - (AWS data tier) install the vendored platform charts
                              (charts/platform-<svc>, overlay values-onprem.yaml) from the ECR mirror:
                              PLATFORM_SERVICES, default "foundation databridge portico api-gateway", plus registry and
-                             grid with --data-layer (they need ClickHouse), plus connect. connect's email delivery uses
+                             grid with --data-layer (they need ClickHouse), plus connect and policy-consumer (controls enforcement;
+                             creates the policy.turns topic and alerts through connect). connect's email delivery uses
                              SES: on by default, off with --dns-mode private (no SES grant, no From address).
   8d) ingest              - (AWS data tier) install chart 'straiker-ingest': Redpanda Connect
                              streams s6r.events / s6r.findings / platform.audit -> ClickHouse grid.* landing
@@ -8415,6 +8416,9 @@ phase_platform_services() {
     [[ -d "${chart}" ]] || { mark_phase_blocked "Unknown platform service '${svc}' (no ${chart})."; return; }
     tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
     key="straiker.${svc}"
+    # Chart values keys have no dash; the Deployment is named "<release>", not "<release>-deployment".
+    local dep_name="${svc}-deployment"
+    if [[ "${svc}" == "policy-consumer" ]]; then key="straiker.policyconsumer"; dep_name="${svc}"; fi
     local -a extra=()
     case "${svc}" in
       foundation)
@@ -8469,6 +8473,13 @@ phase_platform_services() {
         elif [[ -n "$(get_metadata "ses_existing_arn")" ]]; then
           extra+=(--set-string "${key}.email.defaultFrom=$(get_metadata "ses_from")" --set-string "${key}.email.region=$(get_metadata "ses_existing_arn" | cut -d: -f4)")
         fi
+        ;;
+      policy-consumer)
+        # Controls enforcement: calls registry (actions:execute, enrichment:lookup) and connect notify-api (notify:send); the
+        # Deployment is not restarted by helm on secret changes, so the chart is the only writer of its settings.
+        extra+=(--set-string "${key}.bus.sasl.region=${AWS_REGION}"
+          --set-string "${key}.registryURL=http://registry.${INFRA_NAMESPACE}.svc.cluster.local:80"
+          --set-string "${key}.notifyURL=http://connect-notify.${INFRA_NAMESPACE}.svc.cluster.local:80")
         ;;
       portico) extra+=(--set-string "${key}.internalApi.url=http://straiker-frontend-service.${INFRA_NAMESPACE}.svc.cluster.local") ;;
       pathfinder)
@@ -8557,10 +8568,10 @@ phase_platform_services() {
       --set "${key}.observability.otel.requireSecret=false" \
       ${extra[@]+"${extra[@]}"}
     cfg_after="$(kubectl get configmap "${svc}-config" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data}' 2>/dev/null | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12 || true)"
-    if [[ -n "${cfg_before}" && "${cfg_before}" != "${cfg_after}" ]] && kubectl get deploy "${svc}-deployment" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    if [[ -n "${cfg_before}" && "${cfg_before}" != "${cfg_after}" ]] && kubectl get deploy "${dep_name}" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
       log "Configuration of '${svc}' changed: restarting it."
-      kubectl rollout restart "deploy/${svc}-deployment" -n "${INFRA_NAMESPACE}" >/dev/null
-      kubectl rollout status "deploy/${svc}-deployment" -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null \
+      kubectl rollout restart "deploy/${dep_name}" -n "${INFRA_NAMESPACE}" >/dev/null
+      kubectl rollout status "deploy/${dep_name}" -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null \
         || { mark_phase_blocked "'${svc}' did not become ready after its configuration changed."; return; }
     fi
   done
@@ -13435,10 +13446,11 @@ main() {
   if [[ "${CLOUD_PROVIDER}" == "aws" ]]; then DATA_LAYER=true; else DATA_LAYER=false; fi
   # The data tier provisions ClickHouse and Aurora, which registry and grid need (grid's migration creates the
   # tables ingest writes to), so they join the default set. connect is always deployed too (connections and notifications);
-  # its email delivery (SES) is the only part that depends on --dns-mode (see connect_ses_enabled). An explicit
+  # its email delivery (SES) is the only part that depends on --dns-mode (see connect_ses_enabled). policy-consumer (controls
+  # enforcement: it creates the policy.turns topic Argus writes, runs enforcement rules, alerts through connect) follows. An explicit
   # PLATFORM_SERVICES always wins.
   if [[ "${DATA_LAYER}" == "true" && "${PLATFORM_SERVICES_EXPLICIT}" != true ]]; then
-    PLATFORM_SERVICES="foundation registry databridge portico grid api-gateway connect"
+    PLATFORM_SERVICES="foundation registry databridge portico grid api-gateway connect policy-consumer"
   fi
   if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
     resolve_gcp_region
