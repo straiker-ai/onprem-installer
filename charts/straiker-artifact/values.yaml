@@ -179,10 +179,10 @@ imageMirror:
       tag: v2026.12.0
       destRepository: straiker/connect-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/policy-consumer
-      tag: v2026.12.0
+      tag: v2026.12.2
       destRepository: straiker/policy-consumer
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/policy-consumer-migrations
-      tag: v2026.12.0
+      tag: v2026.12.2
       destRepository: straiker/policy-consumer-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/clickhouse/clickhouse-server
       tag: "25.8"
