@@ -10454,9 +10454,10 @@ phase_straiker_argus_v3() {
   )
   # HA: the transcript compactor runs 2 (a consumer group: the topic's partitions are shared between the pods).
   production_sizing && cmd+=(--set "argus.compactor.replicaCount=2")
-  # MSK (IAM): every producer/consumer block gets the same brokers and region.
+  # MSK (IAM): every producer/consumer block gets the same brokers and region. `directives` carries the policy
+  # changes to the detectors: without it the guardrails never see their policy and stay silent.
   local block
-  for block in agentConfig grid transcript metricsStream compactor; do
+  for block in agentConfig directives grid transcript metricsStream compactor; do
     cmd+=(--set-string "argus.${block}.bootstrapServers=${brokers}" --set-string "argus.${block}.region=${AWS_REGION}")
   done
   # Model endpoints: only for the servers this install deploys. An unset endpoint leaves its controls "unavailable".
