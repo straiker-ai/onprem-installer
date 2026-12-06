@@ -5861,6 +5861,14 @@ items=[
 for i in items:
   i.update(ts)
   print(json.dumps(i))' "${admin_email}" "${customer_name}")
+  # put_console_item ignores "already exists"; anything else (access denied, wrong table) would only show later as "cannot sign in".
+  local user_key
+  user_key="$(python3 -c 'import json,sys; print(json.dumps({"pk":{"S":"USER#"+sys.argv[1].lower().strip()},"sk":{"S":"user"}}))' "${admin_email}")"
+  if ! aws dynamodb get-item --table-name "${table}" --region "${AWS_REGION}" --key "${user_key}" --query 'Item.pk.S' --output text 2>/dev/null | grep -q '^USER#' \
+    || ! aws dynamodb get-item --table-name "${table}" --region "${AWS_REGION}" --key '{"pk":{"S":"CUS#1"},"sk":{"S":"ENV#1"}}' --query 'Item.apiKey.S' --output text 2>/dev/null | grep -qv '^None$'; then
+    mark_phase_blocked "Could not write the console records to DynamoDB table ${table} (first admin or environment 1 missing after the seed): check this role's dynamodb:PutItem/GetItem on the table."
+    return 1
+  fi
   log "Console records are in DynamoDB table ${table} (customer, first admin ${admin_email}, environments 1 and 48, application 48)."
 }
 
@@ -8849,6 +8857,21 @@ phase_straiker_core() {
 
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
+
+  # The console is the SaaS build: its records are in DynamoDB (aws-data) and its sign-in is Cognito with the SaaS triggers
+  # (phase cognito-triggers adds the role and straikerId claims the console requires). Without them no one can sign in.
+  if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
+    mark_phase_blocked "The console needs AWS (DynamoDB and Cognito); this installer cannot run it on GKE."
+    return
+  fi
+  if [[ "${DATA_LAYER}" != "true" ]]; then
+    mark_phase_blocked "The console needs the AWS data layer (DynamoDB tables, Cognito): run with --data-layer (scripts/install-data-layer.sh)."
+    return
+  fi
+  if ! saas_auth_on; then
+    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>)."
+    return
+  fi
 
   helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
   helm repo update "${HELM_REPO_NAME}" >/dev/null
