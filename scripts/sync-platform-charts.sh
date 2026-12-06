@@ -23,7 +23,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLATFORM_REPO="${PLATFORM_REPO:-${HOME}/Desktop/Git_Repo/platform}"
-DEFAULT_SERVICES=(foundation registry databridge grid portico connect)
+DEFAULT_SERVICES=(foundation registry databridge grid portico connect policy-consumer)
 
 tag=""; ref=""; services=()
 while [[ $# -gt 0 ]]; do

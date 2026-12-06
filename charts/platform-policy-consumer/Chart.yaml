@@ -1,0 +1,19 @@
+apiVersion: v2
+name: platform-policy-consumer
+version: "2026.12.0"
+appVersion: "v2026.12.0"
+description: Straiker Platform policy-consumer - controls enforcement (evaluates enforcement rules on every scored turn and runs their actions through the owning services)
+home: https://straiker.ai
+keywords:
+  - straiker
+  - platform
+  - controls
+  - enforcement
+maintainers:
+  - email: info@straiker.ai
+    name: Straiker AI Security
+    url: https://straiker.ai
+sources:
+  - https://github.com/straiker-ai/platform/tree/main/services/policy-consumer/deploy/helm/policy-consumer
+type: application
+kubeVersion: '>= 1.29.0-0'
