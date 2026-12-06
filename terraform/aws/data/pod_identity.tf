@@ -107,7 +107,7 @@ data "aws_iam_policy_document" "pod" {
   }
 
   dynamic "statement" {
-    for_each = each.value.saas_frontend_data && local.saas_frontend ? [1] : []
+    for_each = each.value.saas_frontend_data ? [1] : []
     content {
       sid = "SaasFrontendDynamo"
       actions = [
@@ -116,18 +116,18 @@ data "aws_iam_policy_document" "pod" {
         "dynamodb:TransactGetItems", "dynamodb:TransactWriteItems",
       ]
       resources = [
-        aws_dynamodb_table.saas_environment[0].arn, "${aws_dynamodb_table.saas_environment[0].arn}/index/*",
-        aws_dynamodb_table.saas_guardrail[0].arn, "${aws_dynamodb_table.saas_guardrail[0].arn}/index/*",
+        aws_dynamodb_table.this["environment"].arn, "${aws_dynamodb_table.this["environment"].arn}/index/*",
+        aws_dynamodb_table.saas_guardrail.arn, "${aws_dynamodb_table.saas_guardrail.arn}/index/*",
       ]
     }
   }
 
   dynamic "statement" {
-    for_each = each.value.saas_frontend_data && local.saas_frontend ? [1] : []
+    for_each = each.value.saas_frontend_data ? [1] : []
     content {
       sid       = "SaasFrontendAudit"
       actions   = ["kinesis:PutRecord", "kinesis:PutRecords", "kinesis:DescribeStreamSummary"]
-      resources = [aws_kinesis_stream.saas_audit[0].arn]
+      resources = [aws_kinesis_stream.saas_audit.arn]
     }
   }
 

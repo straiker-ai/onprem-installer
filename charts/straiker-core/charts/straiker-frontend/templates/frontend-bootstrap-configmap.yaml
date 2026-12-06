@@ -26,13 +26,8 @@ data:
     --   psql -v admin_email="..." -v customer_name="..." -f bootstrap.sql
     --
     -- OIDC (the bundled Dex IdP, or a customer's own IdP) is the only on-prem
-    -- login path — this just pre-provisions the admin's email + role so their
-    -- first OIDC login (whichever IdP returns a matching email) logs in as
-    -- admin rather than being JIT-provisioned as a viewer. The actual credential
-    -- (Dex's password DB, or the customer's IdP) lives outside this DB.
+    -- login path.
     --
-    -- If no admin email is provided, bootstrap falls back to admin@example.com so
-    -- the default self-hosted tenant always gets a seeded admin account.
 
     INSERT INTO customers (name, disable_password_login)
     SELECT COALESCE(NULLIF(:'customer_name', ''), 'My Company'), COALESCE(NULLIF(:'disable_password_login', ''), 'false')::boolean
@@ -42,33 +37,6 @@ data:
     UPDATE customers SET disable_password_login = NULLIF(:'disable_password_login', '')::boolean
     WHERE NULLIF(:'disable_password_login', '') IS NOT NULL;
 
-    INSERT INTO onprem_users (email, straiker_id, role)
-    SELECT
-    	COALESCE(NULLIF(:'admin_email', ''), 'admin@example.com'),
-    	id,
-    	'admin'
-    FROM customers
-    LIMIT 1
-    ON CONFLICT (email) DO UPDATE SET
-    	straiker_id = EXCLUDED.straiker_id,
-    	role = EXCLUDED.role;
-
-    -- Installer addition (not in the frontend repo's bootstrap.sql): the default application and environment of the detection
-    -- pipeline. Pathfinder stamps traces that arrive without app context with argus.defaultApp (application 48 / environment 48 of
-    -- tenant 1, the ids every SaaS region uses) and looks them up through the console's internal API, so they must exist here.
-    -- Idempotent; explicit ids, then the identity sequences move past them so apps created in the console never collide.
-    INSERT INTO onprem_argus_environments (environment_id, straiker_id, name, insertion_mode, is_sample, agent_type)
-    SELECT 48, c.id, 'Default environment', 'API', false, ''
-    FROM customers c WHERE c.id = 1
-    ON CONFLICT (environment_id) DO NOTHING;
-
-    INSERT INTO onprem_argus_applications (application_id, straiker_id, environment_id, name, description, is_monitored, is_sample, is_killed)
-    SELECT 48, c.id, 48, 'Default application', 'Default for traces without an application', true, false, false
-    FROM customers c WHERE c.id = 1
-    ON CONFLICT (application_id) DO NOTHING;
-
-    SELECT setval(pg_get_serial_sequence('onprem_argus_environments', 'environment_id'),
-    	GREATEST((SELECT MAX(environment_id) FROM onprem_argus_environments), 48));
-    SELECT setval(pg_get_serial_sequence('onprem_argus_applications', 'application_id'),
-    	GREATEST((SELECT MAX(application_id) FROM onprem_argus_applications), 48));
+    -- The first admin, the environments, the application and the id counters are DynamoDB records (the console is the SaaS
+    -- build): the installer seeds them (seed_console_dynamodb). Only the customer row lives in Postgres.
 {{- end }}

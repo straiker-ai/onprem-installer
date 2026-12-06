@@ -278,7 +278,7 @@ frontend:
     name: straiker-frontend
 
   # AWS backends of the SaaS frontend (DynamoDB tables, Kinesis audit stream), created by the installer's aws-data
-  # phase with --saas-frontend. Empty names are omitted. Credentials come from the pod's Pod Identity role.
+  # phase. Empty names are omitted. Credentials come from the pod's Pod Identity role.
   saasBackends:
     region: ""
     dynamodbTable: ""
