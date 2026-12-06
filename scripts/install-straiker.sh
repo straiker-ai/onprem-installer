@@ -238,6 +238,16 @@ SES_ROUTE53_ZONE_ID="${SES_ROUTE53_ZONE_ID:-}"
 SES_IDENTITY_ARN="${SES_IDENTITY_ARN:-}"
 SES_FROM="${SES_FROM:-}"
 SES_CONFIGURATION_SET="${SES_CONFIGURATION_SET:-}"
+# Optional Slack/Teams OAuth for connect (all three are optional; OAuth is on only when the redirect URL and the state secret
+# are both set). The secret is read from a file and stored in Secrets Manager "<cluster>/platform/connect-oauth", or the customer
+# creates that entry themselves (--connect-oauth-use-existing-secret). The URLs default from the domain when the secret is given.
+CONNECT_OAUTH_REDIRECT_URL="${CONNECT_OAUTH_REDIRECT_URL:-}"
+CONNECT_OAUTH_RETURN_URL="${CONNECT_OAUTH_RETURN_URL:-}"
+CONNECT_OAUTH_STATE_SECRET_FILE="${CONNECT_OAUTH_STATE_SECRET_FILE:-}"
+# Alternative to the file: the customer already created the Secrets Manager entry (<cluster>/platform/connect-oauth) themselves.
+CONNECT_OAUTH_USE_EXISTING_SECRET="${CONNECT_OAUTH_USE_EXISTING_SECRET:-false}"
+# Set by remember_connect_oauth_settings when this run changed connect's OAuth settings (its pods must restart to read them).
+CONNECT_OAUTH_CHANGED=false
 # Aurora roles whose passwords live in Secrets Manager "<cluster>/db/passwords" (charts/straiker-data databases + readers).
 DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris bifrost grid_cdc"
 # The roles to create: surveyor adds its "prism" database (see surveyor_on, defined with the other state helpers).
@@ -1053,7 +1063,8 @@ Options:
   --skip-sso-preflight             Skip the reachability / certificate checks of the SAML metadata or OIDC issuer
                                    (use when this machine cannot reach a provider that AWS can).
   --ses-domain <domain>            With --data-layer: sending domain in Amazon SES. Cognito invitations / password
-                                   resets come from no-reply@<domain>, connect from notifications@<domain>. DNS
+                                   resets come from no-reply@<domain>, connect from notifications@<domain> (not with
+                                   --dns-mode private: connect sends no email there). DNS
                                    records are created in a Route53 zone of this account (found automatically,
                                    or created for the domain: delegate its NS records from the parent zone).
                                    New SES accounts are in the sandbox until AWS grants production access.
@@ -1064,6 +1075,23 @@ Options:
                                    this account's Cognito and connect to use it.
   --ses-from <address>             The From address on that identity (Cognito mail; connect uses it too).
   --ses-configuration-set <name>   Optional SES configuration set (this account and region) for Cognito's mail.
+  --connect-oauth-redirect-url <url>
+                                   Optional. Slack/Teams OAuth for connect: the public https base URL the provider sends the
+                                   browser back to (for example https://api.<domain>). Set with --connect-oauth-state-secret-file.
+  --connect-oauth-return-url <url> Optional. Where connect sends the user after linking (for example
+                                   https://straiker.<domain>/settings/connectors).
+  --connect-oauth-state-secret-file <file>
+                                   Optional. File holding the key (at least 32 characters, for example `openssl rand -hex 32`) that
+                                   signs the OAuth state. Stored in Secrets Manager <cluster>/platform/connect-oauth.
+  --connect-oauth-use-existing-secret
+                                   Optional, instead of the file: you created that Secrets Manager entry yourself (same account and
+                                   region), as JSON {"CONNECT_OAUTH_STATE_SECRET":"<32+ characters>"}. The installer checks it and
+                                   writes nothing. Excludes --connect-oauth-state-secret-file.
+                                   connect's OAuth is on when a state secret is given (either way). The two URLs then default to
+                                   https://api.<domain> (or --gateway-domain) and https://straiker.<domain>/settings/connectors;
+                                   pass them only to override. With no secret flag, it stays off. The Slack/Teams app credentials
+                                   are separate; the installer prints the redirect URIs to register. On an existing install add
+                                   --rerun-phase data-bootstrap --rerun-phase platform-services to apply it.
   --custom-domain <domain>         Used when --edge-type none, alb, or tailscale is selected.
                                    Sets straiker-core's/straiker-ascend's
                                    OIDC-redirect-URI/CORS overrides to
@@ -1594,7 +1622,8 @@ Installer phases:
   8c) platform-services   - (AWS data tier) install the vendored platform charts
                              (charts/platform-<svc>, overlay values-onprem.yaml) from the ECR mirror:
                              PLATFORM_SERVICES, default "foundation databridge portico api-gateway", plus registry and
-                             grid with --data-layer (they need ClickHouse). connect needs SES, so it is opt-in.
+                             grid with --data-layer (they need ClickHouse), plus connect. connect's email delivery uses
+                             SES: on by default, off with --dns-mode private (no SES grant, no From address).
   8d) ingest              - (AWS data tier) install chart 'straiker-ingest': Redpanda Connect
                              streams s6r.events / s6r.findings / platform.audit -> ClickHouse grid.* landing
                              tables (MSK SASL/IAM; rejects go to <topic>.dlq). Replaces the ClickPipes Kafka pipes.
@@ -2322,6 +2351,22 @@ parse_args() {
       --ses-from)
         SES_FROM=${2:-}
         shift 2
+        ;;
+      --connect-oauth-redirect-url)
+        CONNECT_OAUTH_REDIRECT_URL=${2:-}
+        shift 2
+        ;;
+      --connect-oauth-return-url)
+        CONNECT_OAUTH_RETURN_URL=${2:-}
+        shift 2
+        ;;
+      --connect-oauth-state-secret-file)
+        CONNECT_OAUTH_STATE_SECRET_FILE=${2:-}
+        shift 2
+        ;;
+      --connect-oauth-use-existing-secret)
+        CONNECT_OAUTH_USE_EXISTING_SECRET=true
+        shift
         ;;
       --ses-configuration-set)
         SES_CONFIGURATION_SET=${2:-}
@@ -3959,10 +4004,10 @@ phase_aws_data() {
   [[ "${AURORA_LAYOUT}" == split ]] && aurora_clusters_var='{platform={min_capacity=2,max_capacity=16},ascend={min_capacity=1,max_capacity=8}}'
 
   # platform-sa grants follow the services being installed: databridge delivers into customer
-  # accounts (sts:AssumeRole), connect sends email (SES).
+  # accounts (sts:AssumeRole), connect sends email (SES) unless --dns-mode private.
   local platform_assume_roles=false platform_ses_send=false
   [[ " ${PLATFORM_SERVICES} " == *" databridge "* ]] && platform_assume_roles=true
-  [[ " ${PLATFORM_SERVICES} " == *" connect "* ]] && platform_ses_send=true
+  [[ " ${PLATFORM_SERVICES} " == *" connect "* ]] && connect_ses_enabled && platform_ses_send=true
 
   # SaaS frontend backends: remembered, one-way (a later run without the flag must not make Terraform destroy them).
   [[ "${SAAS_FRONTEND}" == "true" ]] && set_metadata "saas_frontend" "true"
@@ -5351,6 +5396,10 @@ phase_data_bootstrap() {
   # straiker-db-dsn and platform-secret are ExternalSecrets reading Secrets Manager (like SaaS). ClickHouse
   # host/port are not secret: passed as values from the live clickhouse-credentials Secret.
   data_sets+=(--set "eso.enabled=true" --set-string "eso.smPrefix=${CLUSTER_NAME}")
+  # Optional connect OAuth state secret: its Secrets Manager entry is read into platform-secret (CONNECT_OAUTH_STATE_SECRET).
+  if [[ "$(get_metadata "connect_oauth_state_secret")" == "true" ]]; then
+    data_sets+=(--set "platform.connectOauth.enabled=true")
+  fi
   if kubectl get secret clickhouse-credentials -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
     local chk
     for chk in host ddlHost nativePort; do
@@ -7031,6 +7080,120 @@ write_sso_handoff() {
   set_metadata "sso_handoff_file" "${file}"
 }
 
+# Optional Slack/Teams OAuth for connect. Nothing is set unless the customer passes a state secret: either a file
+# (--connect-oauth-state-secret-file, stored in Secrets Manager here) or an entry they created themselves
+# (--connect-oauth-use-existing-secret, checked and left untouched). The URLs are optional overrides: without them they are derived
+# from the domain (connect_oauth_url). Sets CONNECT_OAUTH_CHANGED when the stored secret changed, so phase platform-services
+# restarts connect (a URL change rolls the pods through helm on its own).
+remember_connect_oauth_settings() {
+  local url key meta prev
+  for key in redirect return; do
+    if [[ "${key}" == redirect ]]; then url="${CONNECT_OAUTH_REDIRECT_URL}"; else url="${CONNECT_OAUTH_RETURN_URL}"; fi
+    [[ -n "${url}" ]] || continue
+    if [[ ! "${url}" =~ ^https://[^[:space:],]+$ ]]; then
+      echo "ERROR: --connect-oauth-${key}-url must be an https URL without spaces or commas (got '${url}')." >&2
+      exit 1
+    fi
+    meta="connect_oauth_${key}_url"
+    prev="$(get_metadata "${meta}")"
+    if [[ "${prev}" != "${url}" ]]; then set_metadata "${meta}" "${url}"; CONNECT_OAUTH_CHANGED=true; fi
+  done
+
+  if [[ -n "${CONNECT_OAUTH_STATE_SECRET_FILE}" && "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" ]]; then
+    echo "ERROR: --connect-oauth-state-secret-file and --connect-oauth-use-existing-secret exclude each other." >&2
+    exit 1
+  fi
+  if [[ -n "${CONNECT_OAUTH_STATE_SECRET_FILE}" || "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" ]]; then
+    require_command python3
+    local secret sm_id tmp current
+    sm_id="${CLUSTER_NAME}/platform/connect-oauth"
+    current="$(secret_bundle_value "${sm_id}" CONNECT_OAUTH_STATE_SECRET || true)"
+    if [[ "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" ]]; then
+      # The customer created the entry: only check it (never write it), so a typo fails here and not as a silent OAuth outage.
+      if [[ -z "${current}" ]]; then
+        echo "ERROR: Secrets Manager entry ${sm_id} (region ${AWS_REGION}) is missing, unreadable, or has no CONNECT_OAUTH_STATE_SECRET key." >&2
+        echo "       Create it as JSON: aws secretsmanager create-secret --region ${AWS_REGION} --name ${sm_id} --secret-string \"{\\\"CONNECT_OAUTH_STATE_SECRET\\\":\\\"\$(openssl rand -hex 32)\\\"}\"" >&2
+        exit 1
+      fi
+      if [[ "${#current}" -lt 32 ]]; then
+        echo "ERROR: CONNECT_OAUTH_STATE_SECRET in ${sm_id} must be at least 32 characters." >&2
+        exit 1
+      fi
+      log "connect OAuth: using the existing state secret in Secrets Manager (${sm_id})."
+    else
+      if [[ ! -r "${CONNECT_OAUTH_STATE_SECRET_FILE}" ]]; then
+        echo "ERROR: cannot read --connect-oauth-state-secret-file ${CONNECT_OAUTH_STATE_SECRET_FILE}." >&2
+        exit 1
+      fi
+      secret="$(tr -d '\r\n' < "${CONNECT_OAUTH_STATE_SECRET_FILE}")"
+      if [[ "${#secret}" -lt 32 ]]; then
+        echo "ERROR: the connect OAuth state secret must be at least 32 characters (generate one with: openssl rand -hex 32)." >&2
+        exit 1
+      fi
+      if [[ "${current}" != "${secret}" ]]; then
+        tmp="$(mktemp)"
+        chmod 600 "${tmp}"
+        SECRET="${secret}" python3 -c 'import json,os; print(json.dumps({"CONNECT_OAUTH_STATE_SECRET": os.environ["SECRET"]}))' > "${tmp}"
+        if ! sm_put_secret_file "${sm_id}" "${tmp}"; then
+          rm -f "${tmp}"
+          echo "ERROR: could not store the connect OAuth state secret in Secrets Manager (${sm_id})." >&2
+          exit 1
+        fi
+        rm -f "${tmp}"
+        log "connect OAuth: state secret stored in Secrets Manager (${sm_id})."
+      fi
+    fi
+    # A changed secret (file) or an entry the customer may have rotated (existing) needs connect to re-read platform-secret.
+    if [[ "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" || "${current}" != "${secret:-}" ]]; then CONNECT_OAUTH_CHANGED=true; fi
+    set_metadata "connect_oauth_state_secret" "true"
+  fi
+
+  if [[ "$(get_metadata "connect_oauth_state_secret")" != "true" ]] \
+    && [[ -n "$(get_metadata "connect_oauth_redirect_url")" || -n "$(get_metadata "connect_oauth_return_url")" ]]; then
+    log "WARN  connect OAuth stays off without a state secret: pass --connect-oauth-state-secret-file or --connect-oauth-use-existing-secret."
+  fi
+}
+
+# The URL connect uses for OAuth, "redirect" (the public API base the provider sends the browser back to) or "return" (the console
+# page the user lands on afterwards). An explicit --connect-oauth-*-url (remembered) wins; otherwise, once a state secret is set,
+# it comes from the domain: the gateway host (--gateway-domain, else api.<domain>) and https://straiker.<domain>/settings/connectors.
+# Prints nothing when OAuth is off or no domain is known (then connect's OAuth stays off).
+connect_oauth_url() { # $1 redirect|return
+  local explicit domain gw
+  explicit="$(get_metadata "connect_oauth_${1}_url")"
+  if [[ -n "${explicit}" ]]; then printf '%s' "${explicit}"; return 0; fi
+  [[ "$(get_metadata "connect_oauth_state_secret")" == "true" ]] || return 0
+  domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
+  if [[ "${1}" == "return" ]]; then
+    [[ -n "${domain}" ]] && printf 'https://straiker.%s/settings/connectors' "${domain}"
+    return 0
+  fi
+  [[ "${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}" != "none" ]] || return 0
+  gw="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+  if [[ -z "${gw}" && -n "${domain}" ]]; then gw="api.${domain}"; fi
+  [[ -n "${gw}" ]] && printf 'https://%s' "${gw}"
+  return 0
+}
+
+# End-of-install note for connect's Slack/Teams OAuth: the redirect URIs the customer registers in their own Slack/Teams app.
+show_connect_oauth_info() {
+  [[ "$(get_metadata "connect_oauth_state_secret")" == "true" ]] || return 0
+  [[ " ${PLATFORM_SERVICES:-} " == *" connect "* ]] || return 0
+  local redirect return_url
+  redirect="$(connect_oauth_url redirect)"
+  return_url="$(connect_oauth_url return)"
+  log ""
+  if [[ -z "${redirect}" ]]; then
+    log "connect OAuth: no redirect URL could be derived (no domain known). Pass --connect-oauth-redirect-url <https url> to turn it on."
+    return 0
+  fi
+  log "connect OAuth (Slack/Teams) is on. Register these redirect URIs in your Slack/Teams app:"
+  log "  Slack : ${redirect%/}/public/v3/connect/oauth/slack/callback"
+  log "  Teams : ${redirect%/}/public/v3/connect/oauth/teams/callback"
+  log "  After linking, users return to: ${return_url:-the connect default page}"
+  log "  The Slack/Teams client ID and secret are entered in the console (Settings > Connectors)."
+}
+
 # Validates and remembers the SES domain, and decides once how its DNS is handled: an existing public Route53 zone of
 # this account (the longest zone name the domain falls under), else a zone created for the domain. The choice is
 # remembered: a zone created by Terraform must never be reclassified as "existing" (Terraform would destroy it).
@@ -8173,7 +8336,7 @@ phase_platform_services() {
     return
   fi
 
-  local svc chart tag key services="${PLATFORM_SERVICES}"
+  local svc chart tag key services="${PLATFORM_SERVICES}" connect_was_installed=false
   # --pathfinder (aws-data created its queues, streams and buckets): pathfinder joins the platform services.
   if [[ "$(get_metadata "pathfinder")" == "true" && " ${services} " != *" pathfinder "* ]]; then services+=" pathfinder"; fi
   for svc in ${services}; do
@@ -8223,8 +8386,18 @@ phase_platform_services() {
           --set-string "${key}.benthos.image=$(docker_registry_with_prefix "${ecr_registry}")/redpandadata/connect:$(mirrored_image_tag redpandadata/connect)")
         ;;
       connect)
+        # Optional Slack/Teams OAuth (only when the customer passed the URLs; the state secret comes through platform-secret).
+        if [[ -n "$(connect_oauth_url redirect)" ]]; then
+          extra+=(--set-string "${key}.oauth.redirectBaseURL=$(connect_oauth_url redirect)")
+        fi
+        if [[ -n "$(connect_oauth_url return)" ]]; then
+          extra+=(--set-string "${key}.oauth.returnURL=$(connect_oauth_url return)")
+        fi
+        kubectl get deploy connect-connect -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 && connect_was_installed=true
         extra+=(--set-string "${key}.secrets.prefix=${CLUSTER_NAME}/platform/connect/" --set-string "${key}.email.region=${AWS_REGION}" --set-string "${key}.notify.bus.sasl.region=${AWS_REGION}")
-        if [[ -n "$(get_metadata "ses_domain")" ]]; then
+        if ! connect_ses_enabled; then
+          log "connect: --dns-mode private, so email delivery (SES) is off: no From address is set (Slack, Teams and the connection registry are unaffected)."
+        elif [[ -n "$(get_metadata "ses_domain")" ]]; then
           extra+=(--set-string "${key}.email.defaultFrom=notifications@$(get_metadata "ses_domain")")
         elif [[ -n "$(get_metadata "ses_existing_arn")" ]]; then
           extra+=(--set-string "${key}.email.defaultFrom=$(get_metadata "ses_from")" --set-string "${key}.email.region=$(get_metadata "ses_existing_arn" | cut -d: -f4)")
@@ -8324,6 +8497,14 @@ phase_platform_services() {
         || { mark_phase_blocked "'${svc}' did not become ready after its configuration changed."; return; }
     fi
   done
+  # connect reads its OAuth URLs and state secret at start; the chart has no checksum and its Deployment is not "<svc>-deployment",
+  # so the generic restart above does not cover it. Restart it when this run changed them (not on its first install).
+  if [[ "${CONNECT_OAUTH_CHANGED}" == "true" && "${connect_was_installed}" == "true" ]]; then
+    log "connect: OAuth settings changed, restarting connect."
+    kubectl rollout restart deploy/connect-connect -n "${INFRA_NAMESPACE}" >/dev/null
+    kubectl rollout status deploy/connect-connect -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null \
+      || { mark_phase_blocked "connect did not become ready after its OAuth settings changed."; return; }
+  fi
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then install_surveyor "${ecr_registry}" || return; fi
   if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_3p_services "${ecr_registry}" || return; fi
   if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_bridge "${ecr_registry}" || return; fi
@@ -8544,6 +8725,14 @@ ses_configured() {
 # predate the flag have no remembered value and read as public, so nothing changes for them.
 dns_private() {
   [[ "${DNS_MODE:-$(get_metadata "dns_mode")}" == "private" ]]
+}
+
+# connect always runs; its email delivery (Amazon SES) is on unless --dns-mode private: a private DNS zone cannot own an SES
+# sending identity, so a private install gets no SES send grant and no connect From address (email destinations and the
+# Straiker email system channel are unavailable; Slack/Teams and the connection registry are unaffected). Cognito's own mail
+# (--ses-*) is separate and unchanged.
+connect_ses_enabled() {
+  ! dns_private
 }
 
 # How the private zone is provided: create (new zone, attached to the cluster's VPC), existing (a zone of this account is
@@ -13156,9 +13345,11 @@ main() {
   # The data tier is always on for AWS (see DATA_LAYER above).
   if [[ "${CLOUD_PROVIDER}" == "aws" ]]; then DATA_LAYER=true; else DATA_LAYER=false; fi
   # The data tier provisions ClickHouse and Aurora, which registry and grid need (grid's migration creates the
-  # tables ingest writes to), so they join the default set. An explicit PLATFORM_SERVICES always wins.
+  # tables ingest writes to), so they join the default set. connect is always deployed too (connections and notifications);
+  # its email delivery (SES) is the only part that depends on --dns-mode (see connect_ses_enabled). An explicit
+  # PLATFORM_SERVICES always wins.
   if [[ "${DATA_LAYER}" == "true" && "${PLATFORM_SERVICES_EXPLICIT}" != true ]]; then
-    PLATFORM_SERVICES="foundation registry databridge portico grid api-gateway"
+    PLATFORM_SERVICES="foundation registry databridge portico grid api-gateway connect"
   fi
   if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
     resolve_gcp_region
@@ -13199,6 +13390,7 @@ main() {
   capture_install_config
   require_defend_prereqs
   remember_inference_settings || exit 1 # after capture_install_config: it needs the selected products
+  remember_connect_oauth_settings # optional connect Slack/Teams OAuth: nothing happens without its flags
   remember_saas_auth
   # The gateway's domain/certificate choice is validated now, not 25 minutes into the install (same function, run without touching state).
   if [[ "${DATA_LAYER}" == "true" ]]; then
@@ -13240,6 +13432,7 @@ main() {
   log "Install completed successfully."
   log "State file: ${STATE_FILE}"
   show_access_info
+  show_connect_oauth_info
   show_api_client_reminder
   show_bootstrap_admin_reminder
   show_final_summary

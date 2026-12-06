@@ -147,6 +147,11 @@ Options:
   --ses-domain D             send Cognito mail (invitations, password resets) from SES on domain D (DNS records are created in Route53
                              when the zone is in this account); also --ses-route53-zone-id, --ses-identity-arn + --ses-from (your own
                              verified identity), --ses-configuration-set
+  --connect-oauth-state-secret-file F | --connect-oauth-use-existing-secret
+                             optional Slack/Teams OAuth for connect: a state secret (32+ characters) from a file, or already created
+                             in Secrets Manager <cluster>/platform/connect-oauth. The URLs default from the domain; override with
+                             --connect-oauth-redirect-url U / --connect-oauth-return-url U. Without a secret, OAuth stays off
+                             (see install-straiker.sh --help)
   --sso-type T               federate the customer's identity provider into Cognito: google | facebook | amazon | apple | saml | oidc,
                              with --sso-domains a.com,b.com, --sso-client-id ID (secret: env SSO_CLIENT_SECRET, or a hidden prompt here),
                              and the type's other --sso-* flags (see install-straiker.sh --help)
@@ -222,7 +227,9 @@ while [[ $# -gt 0 ]]; do
     --cognito-lambda-zip | --bridge-exposure | --bridge-cert-arn | --bridge-domain | --bridge-allowed-cidrs) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --ses-domain | --ses-route53-zone-id | --ses-identity-arn | --ses-from | --ses-configuration-set | --sso-name | --sso-domains \
       | --sso-client-id | --sso-oidc-issuer | --sso-oidc-client-id | --sso-saml-metadata-url | --sso-saml-metadata-file | --sso-email-claim \
-      | --sso-apple-team-id | --sso-apple-key-id | --sso-apple-private-key-file | --ca-bundle-file) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
+      | --sso-apple-team-id | --sso-apple-key-id | --sso-apple-private-key-file | --ca-bundle-file \
+      | --connect-oauth-redirect-url | --connect-oauth-return-url | --connect-oauth-state-secret-file) EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
+    --connect-oauth-use-existing-secret) EXTRA_FLAGS+=("$1"); shift ;;
     --sso-type) SSO_TYPE="${2:-}"; EXTRA_FLAGS+=("$1" "${2:-}"); shift 2 ;;
     --gpu-capacity-reservation) GPU_CAPACITY_RESERVATION="${2:-}"; shift 2 ;;
     --defend-engine) DEFEND_ENGINE="${2:-}"; shift 2 ;;
