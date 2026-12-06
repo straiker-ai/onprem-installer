@@ -57,6 +57,7 @@ databases:
   frontend:   { envKey: FRONTEND_DATABASE_CONNECTION_STRING }
   iris:       { envKey: IRIS_DATABASE_CONNECTION_STRING }
   bifrost:    { envKey: BIFROST_DATABASE_CONNECTION_STRING }
+  policy_consumer: { envKey: POLICY_CONSUMER_DATABASE_CONNECTION_STRING }   # controls enforcement (platform-policy-consumer)
 
 # Read-only roles on another service's database (e.g. the ClickHouse sync reads registry's tables).
 # Password lands in dsnSecret as PASSWORD_<role>; SELECT is granted on existing and future tables.
