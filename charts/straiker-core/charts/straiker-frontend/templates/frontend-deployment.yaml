@@ -72,6 +72,11 @@ spec:
             # instead of the pod's own role (EKS Pod Identity).
             - name: NODE_DEPLOY
               value: "true"
+            # On-prem sign-in: "Sign in with SSO" (the customer's identity provider through Cognito) and "Sign in with
+            # email", not the SaaS Google/SSO/email page. The console's records are still the DynamoDB tables (saasBackends).
+            # Read at runtime (the image is built without it, so its data layer is the DynamoDB one).
+            - name: PUBLIC_SELF_HOSTED
+              value: "true"
             {{- if .Values.frontend.email.sourceEmail }}
             # From address of the invitation and notification emails (must be an identity SES can send from).
             - name: SES_SOURCE_EMAIL
