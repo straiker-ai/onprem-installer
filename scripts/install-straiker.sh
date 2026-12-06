@@ -8615,10 +8615,13 @@ patch_shared_secret() {
   kubectl patch secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" --type=merge -p "${patch_json}" >/dev/null
 }
 
-# Argus v3's Secrets Manager bundle <cluster>/argus/v3: Terraform generates SYS__INFERENCE_API_KEY; the two service keys must
-# EQUAL the ones the gateway and platform already hold, so they are copied here (never regenerated) and only when different.
+# Argus v3's Secrets Manager bundle <cluster>/argus/v3. Three values must EQUAL ones held elsewhere, so they are copied here
+# (never regenerated) and only when different: the two service keys (gateway, platform) and SYS__INFERENCE_API_KEY, which must
+# be the VLLM_API_KEY the model servers check. Terraform seeds its own random SYS__INFERENCE_API_KEY, so without this copy every
+# classifier call from Argus gets a 401 and no guardrail ever fires (allow, controls: []).
 ensure_argus_v3_secret() {
-  local name="${CLUSTER_NAME}/${ARGUS_V3_SECRET}" gw platform bundle merged
+  local name="${CLUSTER_NAME}/${ARGUS_V3_SECRET}" gw platform bundle merged inference_key
+  inference_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.VLLM_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
   gw="$(aws secretsmanager get-secret-value --secret-id "${CLUSTER_NAME}/platform/api-gateway" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
   platform="$(aws secretsmanager get-secret-value --secret-id "${CLUSTER_NAME}/platform/keys" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
   bundle="$(aws secretsmanager get-secret-value --secret-id "${name}" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
@@ -8626,12 +8629,13 @@ ensure_argus_v3_secret() {
     mark_phase_blocked "Cannot fill ${name}: ${CLUSTER_NAME}/platform/api-gateway, ${CLUSTER_NAME}/platform/keys and ${name} must exist (run phase aws-data first)."
     return 1
   fi
-  merged="$(GW="${gw}" PLATFORM="${platform}" BUNDLE="${bundle}" python3 - <<'PY'
+  merged="$(GW="${gw}" PLATFORM="${platform}" BUNDLE="${bundle}" INFERENCE_KEY="${inference_key}" python3 - <<'PY'
 import json, os, sys
 gw, platform, bundle = (json.loads(os.environ[k]) for k in ("GW", "PLATFORM", "BUNDLE"))
 want = {
     "SYS__ARGUS_INTERNAL_S2S_KEY": gw.get("SYS__ARGUS_INTERNAL_S2S_KEY", ""),
     "SYS__PLATFORM_INTERNAL_S2S_API_KEY": platform.get("PLATFORM_INTERNAL_S2S_API_KEY", ""),
+    "SYS__INFERENCE_API_KEY": os.environ.get("INFERENCE_KEY", ""),
 }
 missing = [k for k, v in want.items() if not v]
 if missing:
@@ -8648,7 +8652,7 @@ PY
     SAME) return 0 ;;
   esac
   aws secretsmanager put-secret-value --secret-id "${name}" --region "${AWS_REGION}" --secret-string "${merged}" >/dev/null || return 1
-  log "Filled ${name} with the gateway and platform service keys."
+  log "Filled ${name} with the gateway and platform service keys and the inference key."
 }
 
 # $1=plaintext password. Prints its bcrypt hash (cost 10) on stdout — dex's
