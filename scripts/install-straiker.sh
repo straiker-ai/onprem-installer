@@ -181,11 +181,8 @@ SAAS_AUTH_SKIP_ADMIN_CHECK="${SAAS_AUTH_SKIP_ADMIN_CHECK:-}"
 NO_IRIS_GRADER_MINT="${NO_IRIS_GRADER_MINT:-}"
 RESET_ADMIN_PASSWORD="${RESET_ADMIN_PASSWORD:-false}"
 
-# --data-layer: also create the AWS backends of the SaaS frontend (full DynamoDB tables, Kinesis audit stream,
-# frontend IAM via Pod Identity). Remembered in install state; once on it stays on (--saas-frontend is a one-way switch).
-SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
 # --data-layer: also create the AWS backends of the pathfinder suite (SQS queues, Kinesis streams, S3 buckets, Pod Identity
-# roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch, like --saas-frontend).
+# roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch).
 PATHFINDER="${PATHFINDER:-false}"
 # --pathfinder: the Skywalker bridge's receiver (an NLB customers' gateways send OTLP to). Exposure private (internal NLB, VPC only; the
 # default) or public (internet-facing). The NLB terminates TLS (the bridge's envoy listens plain on 443), so both need an ACM certificate
@@ -920,9 +917,6 @@ Options:
                                    Secrets Manager. Remembered in install state; required by phase 'straiker-core'.
   --reset-admin-password           Set the first admin's Cognito password again from Secrets Manager (recovery).
   --rotate-admin-password          Generate a new password for the first admin (kept in Secrets Manager) and set it.
-  --saas-frontend                  With --data-layer: also create the AWS backends of the SaaS frontend (DynamoDB
-                                   environment + guardrail tables, Kinesis audit stream) and a Pod Identity role for
-                                   the frontend. Remembered in install state; needs a SaaS-style frontend image.
   --bridge-exposure <private|public>  With --pathfinder: who can reach the Skywalker bridge receiver. private (default): internal NLB,
                                    VPC only. public: internet-facing NLB (set --bridge-allowed-cidrs). Remembered in install state.
   --bridge-domain <name>           The bridge receiver's host name, such as sink.customer.com (default sink.<--custom-domain>). The installer
@@ -2215,10 +2209,6 @@ parse_args() {
       --disable-models)
         DISABLE_MODELS=${2:-}
         shift 2
-        ;;
-      --saas-frontend)
-        SAAS_FRONTEND=true
-        shift
         ;;
       --pathfinder)
         PATHFINDER=true
@@ -4036,8 +4026,6 @@ phase_aws_data() {
   [[ " ${PLATFORM_SERVICES} " == *" databridge "* ]] && platform_assume_roles=true
   [[ " ${PLATFORM_SERVICES} " == *" connect "* ]] && connect_ses_enabled && platform_ses_send=true
 
-  # SaaS frontend backends: remembered, one-way (a later run without the flag must not make Terraform destroy them).
-  [[ "${SAAS_FRONTEND}" == "true" ]] && set_metadata "saas_frontend" "true"
   # Pathfinder backends: remembered, one-way (a later run without the flag must not make Terraform destroy the queues and buckets).
   [[ "${PATHFINDER}" == "true" ]] && set_metadata "pathfinder" "true"
   # Surveyor: remembered, one-way, like the others.
@@ -4089,12 +4077,7 @@ phase_aws_data() {
     },'
   fi
   # The frontend always gets a role: the console's user management calls the Cognito admin APIs (without a role the
-  # pod would run as the node role and be refused). SaaS backends are added to it with --saas-frontend.
-  local saas_frontend_on=false saas_frontend_data=false
-  if [[ "$(get_metadata "saas_frontend")" == "true" ]]; then
-    saas_frontend_on=true
-    saas_frontend_data=true
-  fi
+  # pod would run as the node role and be refused). It also reads and writes the DynamoDB tables and puts the audit records.
   # --saas-auth: containers for the two plain-string secrets the Cognito triggers read by name (values: phase cognito-triggers).
   local saas_auth_secrets=""
   if saas_auth_provisioned; then
@@ -4106,7 +4089,8 @@ phase_aws_data() {
       "service_account": "straiker-frontend",
       "cognito_admin": true,
       "ses_send": true,
-      "saas_frontend_data": '"${saas_frontend_data}"'
+      "artifacts_read": true,
+      "saas_frontend_data": true
     },'
 
   # Argus v3 engine role (chart straiker-argus-v3's ServiceAccount): Bedrock for its context reviewer. Same grant as the SaaS
@@ -4221,8 +4205,6 @@ EOF
   TF_VAR_ses_domains="$(ses_domains_json)"
   TF_VAR_ses_existing="$(ses_existing_json)"
   export TF_VAR_ses_domains TF_VAR_ses_existing
-  if [[ "${saas_frontend_on}" == "true" ]]; then TF_VAR_saas_frontend='{}'; else TF_VAR_saas_frontend='null'; fi
-  export TF_VAR_saas_frontend
   if [[ "${pathfinder_on}" == "true" ]]; then TF_VAR_pathfinder='{}'; else TF_VAR_pathfinder='null'; fi
   export TF_VAR_pathfinder
   if [[ "${surveyor_on}" == "true" ]]; then TF_VAR_surveyor='{}'; else TF_VAR_surveyor='null'; fi
@@ -4379,13 +4361,12 @@ EOF
     set_metadata "foundation_nlb_sg" "$(tofu -chdir="${DATA_DIR}" output -json cognito_trigger_network 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("nlb_security_group_id",""))' 2>/dev/null || true)"
   fi
   write_sso_handoff
-  if [[ "${saas_frontend_on}" == "true" ]]; then
-    local saas_json
-    saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
-    for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
-      set_metadata "saas_${cf}" "$(printf '%s' "${saas_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("'"${cf}"'",""))' 2>/dev/null || true)"
-    done
-  fi
+  local saas_json cf
+  saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
+  for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
+    set_metadata "saas_${cf}" "$(printf '%s' "${saas_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("'"${cf}"'",""))' 2>/dev/null || true)"
+  done
+  set_metadata "artifacts_bucket" "$(tofu -chdir="${DATA_DIR}" output -raw artifacts_bucket 2>/dev/null || true)"
   if [[ "${pathfinder_on}" == "true" ]]; then
     # Queue URLs, stream names and bucket names for the pathfinder charts (read back with get_metadata "pathfinder_<name>").
     local pf_json pf_key
@@ -5829,6 +5810,85 @@ phase_cognito_triggers() {
   log "Cognito triggers are on: pool $(get_metadata "cognito_pool_id") calls ${lc##*:}."
 }
 
+# The console's DynamoDB records (the SaaS item layout: platform/cognito-environment-api and the frontend's dynamo/schema.ts).
+# Every put is conditional (attribute_not_exists(pk)), so a re-run keeps what the console has changed since.
+#   put_console_item <table> <item-json>
+put_console_item() {
+  aws dynamodb put-item --table-name "$1" --region "${AWS_REGION}" \
+    --condition-expression 'attribute_not_exists(pk)' --item "$2" >/dev/null 2>&1 || true
+}
+
+# The first environment (straikerId 1 / environmentId 1): the api key the api-gateway and the pathfinder suite use
+# (api-gateway-env secret, created here when absent so the order of the phases does not matter).
+#   seed_console_env1 <table>
+seed_console_env1() {
+  local table=$1 env_key now
+  require_command aws
+  if ! kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create secret generic api-gateway-env -n "${INFRA_NAMESPACE}" \
+      --from-literal=env-key="$(openssl rand -hex 24)" >/dev/null
+  fi
+  env_key="$(kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.env-key}' | base64 -d)"
+  now="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+  put_console_item "${table}" "$(python3 -c '
+import json,sys
+k,now=sys.argv[1:3]
+print(json.dumps({"pk":{"S":"CUS#1"},"sk":{"S":"ENV#1"},"straikerId":{"N":"1"},"environmentId":{"N":"1"},"name":{"S":"Default environment"},
+  "insertionMode":{"S":"API"},"apiKey":{"S":k},"isSample":{"BOOL":False},"agentType":{"S":""},"tags":{"M":{}},"_ct":{"S":now},"_md":{"S":now}}))' "${env_key}" "${now}")"
+}
+
+# Hook packages for the console's coding-agent connector pages: vendored from SaaS (artifacts/), rewritten to this install's
+# gateway host and published into the artifacts bucket the frontend reads (AWS_ARTIFACTS_BUCKET). Idempotent.
+sync_console_artifacts() {
+  local bucket host
+  bucket="$(get_metadata "artifacts_bucket")"
+  host="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+  if [[ -z "${bucket}" || -z "${host}" ]]; then
+    log "WARNING: console download artifacts not published: $([[ -z "${bucket}" ]] && echo "artifacts bucket" || echo "gateway domain") unknown (run phase aws-data and set the gateway domain). The connector pages show no downloads until then."
+    return 0
+  fi
+  python3 "${SCRIPT_DIR}/sync-console-artifacts.py" "${REPO_ROOT}/artifacts" "${bucket}" "${AWS_REGION}" "${host}" \
+    || { log "WARNING: publishing the console download artifacts to ${bucket} failed; the connector pages show no downloads until it succeeds."; return 0; }
+}
+
+# The first admin, the customer, the pipeline's default environment/application (48/48, the ids every SaaS region uses: pathfinder
+# stamps traces without app context with them) and the id counters, which move past 48 so ids the console hands out never collide.
+#   seed_console_dynamodb <table> <admin-email> <customer-name>
+seed_console_dynamodb() {
+  local table=$1 admin_email=$2 customer_name=$3 item
+  seed_console_env1 "${table}"
+  while IFS= read -r item; do
+    put_console_item "${table}" "${item}"
+  done < <(python3 -c '
+import json,sys,subprocess,secrets
+email,name=sys.argv[1:3]
+now=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+ts={"_ct":{"S":now},"_md":{"S":now}}
+S=lambda v:{"S":v}; N=lambda v:{"N":str(v)}
+items=[
+ {"pk":S("customer"),"sk":S("CUS#1"),"name":S(name),"straikerId":N(1),"disablePasswordLogin":{"BOOL":True}},
+ {"pk":S("USER#"+email.lower().strip()),"sk":S("user"),"email":S(email.lower().strip()),"straikerId":N(1),"role":S("admin")},
+ {"pk":S("CUS#1"),"sk":S("ENV#48"),"straikerId":N(1),"environmentId":N(48),"name":S("Default environment"),"insertionMode":S("API"),
+  "apiKey":S(secrets.token_hex(24)),"isSample":{"BOOL":False},"agentType":S(""),"tags":{"M":{}}},
+ {"pk":S("APP#48"),"sk":S("APP#48"),"straikerId":N(1),"applicationId":N(48),"environmentId":N(48),"name":S("Default application"),
+  "description":S("Default for traces without an application"),"isMonitored":{"BOOL":True},"isKilled":{"BOOL":False},"applicationType":S("AI"),"isSample":{"BOOL":False}},
+ {"pk":S("sequence"),"sk":S("environmentId"),"counter":N(48)},
+ {"pk":S("sequence"),"sk":S("applicationId"),"counter":N(48)},
+]
+for i in items:
+  i.update(ts)
+  print(json.dumps(i))' "${admin_email}" "${customer_name}")
+  # put_console_item ignores "already exists"; anything else (access denied, wrong table) would only show later as "cannot sign in".
+  local user_key
+  user_key="$(python3 -c 'import json,sys; print(json.dumps({"pk":{"S":"USER#"+sys.argv[1].lower().strip()},"sk":{"S":"user"}}))' "${admin_email}")"
+  if ! aws dynamodb get-item --table-name "${table}" --region "${AWS_REGION}" --key "${user_key}" --query 'Item.pk.S' --output text 2>/dev/null | grep -q '^USER#' \
+    || ! aws dynamodb get-item --table-name "${table}" --region "${AWS_REGION}" --key '{"pk":{"S":"CUS#1"},"sk":{"S":"ENV#1"}}' --query 'Item.apiKey.S' --output text 2>/dev/null | grep -qv '^None$'; then
+    mark_phase_blocked "Could not write the console records to DynamoDB table ${table} (first admin or environment 1 missing after the seed): check this role's dynamodb:PutItem/GetItem on the table."
+    return 1
+  fi
+  log "Console records are in DynamoDB table ${table} (customer, first admin ${admin_email}, environments 1 and 48, application 48)."
+}
+
 install_api_gateway() {
   local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-api-gateway" tag tmp table
   require_command openssl
@@ -5846,12 +5906,6 @@ install_api_gateway() {
       --from-literal=client-secret="$(openssl rand -hex 32)" >/dev/null
     rm -rf "${tmp}"
   fi
-  if ! kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
-    kubectl create secret generic api-gateway-env -n "${INFRA_NAMESPACE}" \
-      --from-literal=env-key="$(openssl rand -hex 24)" >/dev/null
-  fi
-  local env_key
-  env_key="$(kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.env-key}' | base64 -d)"
 
   local -a mode_args=()
   # The console's signed session as a user login (see gateway_accepts_console_session): same Secret as the console.
@@ -5864,10 +5918,7 @@ install_api_gateway() {
     require_command aws
     log "api-gateway: full mode (DynamoDB table ${table})."
     # First environment (straikerId 1 / environmentId 1), created only if absent.
-    aws dynamodb put-item --table-name "${table}" --region "${AWS_REGION}" \
-      --condition-expression 'attribute_not_exists(pk)' \
-      --item "{\"pk\":{\"S\":\"ENV#1\"},\"sk\":{\"S\":\"META\"},\"apiKey\":{\"S\":\"${env_key}\"},\"environmentId\":{\"N\":\"1\"},\"straikerId\":{\"N\":\"1\"}}" \
-      >/dev/null 2>&1 || true
+    seed_console_env1 "${table}"
     mode_args+=(
       --set straiker.readonly.enabled=false
       --set-string "straiker.apiGateway.secretManager.secretName=${CLUSTER_NAME}/platform/api-gateway"
@@ -5894,6 +5945,12 @@ install_api_gateway() {
     fi
   else
     log "api-gateway: read-only mode (no DynamoDB table in state; run with --data-layer for full mode)."
+    if ! kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+      kubectl create secret generic api-gateway-env -n "${INFRA_NAMESPACE}" \
+        --from-literal=env-key="$(openssl rand -hex 24)" >/dev/null
+    fi
+    local env_key
+    env_key="$(kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.env-key}' | base64 -d)"
     # Static environment the gateway authenticates agents against (schema: api-gateway
     # deploy/k8s/straiker-readonly-environments.yaml). Created once; edit the ConfigMap to add environments.
     if ! kubectl get configmap straiker-readonly-environments -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
@@ -8574,10 +8631,13 @@ patch_shared_secret() {
   kubectl patch secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" --type=merge -p "${patch_json}" >/dev/null
 }
 
-# Argus v3's Secrets Manager bundle <cluster>/argus/v3: Terraform generates SYS__INFERENCE_API_KEY; the two service keys must
-# EQUAL the ones the gateway and platform already hold, so they are copied here (never regenerated) and only when different.
+# Argus v3's Secrets Manager bundle <cluster>/argus/v3. Three values must EQUAL ones held elsewhere, so they are copied here
+# (never regenerated) and only when different: the two service keys (gateway, platform) and SYS__INFERENCE_API_KEY, which must
+# be the VLLM_API_KEY the model servers check. Terraform seeds its own random SYS__INFERENCE_API_KEY, so without this copy every
+# classifier call from Argus gets a 401 and no guardrail ever fires (allow, controls: []).
 ensure_argus_v3_secret() {
-  local name="${CLUSTER_NAME}/${ARGUS_V3_SECRET}" gw platform bundle merged
+  local name="${CLUSTER_NAME}/${ARGUS_V3_SECRET}" gw platform bundle merged inference_key
+  inference_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.VLLM_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
   gw="$(aws secretsmanager get-secret-value --secret-id "${CLUSTER_NAME}/platform/api-gateway" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
   platform="$(aws secretsmanager get-secret-value --secret-id "${CLUSTER_NAME}/platform/keys" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
   bundle="$(aws secretsmanager get-secret-value --secret-id "${name}" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
@@ -8585,12 +8645,13 @@ ensure_argus_v3_secret() {
     mark_phase_blocked "Cannot fill ${name}: ${CLUSTER_NAME}/platform/api-gateway, ${CLUSTER_NAME}/platform/keys and ${name} must exist (run phase aws-data first)."
     return 1
   fi
-  merged="$(GW="${gw}" PLATFORM="${platform}" BUNDLE="${bundle}" python3 - <<'PY'
+  merged="$(GW="${gw}" PLATFORM="${platform}" BUNDLE="${bundle}" INFERENCE_KEY="${inference_key}" python3 - <<'PY'
 import json, os, sys
 gw, platform, bundle = (json.loads(os.environ[k]) for k in ("GW", "PLATFORM", "BUNDLE"))
 want = {
     "SYS__ARGUS_INTERNAL_S2S_KEY": gw.get("SYS__ARGUS_INTERNAL_S2S_KEY", ""),
     "SYS__PLATFORM_INTERNAL_S2S_API_KEY": platform.get("PLATFORM_INTERNAL_S2S_API_KEY", ""),
+    "SYS__INFERENCE_API_KEY": os.environ.get("INFERENCE_KEY", ""),
 }
 missing = [k for k, v in want.items() if not v]
 if missing:
@@ -8607,7 +8668,7 @@ PY
     SAME) return 0 ;;
   esac
   aws secretsmanager put-secret-value --secret-id "${name}" --region "${AWS_REGION}" --secret-string "${merged}" >/dev/null || return 1
-  log "Filled ${name} with the gateway and platform service keys."
+  log "Filled ${name} with the gateway and platform service keys and the inference key."
 }
 
 # $1=plaintext password. Prints its bcrypt hash (cost 10) on stdout — dex's
@@ -8828,6 +8889,21 @@ phase_straiker_core() {
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
 
+  # The console is the SaaS build: its records are in DynamoDB (aws-data) and its sign-in is Cognito with the SaaS triggers
+  # (phase cognito-triggers adds the role and straikerId claims the console requires). Without them no one can sign in.
+  if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
+    mark_phase_blocked "The console needs AWS (DynamoDB and Cognito); this installer cannot run it on GKE."
+    return
+  fi
+  if [[ "${DATA_LAYER}" != "true" ]]; then
+    mark_phase_blocked "The console needs the AWS data layer (DynamoDB tables, Cognito): run with --data-layer (scripts/install-data-layer.sh)."
+    return
+  fi
+  if ! saas_auth_on; then
+    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>)."
+    return
+  fi
+
   helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
   helm repo update "${HELM_REPO_NAME}" >/dev/null
 
@@ -8946,15 +9022,15 @@ phase_straiker_core() {
         --set-string "straiker-frontend.frontend.opensearch.credentialsSecret=opensearch-credentials"
       )
     fi
-    if [[ "$(get_metadata "saas_frontend")" == "true" ]]; then
-      cmd+=(
-        --set "straiker-frontend.frontend.serviceAccount.create=true"
-        --set-string "straiker-frontend.frontend.saasBackends.region=${AWS_REGION}"
-        --set-string "straiker-frontend.frontend.saasBackends.dynamodbTable=$(get_metadata "saas_dynamodb_table_name")"
-        --set-string "straiker-frontend.frontend.saasBackends.dynamodbGuardrailsTable=$(get_metadata "saas_dynamodb_guardrails_table_name")"
-        --set-string "straiker-frontend.frontend.saasBackends.auditLogsStream=$(get_metadata "saas_audit_logs_stream")"
-      )
-    fi
+    cmd+=(
+      --set "straiker-frontend.frontend.serviceAccount.create=true"
+      --set-string "straiker-frontend.frontend.saasBackends.region=${AWS_REGION}"
+      --set-string "straiker-frontend.frontend.saasBackends.dynamodbTable=$(get_metadata "saas_dynamodb_table_name")"
+      --set-string "straiker-frontend.frontend.saasBackends.dynamodbGuardrailsTable=$(get_metadata "saas_dynamodb_guardrails_table_name")"
+      --set-string "straiker-frontend.frontend.saasBackends.auditLogsStream=$(get_metadata "saas_audit_logs_stream")"
+      --set-string "straiker-frontend.frontend.saasBackends.artifactsBucket=$(get_metadata "artifacts_bucket")"
+    )
+    sync_console_artifacts
     local cg_secret cg_email
     cg_secret="$(get_metadata "cognito_secret_name")"
     if [[ -n "${cg_secret}" ]]; then
@@ -8966,6 +9042,8 @@ phase_straiker_core() {
       set_metadata "admin_email" "${cg_email}"
       ensure_cognito_oidc_secret "${cg_secret}" || return
       ensure_cognito_admin_user "${cg_email}" || return
+      seed_console_dynamodb "$(get_metadata "saas_dynamodb_table_name")" "${cg_email}" \
+        "${STRAIKER_CUSTOMER_NAME:-$(get_metadata "straiker_customer_name")}" || return
       cmd+=(
         --set "straiker-frontend.dex.enabled=false"
         --set "straiker-frontend.frontend.serviceAccount.create=true"
@@ -10398,9 +10476,10 @@ phase_straiker_argus_v3() {
   )
   # HA: the transcript compactor runs 2 (a consumer group: the topic's partitions are shared between the pods).
   production_sizing && cmd+=(--set "argus.compactor.replicaCount=2")
-  # MSK (IAM): every producer/consumer block gets the same brokers and region.
+  # MSK (IAM): every producer/consumer block gets the same brokers and region. `directives` carries the policy
+  # changes to the detectors: without it the guardrails never see their policy and stay silent.
   local block
-  for block in agentConfig grid transcript metricsStream compactor; do
+  for block in agentConfig directives grid transcript metricsStream compactor; do
     cmd+=(--set-string "argus.${block}.bootstrapServers=${brokers}" --set-string "argus.${block}.region=${AWS_REGION}")
   done
   # Model endpoints: only for the servers this install deploys. An unset endpoint leaves its controls "unavailable".

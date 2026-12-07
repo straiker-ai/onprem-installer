@@ -39,7 +39,9 @@ resource "aws_cognito_user_pool" "this" {
       for_each = var.cognito_invite_url != "" ? [1] : []
       content {
         email_subject = "Welcome to Straiker!"
-        email_message = "<p>You have been invited to Straiker.</p><p>Open <a href=\"${var.cognito_invite_url}\">${var.cognito_invite_url}</a> and sign in. If you sign in with a password, your username is {username} and your temporary password is {####}; you will be asked to choose a new one. If your company uses single sign-on, choose that option instead.</p>"
+        # The password sits alone in its own <code> block: nothing follows it on the line, so selecting it cannot
+        # pick up trailing punctuation. Sign in with the email address; {username} is only an internal id.
+        email_message = "<p>You have been invited to Straiker.</p><p>Open <a href=\"${var.cognito_invite_url}\">${var.cognito_invite_url}</a> and choose Sign in with email. Use your email address and this temporary password; you will be asked to choose a new one:</p><p><code>{####}</code></p><p>If your company uses single sign-on, choose that option instead. (Internal id: {username})</p>"
         sms_message   = "Your Straiker username is {username} and your temporary password is {####}. ${var.cognito_invite_url}"
       }
     }

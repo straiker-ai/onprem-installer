@@ -156,12 +156,17 @@ output "secret_names" {
 }
 
 output "saas_frontend" {
-  description = "SaaS frontend backends (null when var.saas_frontend is null): DYNAMODB_TABLE_NAME, DYNAMODB_GUARDRAILS_TABLE_NAME, AUDIT_LOGS_STREAM."
-  value = local.saas_frontend ? {
-    dynamodb_table_name            = aws_dynamodb_table.saas_environment[0].name
-    dynamodb_guardrails_table_name = aws_dynamodb_table.saas_guardrail[0].name
-    audit_logs_stream              = aws_kinesis_stream.saas_audit[0].name
-  } : null
+  description = "Console backends: DYNAMODB_TABLE_NAME (the environment table), DYNAMODB_GUARDRAILS_TABLE_NAME, AUDIT_LOGS_STREAM."
+  value = {
+    dynamodb_table_name            = aws_dynamodb_table.this["environment"].name
+    dynamodb_guardrails_table_name = aws_dynamodb_table.saas_guardrail.name
+    audit_logs_stream              = aws_kinesis_stream.saas_audit.name
+  }
+}
+
+output "artifacts_bucket" {
+  description = "Console download artifacts bucket (frontend AWS_ARTIFACTS_BUCKET); the installer uploads coding_agents/ packages into it."
+  value       = aws_s3_bucket.artifacts.id
 }
 
 output "surveyor" {

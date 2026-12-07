@@ -557,8 +557,8 @@ variable "s3_buckets" {
 
 variable "dynamodb_tables" {
   description = <<-EOT
-    DynamoDB tables, keyed by stable name (table "<cluster>-<key>"): pk/sk + the apiKey-index GSI the
-    api-gateway queries. Default: the gateway's environment table. null deletion_protection = by provision_strategy.
+    DynamoDB tables, keyed by stable name (table "<cluster>-<key>"), all with the SaaS table's pk/sk and GSIs (dynamodb.tf).
+    Default: the environment table (console, Cognito triggers and api-gateway). null deletion_protection = by provision_strategy.
   EOT
   type = map(object({
     deletion_protection = optional(bool)
@@ -571,15 +571,14 @@ variable "dynamodb_tables" {
 
 variable "saas_frontend" {
   description = <<-EOT
-    Backends of the SaaS frontend for new AWS-hosted customers: the full environment + guardrail DynamoDB tables
-    (SaaS schema and GSIs) and the Kinesis audit stream. null (default) = none. null deletion_protection = by
-    provision_strategy. Login triggers, the OpenSearch proxy Lambda, uploads and audit delivery come in later slices.
+    Backends of the console (the SaaS frontend is the only frontend): the guardrail DynamoDB table and the Kinesis audit stream
+    (the environment table is var.dynamodb_tables.environment). Always created. null deletion_protection = by provision_strategy.
   EOT
   type = object({
     deletion_protection   = optional(bool)
     audit_retention_hours = optional(number, 24)
   })
-  default = null
+  default = {}
 }
 
 # ---------------------------------------------------------------- Pathfinder
@@ -628,6 +627,7 @@ variable "pod_identities" {
       secret_prefixes_read   Secrets Manager name prefixes this role may read (get/describe)
       dynamodb_query         keys of dynamodb_tables whose apiKey-index this role may query
       saas_frontend_data     read/write the SaaS environment + guardrail tables (and their indexes) and put audit records
+      artifacts_read         read the console download artifacts bucket (coding-agent hook packages and manifests)
       surveyor_data          read/write the surveyor blob bucket (var.surveyor)
       pathfinder_data        use the pathfinder queues, streams and buckets (var.pathfinder) and invoke Bedrock models (as SaaS's pathfinder role)
       bridge_data            Skywalker Bridge: put assembled traces under trace-pathfinder/sdk/ in the skywalker bucket and send to the pathfinder queue (needs var.pathfinder)
@@ -651,6 +651,7 @@ variable "pod_identities" {
     secret_prefixes_read = optional(list(string), [])
     dynamodb_query       = optional(list(string), [])
     saas_frontend_data   = optional(bool, false)
+    artifacts_read       = optional(bool, false)
     pathfinder_data      = optional(bool, false)
     surveyor_data        = optional(bool, false)
     bridge_data          = optional(bool, false)
