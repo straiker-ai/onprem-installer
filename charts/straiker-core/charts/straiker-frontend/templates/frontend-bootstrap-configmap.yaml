@@ -29,9 +29,25 @@ data:
     -- login path.
     --
 
-    INSERT INTO customers (name, disable_password_login)
-    SELECT COALESCE(NULLIF(:'customer_name', ''), 'My Company'), COALESCE(NULLIF(:'disable_password_login', ''), 'false')::boolean
+    -- The customer is always id 1: the installer seeds the console's DynamoDB customer as straikerId 1, and the sign-in page
+    -- looks this row up by that id (a row with any other id hides the disable_password_login flag, so the dead Dex
+    -- "Sign in with local admin" button stays visible).
+    INSERT INTO customers (id, name, disable_password_login)
+    SELECT 1, COALESCE(NULLIF(:'customer_name', ''), 'My Company'), COALESCE(NULLIF(:'disable_password_login', ''), 'false')::boolean
     WHERE NOT EXISTS (SELECT 1 FROM customers);
+
+    -- Keep the serial ahead of the explicit id.
+    SELECT setval(pg_get_serial_sequence('customers', 'id'), GREATEST((SELECT max(id) FROM customers), 1));
+
+    -- Repair an install bootstrapped before this fix (its only customer row got id 2). Skipped, not failed, if rows in other
+    -- tables still reference the old id.
+    DO $$
+    BEGIN
+      UPDATE customers SET id = 1
+      WHERE id = 2 AND (SELECT count(*) FROM customers) = 1 AND NOT EXISTS (SELECT 1 FROM customers WHERE id = 1);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'customers.id left at 2: other tables reference it';
+    END $$;
 
     -- Chart value frontend.bootstrap.disablePasswordLogin ("" = leave the stored value alone).
     UPDATE customers SET disable_password_login = NULLIF(:'disable_password_login', '')::boolean
