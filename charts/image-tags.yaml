@@ -17,7 +17,7 @@
 # used, independent of this manifest.
 images:
   straiker/frontend:
-    tag: onprem-v2026.12.0-saas-dynamo3
+    tag: onprem-v2026.12.0-saas-dynamo4
   straiker/frontend-migrate:
     tag: onprem-v2026.12.0
   straiker/iris:
