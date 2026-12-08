@@ -1,0 +1,142 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "straiker.name" . }}-envoy-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+      - name: listener_443
+        address:
+          socket_address:
+            address: 0.0.0.0
+            port_value: 443
+        listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+        filter_chains:
+        # All traffic goes through transcoder which handles both REST and gRPC
+        - filter_chain_match: {}
+          filters:
+          - name: envoy.filters.network.http_connection_manager
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+              stat_prefix: grpc_bridge
+              server_name: Straiker
+              access_log:
+              - name: envoy.access_loggers.stdout
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              http2_protocol_options: {}
+              http_protocol_options:
+                accept_http_10: true
+              route_config:
+                name: combined_route
+                max_direct_response_body_size_bytes: 65536
+                virtual_hosts:
+                - name: backend
+                  domains: ["*"]
+                  response_headers_to_remove:
+                  - x-envoy-upstream-service-time
+                  - x-envoy-overloaded
+                  - x-envoy-ratelimited
+                  - grpc-status-details-bin
+                  routes:
+                  # Health check endpoint
+                  - match:
+                      path: "/health"
+                    direct_response:
+                      status: 200
+                      body:
+                        inline_string: "OK"
+                  # OpenAPI spec endpoint
+                  - match:
+                      path: "/openapi/doc.json"
+                    direct_response:
+                      status: 200
+                      body:
+                        filename: "/etc/envoy/descriptors/doc.json"
+                    response_headers_to_add:
+                    - header:
+                        key: "content-type"
+                        value: "application/json"
+                  # REST API routes (will be transcoded)
+                  - match:
+                      path: "/api/v1/protect"
+                    route:
+                      cluster: bridge_grpc_service
+                      timeout: 30s
+                  # Default for all other requests (gRPC and REST)
+                  - match:
+                      prefix: "/"
+                    route:
+                      cluster: bridge_grpc_service
+                      timeout: 60s
+              http_filters:
+              - name: envoy.filters.http.cors
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors
+              - name: envoy.filters.http.grpc_json_transcoder
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder
+                  proto_descriptor: "/etc/envoy/descriptors/combined.proto.pb"
+                  services:
+                  - "straiker.api.HermesProtect"
+                  - "straiker.api.GatewayService"
+                  print_options:
+                    add_whitespace: true
+                    always_print_primitive_fields: true
+                    always_print_enums_as_ints: false
+                    preserve_proto_field_names: false
+                  auto_mapping: true
+                  ignore_unknown_query_parameters: true
+                  convert_grpc_status: true
+              - name: envoy.filters.http.grpc_stats
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_stats.v3.FilterConfig
+                  emit_filter_state: true
+              - name: envoy.filters.http.router
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+      clusters:
+      - name: bridge_grpc_service
+        type: STRICT_DNS
+        lb_policy: LEAST_REQUEST
+        dns_lookup_family: V4_ONLY
+        http2_protocol_options:
+          max_concurrent_streams: 100
+        circuit_breakers:
+          thresholds:
+          - priority: DEFAULT
+            max_connections: 10
+            max_requests: 1000
+            max_retries: 3
+        load_assignment:
+          cluster_name: bridge_grpc_service
+          endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: {{ include "straiker.name" . }}-svc
+                    port_value: 50051
+        health_checks:
+        - timeout: 5s
+          interval: 10s
+          interval_jitter: 1s
+          unhealthy_threshold: 3
+          healthy_threshold: 2
+          http_health_check:
+            path: "/health"
+            host: {{ include "straiker.name" . }}-svc:8080
+
+    admin:
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 9901

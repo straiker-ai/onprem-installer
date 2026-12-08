@@ -6,6 +6,16 @@ straiker:
   registry:
     environment: onprem
     clickhouse: { secure: false }   # in-cluster ClickHouse pod, plain native protocol
+    # Required for gateway traffic. A Custom Gateway key carries no agent identity, so Argus names
+    # the agent from what it observes (ub_custom_*) and lands it in ClickHouse. This scan is what
+    # turns those observed refs into registry agents. Without it the agent never exists
+    # (/controls/agents/<ref>/policies answers 404) and no policy is published for it, so gateway
+    # detects stay silent. SaaS runs it (prod-euc1-be: REGISTRY_RECONCILE_ENABLED=true). It needs
+    # REGISTRY_CLICKHOUSE_ADDR/USERNAME/PASSWORD in platform-secret, which straiker-data provides.
+    # Backfill only 3 days: the scan starts initialBackfillHours back and advances one 24h window per
+    # tick, so the chart default (8760 = a year) needs ~6h to reach today. An on-prem install has no
+    # data older than the install, so a short window loses nothing.
+    reconcile: { enabled: true, initialBackfillHours: 72 }
     observability:
       otel: { enabled: false }
     serviceAccount: { create: false, name: platform-sa }

@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: prism
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.prism.service.type }}
+  ports:
+    - port: {{ .Values.prism.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "prism.selectorLabels" . | nindent 4 }}

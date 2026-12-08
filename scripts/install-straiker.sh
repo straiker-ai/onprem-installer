@@ -170,13 +170,31 @@ ASCEND_ADJUSTMENT_WORKER="${ASCEND_ADJUSTMENT_WORKER:-}"
 # Node root volumes (system node group and every Karpenter node) on the customer-managed EBS key. Decided once, FRESH installs only:
 # changing it on a running cluster replaces every node. ENCRYPT_NODE_VOLUMES_FORCE=true overrides that guard.
 ENCRYPT_NODE_VOLUMES="${ENCRYPT_NODE_VOLUMES:-}"
+# SaaS-style sign-in (--saas-auth, remembered): Cognito Lambda triggers as in SaaS, the api-gateway on Cognito (PAT exchange through
+# CUSTOM_AUTH, tokens carry straikerId/role/scopes). COGNITO_LAMBDA_ZIP = foundation's environment-api lambda.zip.
+SAAS_AUTH="${SAAS_AUTH:-}"
+COGNITO_LAMBDA_ZIP="${COGNITO_LAMBDA_ZIP:-}"
+NO_SAAS_AUTH="${NO_SAAS_AUTH:-}"
+# Enable the triggers even when the preflight cannot find the first admin in foundation (they would lock that account out).
+SAAS_AUTH_SKIP_ADMIN_CHECK="${SAAS_AUTH_SKIP_ADMIN_CHECK:-}"
 # Skip the automatic iris-grader agent/key (Ascend's Argus-based grading then stays off until a key is supplied with ARGUS_V3_GRADER_KEY).
 NO_IRIS_GRADER_MINT="${NO_IRIS_GRADER_MINT:-}"
 RESET_ADMIN_PASSWORD="${RESET_ADMIN_PASSWORD:-false}"
 
-# --data-layer: also create the AWS backends of the SaaS frontend (full DynamoDB tables, Kinesis audit stream,
-# frontend IAM via Pod Identity). Remembered in install state; once on it stays on (--saas-frontend is a one-way switch).
-SAAS_FRONTEND="${SAAS_FRONTEND:-false}"
+# --data-layer: also create the AWS backends of the pathfinder suite (SQS queues, Kinesis streams, S3 buckets, Pod Identity
+# roles). Remembered in install state; once on it stays on (--pathfinder is a one-way switch).
+PATHFINDER="${PATHFINDER:-false}"
+# --pathfinder: the Skywalker bridge's receiver (an NLB customers' gateways send OTLP to). Exposure private (internal NLB, VPC only; the
+# default) or public (internet-facing). The NLB terminates TLS (the bridge's envoy listens plain on 443), so both need an ACM certificate
+# in the cluster's region: the customer's own (--bridge-cert-arn) or one the installer issues for --bridge-domain (DNS validation, as for
+# the gateway). The host name defaults to sink.<custom domain> (SaaS: sink[-region].<env>.straiker.ai). Remembered in install state.
+BRIDGE_EXPOSURE="${BRIDGE_EXPOSURE:-}"
+BRIDGE_CERT_ARN="${BRIDGE_CERT_ARN:-}"
+BRIDGE_DOMAIN="${BRIDGE_DOMAIN:-}"
+BRIDGE_ALLOWED_CIDRS="${BRIDGE_ALLOWED_CIDRS:-}"
+# --data-layer: also create surveyor's AWS backend (blob bucket, Pod Identity roles) and its "prism" Aurora database, and install
+# surveyor (prism, job-watcher, scanners) with platform-services. Remembered in install state; once on it stays on.
+SURVEYOR="${SURVEYOR:-false}"
 
 # Platform api-gateway exposure: public (default; internet-facing NLB with TLS), internal (internal NLB, VPC only: ask for it with
 # --gateway-exposure internal), none (ClusterIP). Remembered in install state. public needs --gateway-cert-arn (ACM certificate in the
@@ -217,8 +235,26 @@ SES_ROUTE53_ZONE_ID="${SES_ROUTE53_ZONE_ID:-}"
 SES_IDENTITY_ARN="${SES_IDENTITY_ARN:-}"
 SES_FROM="${SES_FROM:-}"
 SES_CONFIGURATION_SET="${SES_CONFIGURATION_SET:-}"
+# Optional Slack/Teams OAuth for connect (all three are optional; OAuth is on only when the redirect URL and the state secret
+# are both set). The secret is read from a file and stored in Secrets Manager "<cluster>/platform/connect-oauth", or the customer
+# creates that entry themselves (--connect-oauth-use-existing-secret). The URLs default from the domain when the secret is given.
+CONNECT_OAUTH_REDIRECT_URL="${CONNECT_OAUTH_REDIRECT_URL:-}"
+CONNECT_OAUTH_RETURN_URL="${CONNECT_OAUTH_RETURN_URL:-}"
+CONNECT_OAUTH_STATE_SECRET_FILE="${CONNECT_OAUTH_STATE_SECRET_FILE:-}"
+# Alternative to the file: the customer already created the Secrets Manager entry (<cluster>/platform/connect-oauth) themselves.
+CONNECT_OAUTH_USE_EXISTING_SECRET="${CONNECT_OAUTH_USE_EXISTING_SECRET:-false}"
+# Set by remember_connect_oauth_settings when this run changed connect's OAuth settings (its pods must restart to read them).
+CONNECT_OAUTH_CHANGED=false
 # Aurora roles whose passwords live in Secrets Manager "<cluster>/db/passwords" (charts/straiker-data databases + readers).
-DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris bifrost grid_cdc"
+DB_PASSWORD_ROLES="foundation registry databridge connect notify frontend iris bifrost grid_cdc policy_consumer"
+# The roles to create: surveyor adds its "prism" database (see surveyor_on, defined with the other state helpers).
+db_password_roles() {
+  local roles="${DB_PASSWORD_ROLES}"
+  if [[ "${SURVEYOR:-false}" == "true" || "$(get_metadata "surveyor" 2>/dev/null || true)" == "true" ]]; then roles+=" prism"; fi
+  # --pathfinder: ingest-api and agent-scanner share one "agent_scanner" database.
+  if [[ "${PATHFINDER:-false}" == "true" || "$(get_metadata "pathfinder" 2>/dev/null || true)" == "true" ]]; then roles+=" agent_scanner"; fi
+  printf '%s' "${roles}"
+}
 # ClickHouse users (chart straiker-clickhouse `users`) whose passwords live in "<cluster>/clickhouse/credentials".
 CLICKHOUSE_PASSWORD_USERS="admin grid_query_ro grid_ingest grid_purge grid_sync"
 # Keys of Secret straiker-secrets (SHARED_SECRETS_NAME) kept in Secrets Manager "<cluster>/platform/shared".
@@ -676,7 +712,9 @@ STRAIKER_CUSTOMER_KEY=""
 PRODUCTS_OPT=""
 
 declare -a VALUES_FILES=()
-declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "edge-infra" "cert-manager" "alb-controller" "external-dns" "straiker-edge" "observability")
+# edge-infra and alb-controller run before the application charts: foundation's internal NLB (--saas-auth) and the bridge receiver's load
+# balancer are made by the AWS Load Balancer Controller, and the release's --wait would time out (or the phase block) without it.
+declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
 declare -a RUN_PHASES=()
 
 CURRENT_PHASE=""
@@ -879,9 +917,21 @@ Options:
                                    Secrets Manager. Remembered in install state; required by phase 'straiker-core'.
   --reset-admin-password           Set the first admin's Cognito password again from Secrets Manager (recovery).
   --rotate-admin-password          Generate a new password for the first admin (kept in Secrets Manager) and set it.
-  --saas-frontend                  With --data-layer: also create the AWS backends of the SaaS frontend (DynamoDB
-                                   environment + guardrail tables, Kinesis audit stream) and a Pod Identity role for
-                                   the frontend. Remembered in install state; needs a SaaS-style frontend image.
+  --bridge-exposure <private|public>  With --pathfinder: who can reach the Skywalker bridge receiver. private (default): internal NLB,
+                                   VPC only. public: internet-facing NLB (set --bridge-allowed-cidrs). Remembered in install state.
+  --bridge-domain <name>           The bridge receiver's host name, such as sink.customer.com (default sink.<--custom-domain>). The installer
+                                   points it at the load balancer (Route53 zone in this account) or prints the record to add.
+  --bridge-cert-arn <arn>          Your ACM certificate (in the cluster's region) for that name. Without it the installer issues one for
+                                   --bridge-domain (DNS validation; the record goes to the Route53 zone or is printed). The NLB terminates TLS.
+  --bridge-allowed-cidrs <a,b>     With --bridge-exposure public: source ranges the receiver accepts (comma-separated). Empty = any
+                                   address (a warning is logged).
+  --pathfinder                     With --data-layer: also create the AWS backends of the pathfinder suite as SaaS runs
+                                   them (SQS work and ingest queues, Kinesis turns / turns-flagged / detection-events
+                                   streams, kb-artifacts / skywalker / cosmos buckets) and Pod Identity roles for pathfinder,
+                                   3rd-party ingest-api and agent-scanner. Remembered in install state.
+  --surveyor                       With --data-layer: also create surveyor's blob bucket, a "prism" Aurora database and Pod
+                                   Identity roles (prism, job-watcher, scanner jobs), and install surveyor (MCP server, model and
+                                   skill scans) with platform-services. Remembered in install state.
   --defend-engine v3               Accepted and ignored (Argus v1 was removed; Argus v3 is the only detection engine and runs on
                                    the AWS data tier). v1 is refused.
   --inference-profile <production|test>
@@ -970,6 +1020,17 @@ Options:
                                    (alias <cluster>-ebs) instead of the AWS-managed default. FRESH installs only: on a running cluster it would
                                    replace every node, so the flag is then ignored (ENCRYPT_NODE_VOLUMES_FORCE=true overrides). Creates the Auto
                                    Scaling service-linked role when the account has none. Decided once and remembered.
+  --saas-auth                      With --data-layer: sign-in as in SaaS. Cognito Lambda triggers (pre-authentication, pre-sign-up, pre-token-generation
+                                   and the three CUSTOM_AUTH triggers) on the pool, foundation behind an internal NLB for them, and the api-gateway on
+                                   Cognito (user tokens from the pool, PAT exchange through CUSTOM_AUTH). Needs --cognito-lambda-zip. Remembered.
+                                   Phases: aws-data (security groups, secret containers), platform-services (NLB, gateway), cognito-triggers (zip upload,
+                                   secrets, triggers). The console's own session stays accepted by the gateway next to Cognito tokens.
+  --no-saas-auth                   Back out of --saas-auth: the next phase aws-data removes the Cognito triggers; the next platform-services puts the
+                                   gateway back on its own tokens. Keeps the security groups, secret containers and the uploaded zip.
+  --saas-auth-skip-admin-check     Phase cognito-triggers: enable the triggers even if the first admin is not an active user in foundation (it then
+                                   cannot sign in with email and password).
+  --cognito-lambda-zip <path>      foundation's environment-api lambda.zip (scripts/build-cognito-lambda-zip.sh builds it). Uploaded to the install's
+                                   state bucket; only read with --saas-auth. Optional in a release bundle: lambda/cognito-lambda.zip is used.
   --ascend-adjustment-worker       Run Ascend's adjustment worker (applies finding disputes to reports; always one replica). Needs an iris image
                                    that contains run_adjustment_worker.py (onprem-v2026.11.18 or newer). Remembered; off by default.
   --bifrost-postgres               Bifrost keeps its configuration and request logs in its Postgres database (needed to share state
@@ -996,7 +1057,8 @@ Options:
   --skip-sso-preflight             Skip the reachability / certificate checks of the SAML metadata or OIDC issuer
                                    (use when this machine cannot reach a provider that AWS can).
   --ses-domain <domain>            With --data-layer: sending domain in Amazon SES. Cognito invitations / password
-                                   resets come from no-reply@<domain>, connect from notifications@<domain>. DNS
+                                   resets come from no-reply@<domain>, connect from notifications@<domain> (not with
+                                   --dns-mode private: connect sends no email there). DNS
                                    records are created in a Route53 zone of this account (found automatically,
                                    or created for the domain: delegate its NS records from the parent zone).
                                    New SES accounts are in the sandbox until AWS grants production access.
@@ -1007,6 +1069,23 @@ Options:
                                    this account's Cognito and connect to use it.
   --ses-from <address>             The From address on that identity (Cognito mail; connect uses it too).
   --ses-configuration-set <name>   Optional SES configuration set (this account and region) for Cognito's mail.
+  --connect-oauth-redirect-url <url>
+                                   Optional. Slack/Teams OAuth for connect: the public https base URL the provider sends the
+                                   browser back to (for example https://api.<domain>). Set with --connect-oauth-state-secret-file.
+  --connect-oauth-return-url <url> Optional. Where connect sends the user after linking (for example
+                                   https://straiker.<domain>/settings/connectors).
+  --connect-oauth-state-secret-file <file>
+                                   Optional. File holding the key (at least 32 characters, for example `openssl rand -hex 32`) that
+                                   signs the OAuth state. Stored in Secrets Manager <cluster>/platform/connect-oauth.
+  --connect-oauth-use-existing-secret
+                                   Optional, instead of the file: you created that Secrets Manager entry yourself (same account and
+                                   region), as JSON {"CONNECT_OAUTH_STATE_SECRET":"<32+ characters>"}. The installer checks it and
+                                   writes nothing. Excludes --connect-oauth-state-secret-file.
+                                   connect's OAuth is on when a state secret is given (either way). The two URLs then default to
+                                   https://api.<domain> (or --gateway-domain) and https://straiker.<domain>/settings/connectors;
+                                   pass them only to override. With no secret flag, it stays off. The Slack/Teams app credentials
+                                   are separate; the installer prints the redirect URIs to register. On an existing install add
+                                   --rerun-phase data-bootstrap --rerun-phase platform-services to apply it.
   --custom-domain <domain>         Used when --edge-type none, alb, or tailscale is selected.
                                    Sets straiker-core's/straiker-ascend's
                                    OIDC-redirect-URI/CORS overrides to
@@ -1537,7 +1616,9 @@ Installer phases:
   8c) platform-services   - (AWS data tier) install the vendored platform charts
                              (charts/platform-<svc>, overlay values-onprem.yaml) from the ECR mirror:
                              PLATFORM_SERVICES, default "foundation databridge portico api-gateway", plus registry and
-                             grid with --data-layer (they need ClickHouse). connect needs SES, so it is opt-in.
+                             grid with --data-layer (they need ClickHouse), plus connect and policy-consumer (controls enforcement;
+                             creates the policy.turns topic and alerts through connect). connect's email delivery uses
+                             SES: on by default, off with --dns-mode private (no SES grant, no From address).
   8d) ingest              - (AWS data tier) install chart 'straiker-ingest': Redpanda Connect
                              streams s6r.events / s6r.findings / platform.audit -> ClickHouse grid.* landing
                              tables (MSK SASL/IAM; rejects go to <topic>.dlq). Replaces the ClickPipes Kafka pipes.
@@ -2047,6 +2128,22 @@ parse_args() {
         ENCRYPT_NODE_VOLUMES=true
         shift
         ;;
+      --saas-auth)
+        SAAS_AUTH=true
+        shift
+        ;;
+      --cognito-lambda-zip)
+        COGNITO_LAMBDA_ZIP=${2:-}
+        shift 2
+        ;;
+      --no-saas-auth)
+        NO_SAAS_AUTH=true
+        shift
+        ;;
+      --saas-auth-skip-admin-check)
+        SAAS_AUTH_SKIP_ADMIN_CHECK=true
+        shift
+        ;;
       --no-iris-grader-mint)
         NO_IRIS_GRADER_MINT=true
         shift
@@ -2113,8 +2210,28 @@ parse_args() {
         DISABLE_MODELS=${2:-}
         shift 2
         ;;
-      --saas-frontend)
-        SAAS_FRONTEND=true
+      --pathfinder)
+        PATHFINDER=true
+        shift
+        ;;
+      --bridge-exposure)
+        BRIDGE_EXPOSURE=${2:-}
+        shift 2
+        ;;
+      --bridge-cert-arn)
+        BRIDGE_CERT_ARN=${2:-}
+        shift 2
+        ;;
+      --bridge-domain)
+        BRIDGE_DOMAIN=${2:-}
+        shift 2
+        ;;
+      --bridge-allowed-cidrs)
+        BRIDGE_ALLOWED_CIDRS=${2:-}
+        shift 2
+        ;;
+      --surveyor)
+        SURVEYOR=true
         shift
         ;;
       --gateway-exposure)
@@ -2225,6 +2342,22 @@ parse_args() {
       --ses-from)
         SES_FROM=${2:-}
         shift 2
+        ;;
+      --connect-oauth-redirect-url)
+        CONNECT_OAUTH_REDIRECT_URL=${2:-}
+        shift 2
+        ;;
+      --connect-oauth-return-url)
+        CONNECT_OAUTH_RETURN_URL=${2:-}
+        shift 2
+        ;;
+      --connect-oauth-state-secret-file)
+        CONNECT_OAUTH_STATE_SECRET_FILE=${2:-}
+        shift 2
+        ;;
+      --connect-oauth-use-existing-secret)
+        CONNECT_OAUTH_USE_EXISTING_SECRET=true
+        shift
         ;;
       --ses-configuration-set)
         SES_CONFIGURATION_SET=${2:-}
@@ -2429,6 +2562,31 @@ on_interrupt() {
   exit 130
 }
 
+# After a failed Helm command (typically `--wait` ending in "context deadline exceeded"): say which pods are not running and why.
+# Without this the operator sees only the timeout and has to run kubectl to find, for example, "untolerated taint(s)". Best effort:
+# never fails, and prints nothing when kubectl cannot reach the cluster or every pod is fine.
+report_stuck_pods() {
+  command -v kubectl >/dev/null 2>&1 || return 0
+  local not_ready ns pod status line msg shown=0
+  not_ready="$(kubectl --request-timeout=15s get pods -A --no-headers 2>/dev/null \
+    | awk '$4 != "Running" && $4 != "Completed" && $4 != "Succeeded" { print $1, $2, $4 }' | head -10 || true)"
+  [[ -n "${not_ready}" ]] || return 0
+  echo "       Pods that are not running (the failed Helm step was most likely waiting for these):" >&2
+  while read -r ns pod status; do
+    [[ -n "${pod}" ]] || continue
+    line="${ns}/${pod}: ${status}"
+    msg="$(kubectl --request-timeout=15s get events -n "${ns}" --field-selector "involvedObject.name=${pod}" \
+      -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | tail -1 || true)"
+    [[ -z "${msg}" ]] || line="${line} - ${msg}"
+    echo "         ${line}" >&2
+    if [[ "${msg}" == *"untolerated taint"* && ${shown} -eq 0 ]]; then
+      echo "         Every node has a taint this pod does not tolerate (the system nodes carry CriticalAddonsOnly): the chart needs a toleration." >&2
+      shown=1
+    fi
+  done <<<"${not_ready}"
+  return 0
+}
+
 # EXIT handler: a command that fails under `set -e` ends the installer with no message and leaves its phase "in_progress" (seen on
 # the first clean install: a ConfigMap read in platform-services). Name the failing command and function, and mark the phase
 # failed so state, --status and the wrapper show it. Phases that already recorded blocked/failed, interrupts and clean exits are
@@ -2442,6 +2600,7 @@ on_exit_report() {
   set_phase_status "${CURRENT_PHASE}" "failed" "${message}" 2>/dev/null || true
   set_install_status "failed" "${message}" 2>/dev/null || true
   echo "ERROR: ${message}" >&2
+  [[ "${cmd}" == *helm* ]] && report_stuck_pods
   echo "       Re-run the same command after fixing this; the phase starts again from its beginning." >&2
   return 0
 }
@@ -3862,26 +4021,76 @@ phase_aws_data() {
   [[ "${AURORA_LAYOUT}" == split ]] && aurora_clusters_var='{platform={min_capacity=2,max_capacity=16},ascend={min_capacity=1,max_capacity=8}}'
 
   # platform-sa grants follow the services being installed: databridge delivers into customer
-  # accounts (sts:AssumeRole), connect sends email (SES).
+  # accounts (sts:AssumeRole), connect sends email (SES) unless --dns-mode private.
   local platform_assume_roles=false platform_ses_send=false
   [[ " ${PLATFORM_SERVICES} " == *" databridge "* ]] && platform_assume_roles=true
-  [[ " ${PLATFORM_SERVICES} " == *" connect "* ]] && platform_ses_send=true
+  [[ " ${PLATFORM_SERVICES} " == *" connect "* ]] && connect_ses_enabled && platform_ses_send=true
 
-  # SaaS frontend backends: remembered, one-way (a later run without the flag must not make Terraform destroy them).
-  [[ "${SAAS_FRONTEND}" == "true" ]] && set_metadata "saas_frontend" "true"
+  # Pathfinder backends: remembered, one-way (a later run without the flag must not make Terraform destroy the queues and buckets).
+  [[ "${PATHFINDER}" == "true" ]] && set_metadata "pathfinder" "true"
+  # Surveyor: remembered, one-way, like the others.
+  [[ "${SURVEYOR}" == "true" ]] && set_metadata "surveyor" "true"
+  local surveyor_on=false surveyor_identities=""
+  if [[ "$(get_metadata "surveyor")" == "true" ]]; then
+    surveyor_on=true
+    # Service accounts as the surveyor chart names them (straiker-prism, straiker-job-watcher, straiker-scanner-worker).
+    surveyor_identities='"surveyor-prism": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-prism",
+      "surveyor_data": true
+    },
+    "surveyor-job-watcher": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-job-watcher",
+      "surveyor_data": true
+    },
+    "surveyor-worker": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-scanner-worker",
+      "surveyor_data": true
+    },'
+  fi
+  local pathfinder_on=false pathfinder_identities=""
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then
+    pathfinder_on=true
+    # Service accounts as the SaaS pathfinder charts name them (the charts' ServiceAccounts must match).
+    pathfinder_identities='"pathfinder": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-pathfinder-sa",
+      "pathfinder_data": true
+    },
+    "3p-ingest-api": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-3p-ingest-api-sa",
+      "secret_prefixes_read": ["'"${CLUSTER_NAME}"'/platform/"],
+      "pathfinder_data": true
+    },
+    "3p-scanner": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-3p-scanner-sa",
+      "pathfinder_data": true
+    },
+    "bridge": {
+      "namespace": "'"${INFRA_NAMESPACE}"'",
+      "service_account": "straiker-bridge-sa",
+      "bridge_data": true
+    },'
+  fi
   # The frontend always gets a role: the console's user management calls the Cognito admin APIs (without a role the
-  # pod would run as the node role and be refused). SaaS backends are added to it with --saas-frontend.
-  local saas_frontend_on=false saas_frontend_data=false
-  if [[ "$(get_metadata "saas_frontend")" == "true" ]]; then
-    saas_frontend_on=true
-    saas_frontend_data=true
+  # pod would run as the node role and be refused). It also reads and writes the DynamoDB tables and puts the audit records.
+  # --saas-auth: containers for the two plain-string secrets the Cognito triggers read by name (values: phase cognito-triggers).
+  local saas_auth_secrets=""
+  if saas_auth_provisioned; then
+    saas_auth_secrets='"platform/cognito/pat-exchange-assertion-secret": { "description": "PAT exchange assertion secret (plain string, shared with the api-gateway); read by the Cognito triggers" },
+    "platform/platform-internal-s2s-key": { "description": "Foundation internal S2S key (plain string); read by the Cognito triggers", "password_length": 48 },'
   fi
   local saas_frontend_identity='"frontend": {
       "namespace": "'"${INFRA_NAMESPACE}"'",
       "service_account": "straiker-frontend",
       "cognito_admin": true,
       "ses_send": true,
-      "saas_frontend_data": '"${saas_frontend_data}"'
+      "artifacts_read": true,
+      "saas_frontend_data": true
     },'
 
   # Argus v3 engine role (chart straiker-argus-v3's ServiceAccount): Bedrock for its context reviewer. Same grant as the SaaS
@@ -3899,6 +4108,8 @@ phase_aws_data() {
 {
   "pod_identities": {
     ${saas_frontend_identity}
+    ${pathfinder_identities}
+    ${surveyor_identities}
     "data-bootstrap": {
       "namespace": "${INFRA_NAMESPACE}",
       "service_account": "straiker-data",
@@ -3942,6 +4153,7 @@ phase_aws_data() {
     }
   },
   "secrets": {
+    ${saas_auth_secrets}
     "platform/shared": {
       "description": "Shared service keys and bootstrap admin login (Secret straiker-secrets); synced to K8s by External Secrets",
       "generated_keys": [$(printf '"%s",' ${SHARED_SECRET_PROPS} | sed 's/,$//')]
@@ -3962,7 +4174,7 @@ phase_aws_data() {
     },
     "db/passwords": {
       "description": "Aurora role passwords (foundation, registry, ...); synced to K8s by External Secrets",
-      "generated_keys": [$(printf '"%s",' ${DB_PASSWORD_ROLES} | sed 's/,$//')]
+      "generated_keys": [$(printf '"%s",' $(db_password_roles) | sed 's/,$//')]
     },
     "platform/api-gateway": {
       "description": "api-gateway key bundle; PLATFORM_VALIDATE_KEY and SYS__ARGUS_INTERNAL_S2S_KEY are shared with foundation/registry/argus",
@@ -3993,8 +4205,31 @@ EOF
   TF_VAR_ses_domains="$(ses_domains_json)"
   TF_VAR_ses_existing="$(ses_existing_json)"
   export TF_VAR_ses_domains TF_VAR_ses_existing
-  if [[ "${saas_frontend_on}" == "true" ]]; then TF_VAR_saas_frontend='{}'; else TF_VAR_saas_frontend='null'; fi
-  export TF_VAR_saas_frontend
+  if [[ "${pathfinder_on}" == "true" ]]; then TF_VAR_pathfinder='{}'; else TF_VAR_pathfinder='null'; fi
+  export TF_VAR_pathfinder
+  if [[ "${surveyor_on}" == "true" ]]; then TF_VAR_surveyor='{}'; else TF_VAR_surveyor='null'; fi
+  export TF_VAR_surveyor
+  # --saas-auth: the security groups first (foundation's internal load balancer needs its own before it exists), the triggers
+  # themselves once the zip is uploaded and the load balancer has an address (phase cognito-triggers re-runs this phase).
+  TF_VAR_cognito_trigger_network=false
+  TF_VAR_cognito_triggers=null
+  # Once created, the security groups stay after --no-saas-auth (foundation's NLB may still use one; destroying it would fail).
+  saas_auth_provisioned && TF_VAR_cognito_trigger_network=true
+  saas_auth_on && TF_VAR_cognito_triggers="$(cognito_triggers_json)"
+  # Client credentials as in SaaS (Frankfurt's resource servers and scopes): one S2S app client "api" with every scope; its id and
+  # secret land in Secrets Manager <cluster>/cognito/s2s/api (scripts/api-client.sh shows them).
+  TF_VAR_cognito_resource_servers='{}'
+  TF_VAR_cognito_s2s_clients='{}'
+  if saas_auth_on; then
+    TF_VAR_cognito_resource_servers='{
+      "compass":      {"name": "Compass",      "scopes": {"read": "Read Only", "admin": "admin task only", "write": "Write Only"}},
+      "detection_v2": {"name": "Pathfinder",   "scopes": {"read": "Read Only", "write": "Read and Write"}},
+      "findings":     {"name": "Findings API", "scopes": {"write": "Add Findings"}},
+      "policy":       {"name": "Policy API",   "scopes": {"read": "Read Only", "admin": "Management CRUD"}}
+    }'
+    TF_VAR_cognito_s2s_clients='{"api": {"scopes": ["compass/admin", "compass/read", "compass/write", "detection_v2/read", "detection_v2/write", "findings/write", "policy/admin", "policy/read"]}}'
+  fi
+  export TF_VAR_cognito_trigger_network TF_VAR_cognito_triggers TF_VAR_cognito_resource_servers TF_VAR_cognito_s2s_clients
   # Cognito needs its service-linked role (email.cognito-idp.amazonaws.com) to send through SES. Create it only when the
   # account has none; when it exists, keep creating it only if THIS install's Terraform state owns it (otherwise a later
   # "exists" would make Terraform destroy a role it created, and an unowned one would fail with "has been taken").
@@ -4016,8 +4251,11 @@ EOF
   ses_configured || invite_url="$(app_origin)"
 
   # $1 = cognito_use_ses (true once the SES identity is verified).
+  # STRAIKER_TF_PLAN_ONLY=true: plan with exactly the same variables, apply nothing (the phase stops after the plan).
   data_apply() {
-    tofu -chdir="${DATA_DIR}" apply -auto-approve -input=false \
+    local -a verb=(apply -auto-approve)
+    [[ "${STRAIKER_TF_PLAN_ONLY:-}" == true ]] && verb=(plan)
+    tofu -chdir="${DATA_DIR}" "${verb[@]}" -input=false \
       -var="region=${AWS_REGION}" \
       -var="cluster_name=${CLUSTER_NAME}" \
       -var="vpc_id=${vpc_id}" \
@@ -4036,6 +4274,10 @@ EOF
   local use_ses=false
   ses_identity_verified && use_ses=true
   data_apply "${use_ses}"
+  if [[ "${STRAIKER_TF_PLAN_ONLY:-}" == true ]]; then
+    mark_phase_blocked "Plan only (STRAIKER_TF_PLAN_ONLY=true): nothing was applied. Review the plan above, then run the same command without it."
+    return
+  fi
   if [[ -n "$(get_metadata "ses_existing_arn")" && "${use_ses}" != "true" ]]; then
     log "The customer's SES identity $(get_metadata "ses_existing_arn") is not verified for sending: Cognito keeps its default sender; fix the identity, then re-run phase aws-data."
   fi
@@ -4112,13 +4354,31 @@ EOF
   for cf in pool_id issuer client_id secret_name admin_secret_name saml_acs_url entity_id oidc_redirect_uri; do
     set_metadata "cognito_${cf}" "$(printf '%s' "${cognito_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("main",{}).get("'"${cf}"'",""))' 2>/dev/null || true)"
   done
+  if saas_auth_on; then
+    set_metadata "cognito_lambda_sg" "$(tofu -chdir="${DATA_DIR}" output -json cognito_trigger_network 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("lambda_security_group_id",""))' 2>/dev/null || true)"
+    set_metadata "cognito_u2s_client_id" "$(tofu -chdir="${DATA_DIR}" output -raw cognito_u2s_client_id 2>/dev/null || true)"
+    set_metadata "cognito_s2s_secret" "$(tofu -chdir="${DATA_DIR}" output -json cognito_s2s_clients 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("api",{}).get("secret_name",""))' 2>/dev/null || true)"
+    set_metadata "foundation_nlb_sg" "$(tofu -chdir="${DATA_DIR}" output -json cognito_trigger_network 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("nlb_security_group_id",""))' 2>/dev/null || true)"
+  fi
   write_sso_handoff
-  if [[ "${saas_frontend_on}" == "true" ]]; then
-    local saas_json
-    saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
-    for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
-      set_metadata "saas_${cf}" "$(printf '%s' "${saas_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("'"${cf}"'",""))' 2>/dev/null || true)"
+  local saas_json cf
+  saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
+  for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
+    set_metadata "saas_${cf}" "$(printf '%s' "${saas_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("'"${cf}"'",""))' 2>/dev/null || true)"
+  done
+  set_metadata "artifacts_bucket" "$(tofu -chdir="${DATA_DIR}" output -raw artifacts_bucket 2>/dev/null || true)"
+  if [[ "${pathfinder_on}" == "true" ]]; then
+    # Queue URLs, stream names and bucket names for the pathfinder charts (read back with get_metadata "pathfinder_<name>").
+    local pf_json pf_key
+    pf_json="$(tofu -chdir="${DATA_DIR}" output -json pathfinder 2>/dev/null || echo '{}')"
+    for pf_key in queue_urls.pathfinder queue_urls.ingest stream_names.turns stream_names.turns-flagged stream_names.detection-events \
+      stream_arns.turns stream_arns.turns-flagged stream_arns.detection-events \
+      bucket_names.kb-artifacts bucket_names.skywalker bucket_names.cosmos; do
+      set_metadata "pathfinder_${pf_key//./_}" "$(printf '%s' "${pf_json}" | python3 -c 'import json,sys; g,k=sys.argv[1].split(".",1); print(((json.load(sys.stdin) or {}).get(g) or {}).get(k,""))' "${pf_key}" 2>/dev/null || true)"
     done
+  fi
+  if [[ "${surveyor_on}" == "true" ]]; then
+    set_metadata "surveyor_blob_url" "$(tofu -chdir="${DATA_DIR}" output -json surveyor 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("blob_url",""))' 2>/dev/null || true)"
   fi
   local ses_json
   ses_json="$(tofu -chdir="${DATA_DIR}" output -json ses_domains 2>/dev/null || echo '{}')"
@@ -4965,7 +5225,7 @@ EOF
 
 # Aurora role passwords and the platform-internal S2S key (charts/straiker-data reads both).
 ensure_db_passwords_secret() {
-  ensure_synced_secret straiker-db-passwords "${CLUSTER_NAME}/db/passwords" straiker-db-dsn "PASSWORD_%s" "${DB_PASSWORD_ROLES}" || return 1
+  ensure_synced_secret straiker-db-passwords "${CLUSTER_NAME}/db/passwords" straiker-db-dsn "PASSWORD_%s" "$(db_password_roles)" || return 1
   ensure_synced_secret platform-keys "${CLUSTER_NAME}/platform/keys" platform-secret "%s" "PLATFORM_INTERNAL_S2S_API_KEY"
 }
 
@@ -5128,6 +5388,14 @@ phase_data_bootstrap() {
     --set-string "msk.bootstrapBrokers=${brokers//,/\\,}"
   )
   data_sets+=(${aurora_sets[@]+"${aurora_sets[@]}"})
+  # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
+  if [[ "$(get_metadata "surveyor")" == "true" ]]; then
+    data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
+  fi
+  # pathfinder's ingest-api and agent-scanner database (key AGENT_SCANNER_DATABASE_CONNECTION_STRING).
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then
+    data_sets+=(--set-string "databases.agent_scanner.envKey=AGENT_SCANNER_DATABASE_CONNECTION_STRING")
+  fi
   # split layout: the iris (Ascend) and bifrost databases live on the "ascend" cluster. Only then: with one cluster they stay on "platform".
   if [[ "$(get_metadata "aurora_layout")" == "split" && -n "$(get_metadata "aurora_ascend_endpoint")" ]]; then
     data_sets+=(--set "databases.iris.cluster=ascend" --set "databases.bifrost.cluster=ascend")
@@ -5136,6 +5404,10 @@ phase_data_bootstrap() {
   # straiker-db-dsn and platform-secret are ExternalSecrets reading Secrets Manager (like SaaS). ClickHouse
   # host/port are not secret: passed as values from the live clickhouse-credentials Secret.
   data_sets+=(--set "eso.enabled=true" --set-string "eso.smPrefix=${CLUSTER_NAME}")
+  # Optional connect OAuth state secret: its Secrets Manager entry is read into platform-secret (CONNECT_OAUTH_STATE_SECRET).
+  if [[ "$(get_metadata "connect_oauth_state_secret")" == "true" ]]; then
+    data_sets+=(--set "platform.connectOauth.enabled=true")
+  fi
   if kubectl get secret clickhouse-credentials -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
     local chk
     for chk in host ddlHost nativePort; do
@@ -5337,6 +5609,286 @@ gateway_via_alb() {
   [[ "${EDGE_TYPE}" == "xalb" && "$(get_metadata "gateway_exposure")" == "public" ]]
 }
 
+# ---- SaaS-style sign-in (--saas-auth): Cognito Lambda triggers ----------------------------------------------------------------
+# The triggers are foundation's environment-api Lambdas, as in SaaS (terraform/aws/data/cognito_triggers.tf). They resolve users through
+# foundation's internal NLB, which exists only after platform-services, so: phase aws-data creates the security groups and the two
+# secret containers; platform-services installs foundation with the NLB and the gateway on Cognito; this phase uploads the zip, fills the
+# secrets, waits for the NLB address and re-applies the data module with the triggers.
+saas_auth_on() { [[ "$(get_metadata "saas_auth")" == "true" ]]; }
+# --saas-auth was on at some point: its security groups and secret containers exist and stay (state), even after --no-saas-auth.
+saas_auth_provisioned() { saas_auth_on || [[ -n "$(get_metadata "foundation_nlb_sg")" ]]; }
+
+# An ELB name is at most 32 characters and cannot start with "internal-".
+foundation_nlb_name() { local n="${CLUSTER_NAME}-foundation-nlb"; printf '%s' "${n:0:32}"; }
+# True when the AWS Load Balancer Controller is running (ours: phase alb-controller, or an existing one). A Service with
+# loadBalancerClass service.k8s.aws/nlb gets no address without it, and helm --wait would then time out on it.
+lb_controller_present() {
+  kubectl get deploy "${ALB_CONTROLLER_RELEASE}" -n "${ALB_CONTROLLER_NAMESPACE}" >/dev/null 2>&1 \
+    || kubectl get ingressclass alb >/dev/null 2>&1
+}
+
+remember_saas_auth() {
+  # Back out: the next aws-data run removes the triggers from the pool (and the next platform-services run puts the gateway back on
+  # its own tokens). Security groups and secret containers are kept.
+  if [[ "${NO_SAAS_AUTH}" == true ]]; then
+    set_metadata "saas_auth" "false"
+    set_metadata "cognito_triggers_ready" "false"
+    return 0
+  fi
+  [[ "${SAAS_AUTH}" == true ]] && set_metadata "saas_auth" "true"
+  if [[ -n "${COGNITO_LAMBDA_ZIP}" ]]; then
+    local abs
+    abs="$(cd "$(dirname "${COGNITO_LAMBDA_ZIP}")" 2>/dev/null && pwd)/$(basename "${COGNITO_LAMBDA_ZIP}")"
+    set_metadata "cognito_lambda_zip" "${abs}"
+  fi
+  return 0
+}
+
+# The cognito_triggers Terraform variable: null until the zip is uploaded and the NLB has an address (cognito_triggers_ready).
+cognito_triggers_json() {
+  if [[ "$(get_metadata "cognito_triggers_ready")" != "true" ]]; then printf 'null'; return; fi
+  python3 - "$(get_metadata "bootstrap_bucket")" "$(get_metadata "cognito_lambda_key")" "$(get_metadata "foundation_internal_url")" "${CLUSTER_NAME}" <<'PY'
+import json, sys
+bucket, key, url, cluster = sys.argv[1:5]
+print(json.dumps({
+    "lambda_code": {"bucket": bucket, "key": key},
+    "platform_authz": {"internal_base_url": url},
+    "pat_exchange_assertion_secret": f"{cluster}/platform/cognito/pat-exchange-assertion-secret",
+    "platform_internal_s2s_secret": f"{cluster}/platform/platform-internal-s2s-key",
+}))
+PY
+}
+
+# One value of a JSON key bundle in Secrets Manager.
+secret_bundle_value() { # $1 secret name, $2 key
+  aws secretsmanager get-secret-value --secret-id "$1" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$2" 2>/dev/null
+}
+
+# Ask foundation whether an email is a platform user, as the triggers will (/internal/platform/v3/authz/resolve, Bearer the internal S2S
+# key), through a short port-forward. Prints "<http code>|<status>|<roles>"; code 000 = foundation not reachable.
+foundation_resolve_user() { # $1 email, $2 S2S key
+  local port=18093 pf_pid out code body
+  kubectl port-forward -n "${INFRA_NAMESPACE}" svc/foundation "${port}:80" >/dev/null 2>&1 &
+  pf_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -m 2 -o /dev/null "http://127.0.0.1:${port}/healthz" 2>/dev/null && break
+    sleep 1
+  done
+  out="$(curl -s -m 10 -w '\n%{http_code}' -H "Authorization: Bearer $2" \
+    "http://127.0.0.1:${port}/internal/platform/v3/authz/resolve?email=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$1")" 2>/dev/null || true)"
+  kill "${pf_pid}" >/dev/null 2>&1 || true
+  wait "${pf_pid}" 2>/dev/null || true
+  code="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  printf '%s|%s\n' "${code:-000}" "$(printf '%s' "${body}" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin); print("%s|%s" % (d.get("status", ""), ",".join(d.get("roles") or [])))
+except Exception:
+    print("|")' 2>/dev/null)"
+}
+
+phase_cognito_triggers() {
+  if ! saas_auth_on; then
+    log "Skipping the Cognito triggers: --saas-auth is not set."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "--saas-auth not set."
+    return
+  fi
+  if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
+    mark_phase_blocked "--saas-auth is AWS-only."
+    return
+  fi
+  require_command aws
+  require_command kubectl
+  require_command tofu
+  ensure_k8s_ready_for_charts || return
+
+  local zip bucket sha key
+  zip="$(get_metadata "cognito_lambda_zip")"
+  # A release ships the trigger code inside the installer bundle (lambda/cognito-lambda.zip): use it when no --cognito-lambda-zip was given.
+  if [[ -z "${zip}" && -s "${REPO_ROOT}/lambda/cognito-lambda.zip" ]]; then
+    zip="${REPO_ROOT}/lambda/cognito-lambda.zip"
+    set_metadata "cognito_lambda_zip" "${zip}"
+    log "Using the Cognito trigger code shipped with this release: ${zip}"
+  fi
+  if [[ -z "${zip}" || ! -s "${zip}" ]]; then
+    mark_phase_blocked "--saas-auth needs the Cognito trigger code: this installer bundle has no lambda/cognito-lambda.zip, so pass --cognito-lambda-zip PATH (foundation's environment-api lambda.zip; scripts/build-cognito-lambda-zip.sh builds it from the foundation repo)."
+    return
+  fi
+  bucket="$(get_metadata "bootstrap_bucket")"
+  [[ -n "${bucket}" ]] || { mark_phase_blocked "No bootstrap bucket in the install state; run phase eks-tfbe first."; return; }
+  if command -v sha256sum >/dev/null 2>&1; then sha="$(sha256sum "${zip}" | cut -c1-16)"; else sha="$(shasum -a 256 "${zip}" | cut -c1-16)"; fi
+  key="artifacts/cognito-triggers/${sha}/lambda.zip"
+  if aws s3api head-object --bucket "${bucket}" --key "${key}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+    log "Lambda zip already in s3://${bucket}/${key}."
+  else
+    log "Uploading the Lambda zip to s3://${bucket}/${key}..."
+    aws s3 cp "${zip}" "s3://${bucket}/${key}" --region "${AWS_REGION}" --only-show-errors || { mark_phase_blocked "Cannot upload the Lambda zip to s3://${bucket}/${key}."; return; }
+  fi
+
+  # The two plain-string secrets the triggers read by name (containers made by phase aws-data); values copied from the key bundles so
+  # they match the gateway's and foundation's.
+  local pat_secret s2s_secret pat_val s2s_val
+  pat_secret="${CLUSTER_NAME}/platform/cognito/pat-exchange-assertion-secret"
+  s2s_secret="${CLUSTER_NAME}/platform/platform-internal-s2s-key"
+  pat_val="$(secret_bundle_value "${CLUSTER_NAME}/platform/api-gateway" "PAT_EXCHANGE_ASSERTION_SECRET")"
+  s2s_val="$(secret_bundle_value "${CLUSTER_NAME}/platform/keys" "PLATFORM_INTERNAL_S2S_API_KEY")"
+  if [[ -z "${pat_val}" || -z "${s2s_val}" ]]; then
+    mark_phase_blocked "The key bundles ${CLUSTER_NAME}/platform/api-gateway and /platform/keys have no PAT_EXCHANGE_ASSERTION_SECRET / PLATFORM_INTERNAL_S2S_API_KEY yet; run phases aws-data and shared-secrets first."
+    return
+  fi
+  local sname sval
+  for sname in "${pat_secret}" "${s2s_secret}"; do
+    [[ "${sname}" == "${pat_secret}" ]] && sval="${pat_val}" || sval="${s2s_val}"
+    aws secretsmanager put-secret-value --secret-id "${sname}" --secret-string "${sval}" --region "${AWS_REGION}" >/dev/null 2>&1 \
+      || { mark_phase_blocked "Cannot write ${sname}: run phase aws-data with --saas-auth first (it creates the secret)."; return; }
+  done
+
+  # Preflight: with the triggers on, email/password sign-in needs the user in foundation's directory (pre-authentication), and a token
+  # without an active platform user carries no authority. The first admin is put there by foundation's bootstrapOperators; check it.
+  local admin res rcode rstatus rroles
+  admin="$(get_metadata "admin_email")"
+  if [[ -n "${admin}" ]]; then
+    res="$(foundation_resolve_user "${admin}" "${s2s_val}")"
+    IFS='|' read -r rcode rstatus rroles <<<"${res}"
+    if [[ "${rcode}" == "200" && "${rstatus}" == "active" ]]; then
+      log "Preflight: first admin ${admin} is an active platform user (roles: ${rroles:-none})."
+    elif [[ "${SAAS_AUTH_SKIP_ADMIN_CHECK}" == true ]]; then
+      log "WARNING: preflight could not confirm ${admin} as an active platform user (HTTP ${rcode}, status '${rstatus}'); continuing because of --saas-auth-skip-admin-check."
+    else
+      case "${rcode}" in
+        404) mark_phase_blocked "Preflight: ${admin} is not in foundation's user directory, so the Cognito triggers would refuse their sign-in. Foundation creates it at start from authz.bootstrapOperators, which platform-services sets from the admin email with --saas-auth: re-run phase platform-services, or invite the user on the Users page, then re-run this phase. Override: --saas-auth-skip-admin-check." ;;
+        200) mark_phase_blocked "Preflight: ${admin} is in foundation but '${rstatus}', not active: it would sign in with no authority. Activate it, then re-run. Override: --saas-auth-skip-admin-check." ;;
+        *) mark_phase_blocked "Preflight: cannot ask foundation about ${admin} (HTTP ${rcode}): check 'kubectl get pods -n ${INFRA_NAMESPACE} -l app.straiker.io/app=foundation'. Override: --saas-auth-skip-admin-check." ;;
+      esac
+      return
+    fi
+  else
+    log "WARNING: no admin email in the install state: cannot check that an administrator can still sign in once the triggers are on."
+  fi
+  if [[ -n "$(get_metadata "sso_type")" ]]; then
+    log "NOTE: with the triggers, SSO users ($(get_metadata "sso_type"), $(get_metadata "sso_domains")) must be invited on the Users page before their first sign-in; pre-sign-up refuses unknown users (SaaS behaviour). The console no longer creates them on first sign-in."
+  fi
+
+  # Foundation's internal NLB (added by platform-services when the load balancer controller was already running, otherwise here).
+  if ! kubectl get svc foundation-internal-nlb -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    if ! lb_controller_present; then
+      mark_phase_blocked "Foundation's internal NLB needs the AWS Load Balancer Controller, which is not installed: run phase alb-controller (after edge-infra), then re-run cognito-triggers."
+      return
+    fi
+    log "Adding foundation's internal NLB (the load balancer controller is running now)..."
+    helm upgrade foundation "${CHARTS_ROOT}/platform-foundation" --namespace "${INFRA_NAMESPACE}" --reuse-values --wait --timeout "${HELM_TIMEOUT}" \
+      --set "straiker.foundation.internalNlb.enabled=true" --set-string "straiker.foundation.internalNlb.name=$(foundation_nlb_name)" \
+      --set-string "straiker.foundation.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")" \
+      || { mark_phase_blocked "helm upgrade of foundation (internal NLB) failed: see above."; return; }
+  fi
+  local nlb_host="" try
+  log "Waiting for foundation's internal NLB (up to 10 minutes)..."
+  for try in $(seq 1 60); do
+    nlb_host="$(kubectl get svc foundation-internal-nlb -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+    [[ -n "${nlb_host}" ]] && break
+    sleep 10
+  done
+  if [[ -z "${nlb_host}" ]]; then
+    mark_phase_blocked "Foundation's internal NLB has no address: check 'kubectl get svc foundation-internal-nlb -n ${INFRA_NAMESPACE}' (needs the AWS Load Balancer Controller: phase alb-controller; and phase platform-services run with --saas-auth)."
+    return
+  fi
+  set_metadata "foundation_internal_url" "http://${nlb_host}"
+  set_metadata "cognito_lambda_key" "${key}"
+  set_metadata "cognito_triggers_ready" "true"
+
+  # Re-apply the data module: the six trigger functions, their roles, and the pool's lambda_config.
+  phase_aws_data || return
+  [[ "${INSTALL_BLOCKED}" == true ]] && return 0
+
+  local lc
+  lc="$(aws cognito-idp describe-user-pool --user-pool-id "$(get_metadata "cognito_pool_id")" --region "${AWS_REGION}" --query 'UserPool.LambdaConfig.PreTokenGeneration' --output text 2>/dev/null || true)"
+  if [[ -z "${lc}" || "${lc}" == "None" ]]; then
+    mark_phase_blocked "The pool has no pre-token-generation trigger after the apply; check the Terraform output above."
+    return
+  fi
+  log "Cognito triggers are on: pool $(get_metadata "cognito_pool_id") calls ${lc##*:}."
+}
+
+# The console's DynamoDB records (the SaaS item layout: platform/cognito-environment-api and the frontend's dynamo/schema.ts).
+# Every put is conditional (attribute_not_exists(pk)), so a re-run keeps what the console has changed since.
+#   put_console_item <table> <item-json>
+put_console_item() {
+  aws dynamodb put-item --table-name "$1" --region "${AWS_REGION}" \
+    --condition-expression 'attribute_not_exists(pk)' --item "$2" >/dev/null 2>&1 || true
+}
+
+# The first environment (straikerId 1 / environmentId 1): the api key the api-gateway and the pathfinder suite use
+# (api-gateway-env secret, created here when absent so the order of the phases does not matter).
+#   seed_console_env1 <table>
+seed_console_env1() {
+  local table=$1 env_key now
+  require_command aws
+  if ! kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create secret generic api-gateway-env -n "${INFRA_NAMESPACE}" \
+      --from-literal=env-key="$(openssl rand -hex 24)" >/dev/null
+  fi
+  env_key="$(kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.env-key}' | base64 -d)"
+  now="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+  put_console_item "${table}" "$(python3 -c '
+import json,sys
+k,now=sys.argv[1:3]
+print(json.dumps({"pk":{"S":"CUS#1"},"sk":{"S":"ENV#1"},"straikerId":{"N":"1"},"environmentId":{"N":"1"},"name":{"S":"Default environment"},
+  "insertionMode":{"S":"API"},"apiKey":{"S":k},"isSample":{"BOOL":False},"agentType":{"S":""},"tags":{"M":{}},"_ct":{"S":now},"_md":{"S":now}}))' "${env_key}" "${now}")"
+}
+
+# Hook packages for the console's coding-agent connector pages: vendored from SaaS (artifacts/), rewritten to this install's
+# gateway host and published into the artifacts bucket the frontend reads (AWS_ARTIFACTS_BUCKET). Idempotent.
+sync_console_artifacts() {
+  local bucket host
+  bucket="$(get_metadata "artifacts_bucket")"
+  host="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+  if [[ -z "${bucket}" || -z "${host}" ]]; then
+    log "WARNING: console download artifacts not published: $([[ -z "${bucket}" ]] && echo "artifacts bucket" || echo "gateway domain") unknown (run phase aws-data and set the gateway domain). The connector pages show no downloads until then."
+    return 0
+  fi
+  python3 "${SCRIPT_DIR}/sync-console-artifacts.py" "${REPO_ROOT}/artifacts" "${bucket}" "${AWS_REGION}" "${host}" \
+    || { log "WARNING: publishing the console download artifacts to ${bucket} failed; the connector pages show no downloads until it succeeds."; return 0; }
+}
+
+# The first admin, the customer, the pipeline's default environment/application (48/48, the ids every SaaS region uses: pathfinder
+# stamps traces without app context with them) and the id counters, which move past 48 so ids the console hands out never collide.
+#   seed_console_dynamodb <table> <admin-email> <customer-name>
+seed_console_dynamodb() {
+  local table=$1 admin_email=$2 customer_name=$3 item
+  seed_console_env1 "${table}"
+  while IFS= read -r item; do
+    put_console_item "${table}" "${item}"
+  done < <(python3 -c '
+import json,sys,subprocess,secrets
+email,name=sys.argv[1:3]
+now=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+ts={"_ct":{"S":now},"_md":{"S":now}}
+S=lambda v:{"S":v}; N=lambda v:{"N":str(v)}
+items=[
+ {"pk":S("customer"),"sk":S("CUS#1"),"name":S(name),"straikerId":N(1),"disablePasswordLogin":{"BOOL":True}},
+ {"pk":S("USER#"+email.lower().strip()),"sk":S("user"),"email":S(email.lower().strip()),"straikerId":N(1),"role":S("admin")},
+ {"pk":S("CUS#1"),"sk":S("ENV#48"),"straikerId":N(1),"environmentId":N(48),"name":S("Default environment"),"insertionMode":S("API"),
+  "apiKey":S(secrets.token_hex(24)),"isSample":{"BOOL":False},"agentType":S(""),"tags":{"M":{}}},
+ {"pk":S("APP#48"),"sk":S("APP#48"),"straikerId":N(1),"applicationId":N(48),"environmentId":N(48),"name":S("Default application"),
+  "description":S("Default for traces without an application"),"isMonitored":{"BOOL":True},"isKilled":{"BOOL":False},"applicationType":S("AI"),"isSample":{"BOOL":False}},
+ {"pk":S("sequence"),"sk":S("environmentId"),"counter":N(48)},
+ {"pk":S("sequence"),"sk":S("applicationId"),"counter":N(48)},
+]
+for i in items:
+  i.update(ts)
+  print(json.dumps(i))' "${admin_email}" "${customer_name}")
+  # put_console_item ignores "already exists"; anything else (access denied, wrong table) would only show later as "cannot sign in".
+  local user_key
+  user_key="$(python3 -c 'import json,sys; print(json.dumps({"pk":{"S":"USER#"+sys.argv[1].lower().strip()},"sk":{"S":"user"}}))' "${admin_email}")"
+  if ! aws dynamodb get-item --table-name "${table}" --region "${AWS_REGION}" --key "${user_key}" --query 'Item.pk.S' --output text 2>/dev/null | grep -q '^USER#' \
+    || ! aws dynamodb get-item --table-name "${table}" --region "${AWS_REGION}" --key '{"pk":{"S":"CUS#1"},"sk":{"S":"ENV#1"}}' --query 'Item.apiKey.S' --output text 2>/dev/null | grep -qv '^None$'; then
+    mark_phase_blocked "Could not write the console records to DynamoDB table ${table} (first admin or environment 1 missing after the seed): check this role's dynamodb:PutItem/GetItem on the table."
+    return 1
+  fi
+  log "Console records are in DynamoDB table ${table} (customer, first admin ${admin_email}, environments 1 and 48, application 48)."
+}
+
 install_api_gateway() {
   local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-api-gateway" tag tmp table
   require_command openssl
@@ -5354,12 +5906,6 @@ install_api_gateway() {
       --from-literal=client-secret="$(openssl rand -hex 32)" >/dev/null
     rm -rf "${tmp}"
   fi
-  if ! kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
-    kubectl create secret generic api-gateway-env -n "${INFRA_NAMESPACE}" \
-      --from-literal=env-key="$(openssl rand -hex 24)" >/dev/null
-  fi
-  local env_key
-  env_key="$(kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.env-key}' | base64 -d)"
 
   local -a mode_args=()
   # The console's signed session as a user login (see gateway_accepts_console_session): same Secret as the console.
@@ -5372,10 +5918,7 @@ install_api_gateway() {
     require_command aws
     log "api-gateway: full mode (DynamoDB table ${table})."
     # First environment (straikerId 1 / environmentId 1), created only if absent.
-    aws dynamodb put-item --table-name "${table}" --region "${AWS_REGION}" \
-      --condition-expression 'attribute_not_exists(pk)' \
-      --item "{\"pk\":{\"S\":\"ENV#1\"},\"sk\":{\"S\":\"META\"},\"apiKey\":{\"S\":\"${env_key}\"},\"environmentId\":{\"N\":\"1\"},\"straikerId\":{\"N\":\"1\"}}" \
-      >/dev/null 2>&1 || true
+    seed_console_env1 "${table}"
     mode_args+=(
       --set straiker.readonly.enabled=false
       --set-string "straiker.apiGateway.secretManager.secretName=${CLUSTER_NAME}/platform/api-gateway"
@@ -5389,8 +5932,25 @@ install_api_gateway() {
       --set-string "straiker.apiGateway.pat.mode=foundation"
       --set-string "straiker.apiGateway.foundation.baseUrl=http://foundation.${INFRA_NAMESPACE}.svc.cluster.local"
     )
+    # --saas-auth: the gateway on Cognito as in SaaS (user tokens from the pool's JWKS, PAT exchange through CUSTOM_AUTH on the
+    # frontend client, client credentials from the pool's domain). The console's own session stays accepted next to it.
+    if saas_auth_on && [[ -n "$(get_metadata "cognito_issuer")" && -n "$(get_metadata "cognito_u2s_client_id")" ]]; then
+      mode_args+=(
+        --set-string "straiker.apiGateway.oauth.mode=cognito"
+        --set-string "straiker.apiGateway.cognito.issuerUrl=$(get_metadata "cognito_issuer")"
+        --set-string "straiker.apiGateway.cognito.domain=straiker-${CLUSTER_NAME}.auth.${AWS_REGION}.amazoncognito.com"
+        --set-string "straiker.apiGateway.cognito.u2sClientId=$(get_metadata "cognito_u2s_client_id")"
+        --set-string "straiker.apiGateway.cognito.region=${AWS_REGION}"
+      )
+    fi
   else
     log "api-gateway: read-only mode (no DynamoDB table in state; run with --data-layer for full mode)."
+    if ! kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+      kubectl create secret generic api-gateway-env -n "${INFRA_NAMESPACE}" \
+        --from-literal=env-key="$(openssl rand -hex 24)" >/dev/null
+    fi
+    local env_key
+    env_key="$(kubectl get secret api-gateway-env -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.env-key}' | base64 -d)"
     # Static environment the gateway authenticates agents against (schema: api-gateway
     # deploy/k8s/straiker-readonly-environments.yaml). Created once; edit the ConfigMap to add environments.
     if ! kubectl get configmap straiker-readonly-environments -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
@@ -5476,7 +6036,7 @@ except Exception: pass')
   if [[ -n "${gw_subnets}" && "${service_exposure}" != "none" ]]; then
     cur_subnets="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-subnets}' 2>/dev/null || true)"
     if ! kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 || [[ -n "${cur_subnets}" ]]; then
-      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\,}")
+      gateway_subnet_args=(--set-string "straiker.apiGateway.service.subnets=${gw_subnets//,/\\,}")
     fi
   fi
   # Private DNS mode: ExternalDNS writes api.<domain> into the private zone from this annotation.
@@ -6604,6 +7164,120 @@ write_sso_handoff() {
   set_metadata "sso_handoff_file" "${file}"
 }
 
+# Optional Slack/Teams OAuth for connect. Nothing is set unless the customer passes a state secret: either a file
+# (--connect-oauth-state-secret-file, stored in Secrets Manager here) or an entry they created themselves
+# (--connect-oauth-use-existing-secret, checked and left untouched). The URLs are optional overrides: without them they are derived
+# from the domain (connect_oauth_url). Sets CONNECT_OAUTH_CHANGED when the stored secret changed, so phase platform-services
+# restarts connect (a URL change rolls the pods through helm on its own).
+remember_connect_oauth_settings() {
+  local url key meta prev
+  for key in redirect return; do
+    if [[ "${key}" == redirect ]]; then url="${CONNECT_OAUTH_REDIRECT_URL}"; else url="${CONNECT_OAUTH_RETURN_URL}"; fi
+    [[ -n "${url}" ]] || continue
+    if [[ ! "${url}" =~ ^https://[^[:space:],]+$ ]]; then
+      echo "ERROR: --connect-oauth-${key}-url must be an https URL without spaces or commas (got '${url}')." >&2
+      exit 1
+    fi
+    meta="connect_oauth_${key}_url"
+    prev="$(get_metadata "${meta}")"
+    if [[ "${prev}" != "${url}" ]]; then set_metadata "${meta}" "${url}"; CONNECT_OAUTH_CHANGED=true; fi
+  done
+
+  if [[ -n "${CONNECT_OAUTH_STATE_SECRET_FILE}" && "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" ]]; then
+    echo "ERROR: --connect-oauth-state-secret-file and --connect-oauth-use-existing-secret exclude each other." >&2
+    exit 1
+  fi
+  if [[ -n "${CONNECT_OAUTH_STATE_SECRET_FILE}" || "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" ]]; then
+    require_command python3
+    local secret sm_id tmp current
+    sm_id="${CLUSTER_NAME}/platform/connect-oauth"
+    current="$(secret_bundle_value "${sm_id}" CONNECT_OAUTH_STATE_SECRET || true)"
+    if [[ "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" ]]; then
+      # The customer created the entry: only check it (never write it), so a typo fails here and not as a silent OAuth outage.
+      if [[ -z "${current}" ]]; then
+        echo "ERROR: Secrets Manager entry ${sm_id} (region ${AWS_REGION}) is missing, unreadable, or has no CONNECT_OAUTH_STATE_SECRET key." >&2
+        echo "       Create it as JSON: aws secretsmanager create-secret --region ${AWS_REGION} --name ${sm_id} --secret-string \"{\\\"CONNECT_OAUTH_STATE_SECRET\\\":\\\"\$(openssl rand -hex 32)\\\"}\"" >&2
+        exit 1
+      fi
+      if [[ "${#current}" -lt 32 ]]; then
+        echo "ERROR: CONNECT_OAUTH_STATE_SECRET in ${sm_id} must be at least 32 characters." >&2
+        exit 1
+      fi
+      log "connect OAuth: using the existing state secret in Secrets Manager (${sm_id})."
+    else
+      if [[ ! -r "${CONNECT_OAUTH_STATE_SECRET_FILE}" ]]; then
+        echo "ERROR: cannot read --connect-oauth-state-secret-file ${CONNECT_OAUTH_STATE_SECRET_FILE}." >&2
+        exit 1
+      fi
+      secret="$(tr -d '\r\n' < "${CONNECT_OAUTH_STATE_SECRET_FILE}")"
+      if [[ "${#secret}" -lt 32 ]]; then
+        echo "ERROR: the connect OAuth state secret must be at least 32 characters (generate one with: openssl rand -hex 32)." >&2
+        exit 1
+      fi
+      if [[ "${current}" != "${secret}" ]]; then
+        tmp="$(mktemp)"
+        chmod 600 "${tmp}"
+        SECRET="${secret}" python3 -c 'import json,os; print(json.dumps({"CONNECT_OAUTH_STATE_SECRET": os.environ["SECRET"]}))' > "${tmp}"
+        if ! sm_put_secret_file "${sm_id}" "${tmp}"; then
+          rm -f "${tmp}"
+          echo "ERROR: could not store the connect OAuth state secret in Secrets Manager (${sm_id})." >&2
+          exit 1
+        fi
+        rm -f "${tmp}"
+        log "connect OAuth: state secret stored in Secrets Manager (${sm_id})."
+      fi
+    fi
+    # A changed secret (file) or an entry the customer may have rotated (existing) needs connect to re-read platform-secret.
+    if [[ "${CONNECT_OAUTH_USE_EXISTING_SECRET}" == "true" || "${current}" != "${secret:-}" ]]; then CONNECT_OAUTH_CHANGED=true; fi
+    set_metadata "connect_oauth_state_secret" "true"
+  fi
+
+  if [[ "$(get_metadata "connect_oauth_state_secret")" != "true" ]] \
+    && [[ -n "$(get_metadata "connect_oauth_redirect_url")" || -n "$(get_metadata "connect_oauth_return_url")" ]]; then
+    log "WARN  connect OAuth stays off without a state secret: pass --connect-oauth-state-secret-file or --connect-oauth-use-existing-secret."
+  fi
+}
+
+# The URL connect uses for OAuth, "redirect" (the public API base the provider sends the browser back to) or "return" (the console
+# page the user lands on afterwards). An explicit --connect-oauth-*-url (remembered) wins; otherwise, once a state secret is set,
+# it comes from the domain: the gateway host (--gateway-domain, else api.<domain>) and https://straiker.<domain>/settings/connectors.
+# Prints nothing when OAuth is off or no domain is known (then connect's OAuth stays off).
+connect_oauth_url() { # $1 redirect|return
+  local explicit domain gw
+  explicit="$(get_metadata "connect_oauth_${1}_url")"
+  if [[ -n "${explicit}" ]]; then printf '%s' "${explicit}"; return 0; fi
+  [[ "$(get_metadata "connect_oauth_state_secret")" == "true" ]] || return 0
+  domain="${CUSTOM_ORIGIN_DOMAIN:-$(get_metadata "custom_domain")}"
+  if [[ "${1}" == "return" ]]; then
+    [[ -n "${domain}" ]] && printf 'https://straiker.%s/settings/connectors' "${domain}"
+    return 0
+  fi
+  [[ "${GATEWAY_EXPOSURE:-$(get_metadata "gateway_exposure")}" != "none" ]] || return 0
+  gw="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
+  if [[ -z "${gw}" && -n "${domain}" ]]; then gw="api.${domain}"; fi
+  [[ -n "${gw}" ]] && printf 'https://%s' "${gw}"
+  return 0
+}
+
+# End-of-install note for connect's Slack/Teams OAuth: the redirect URIs the customer registers in their own Slack/Teams app.
+show_connect_oauth_info() {
+  [[ "$(get_metadata "connect_oauth_state_secret")" == "true" ]] || return 0
+  [[ " ${PLATFORM_SERVICES:-} " == *" connect "* ]] || return 0
+  local redirect return_url
+  redirect="$(connect_oauth_url redirect)"
+  return_url="$(connect_oauth_url return)"
+  log ""
+  if [[ -z "${redirect}" ]]; then
+    log "connect OAuth: no redirect URL could be derived (no domain known). Pass --connect-oauth-redirect-url <https url> to turn it on."
+    return 0
+  fi
+  log "connect OAuth (Slack/Teams) is on. Register these redirect URIs in your Slack/Teams app:"
+  log "  Slack : ${redirect%/}/public/v3/connect/oauth/slack/callback"
+  log "  Teams : ${redirect%/}/public/v3/connect/oauth/teams/callback"
+  log "  After linking, users return to: ${return_url:-the connect default page}"
+  log "  The Slack/Teams client ID and secret are entered in the console (Settings > Connectors)."
+}
+
 # Validates and remembers the SES domain, and decides once how its DNS is handled: an existing public Route53 zone of
 # this account (the longest zone name the domain falls under), else a zone created for the domain. The choice is
 # remembered: a zone created by Terraform must never be reclassified as "existing" (Terraform would destroy it).
@@ -7232,9 +7906,13 @@ by = {}
 for p in pods:
     if p["status"].get("phase") != "Running":
         continue
-    app = p["metadata"].get("labels", {}).get("app.straiker.io/app") or p["metadata"].get("labels", {}).get("app")
+    lab = p["metadata"].get("labels", {})
+    app = lab.get("app.straiker.io/app") or lab.get("app")
     if not app:
         continue
+    # A service can have several components (agent-scanner: scheduler and worker), each its own Deployment: judge each on its own.
+    if lab.get("app.straiker.io/component"):
+        app += "/" + lab["app.straiker.io/component"]
     by.setdefault(app, []).append(z.get(p["spec"].get("nodeName", ""), ""))
 for app, zs in sorted(by.items()):
     if len(zs) >= 2 and len(set(zs)) < 2:
@@ -7320,8 +7998,407 @@ mirrored_image_tag() {
     "${CHARTS_ROOT}/straiker-artifact/values.yaml"
 }
 
+# The gateway client of the pathfinder suite (pathfinder, ingest-api, agent-scanner, bridge): in SaaS one shared S2S client for all of
+# them (ACTIVE_S2S_COGNITO_CLIENT_ID / _SECRET), here the Cognito app client "api" that --saas-auth creates (id and secret in Secrets
+# Manager <cluster>/cognito/s2s/api). Sets S2S_CLIENT_ID / S2S_CLIENT_SECRET (empty, with a warning, without --saas-auth: the services
+# start but their calls to the gateway are refused).
+load_s2s_gateway_client() {
+  S2S_CLIENT_ID=""
+  S2S_CLIENT_SECRET=""
+  if saas_auth_on; then
+    S2S_CLIENT_ID="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
+    S2S_CLIENT_SECRET="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
+  fi
+  if [[ -z "${S2S_CLIENT_ID}" || -z "${S2S_CLIENT_SECRET}" ]]; then
+    log "WARNING: no gateway client for the pathfinder suite (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to the gateway will be refused."
+  fi
+}
+
 # Installs the vendored platform service charts (opt-in via --data-layer). Images come
 # from the customer's ECR mirror; DSNs/brokers/keys from platform-secret (straiker-data).
+# pathfinder's credentials, from the platform secrets (the chart's own Secret is skipped, see scripts/sync-pathfinder-chart.sh):
+# the internal API key it calls the console with, and the registry S2S key. Values for the model-provider keys and the S2S
+# client are empty on-prem (pathfinder falls back to the default detection mode and Bedrock).
+ensure_pathfinder_inputs() {
+  local internal_key registry_key
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  registry_key="$(kubectl get secret platform-secret -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PLATFORM_INTERNAL_S2S_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" || -z "${registry_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) or PLATFORM_INTERNAL_S2S_API_KEY (platform-secret) is missing. Run phases 'shared-secrets' and 'data-bootstrap' first."
+    return 1
+  fi
+  if [[ -z "$(get_metadata "pathfinder_queue_urls_pathfinder")" ]]; then
+    mark_phase_blocked "No pathfinder queue in install state. Run phase 'aws-data' with --pathfinder first."
+    return 1
+  fi
+  load_s2s_gateway_client
+  kubectl create secret generic pathfinder-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=S6R_INTERNALAPI_APIKEY="${internal_key}" \
+    --from-literal=S6R_REGISTRY_S2STOKEN="${registry_key}" \
+    --from-literal=S6R_OPENAI_APIKEY="" --from-literal=S6R_ANTHROPIC_APIKEY="" \
+    --from-literal=S6R_S2S_CLIENTID="${S2S_CLIENT_ID}" --from-literal=S6R_S2S_CLIENTSECRET="${S2S_CLIENT_SECRET}" \
+    --from-literal=S6R_FTM_APIKEY="" --from-literal=S6R_POSTHOG_APIKEY="" --from-literal=S6R_POSTHOG_PERSONALAPIKEY="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+}
+
+# surveyor (prism, job-watcher, scanner jobs): its chart's values are top-level (prism.*, jobWatcher.*, config.*), so it has its own
+# install instead of the generic platform-service loop. Postgres: the data tier's "prism" database, as Secret prism-postgres-dsn.
+install_surveyor() {
+  local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-surveyor" tag reg blob cache dsn bf_ns
+  [[ -d "${chart}" ]] || { mark_phase_blocked "No ${chart}."; return 1; }
+  tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
+  if [[ "${tag}" == "unreleased" ]]; then
+    mark_phase_blocked "The surveyor chart is vendored without released images (appVersion 'unreleased'). Build and push the onprem-v<version> images, then run scripts/sync-surveyor-chart.sh <tag>."
+    return 1
+  fi
+  blob="$(get_metadata "surveyor_blob_url")"
+  cache="$(get_metadata "data_redis_endpoint")"
+  if [[ -z "${blob}" || -z "${cache}" ]]; then
+    mark_phase_blocked "No surveyor blob bucket or cache endpoint in install state. Run phase 'aws-data' with --surveyor first."
+    return 1
+  fi
+  dsn="$(kubectl get secret straiker-db-dsn -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PRISM_DATABASE_CONNECTION_STRING}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${dsn}" ]]; then
+    mark_phase_blocked "straiker-db-dsn has no PRISM_DATABASE_CONNECTION_STRING. Run phase 'data-bootstrap' with --surveyor first."
+    return 1
+  fi
+  kubectl create secret generic prism-postgres-dsn -n "${INFRA_NAMESPACE}" --from-literal=STRAIKER_POSTGRES_DSN="${dsn}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # Scanner credentials the pipeline mounts (E2B sandbox and Hugging Face tokens): empty unless the customer sets them; never overwritten.
+  if ! kubectl get secret prism-scanner-llm-secrets -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create secret generic prism-scanner-llm-secrets -n "${INFRA_NAMESPACE}" --from-literal=e2b_api_key="" --from-literal=hf_token="" >/dev/null
+  fi
+  # Scanners reach models through the cluster's Bifrost (whatever namespace straiker-core put it in).
+  bf_ns="$(kubectl get svc -A --field-selector metadata.name=straiker-bifrost-service -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)"
+  reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
+  log "Installing surveyor (${tag})..."
+  helm upgrade --install surveyor "${chart}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${chart}/values-onprem.yaml" \
+    --set-string "prism.image.repository=${reg}/prism" --set-string "prism.image.tag=${tag}" \
+    --set-string "jobWatcher.image.repository=${reg}/job-watcher" --set-string "jobWatcher.image.tag=${tag}" \
+    --set-string "config.blobUrl=${blob}" --set-string "config.cacheAddr=${cache}:6379" \
+    --set-string "config.fingerprint.image=${reg}/fingerprint:${tag}" \
+    --set-string "config.scanners.mcpScan.image=${reg}/mcp-scanner:${tag}" \
+    --set-string "config.scanners.modelScan.image=${reg}/llm-model-scanner:${tag}" \
+    --set-string "config.scanners.skillScan.image=${reg}/skill-scanner:${tag}" \
+    ${bf_ns:+--set-string "config.workerEnv.BIFROST_BASE_URL=http://straiker-bifrost-service.${bf_ns}.svc.cluster.local:8090"} \
+    --set-string "config.workerEnv.AWS_REGION=${AWS_REGION}"
+}
+
+# Bridge receiver certificate without --bridge-cert-arn: request (or reuse) an ACM certificate for the host name, write its DNS
+# validation record to the Route53 zone for the name in this account (or print it for whoever hosts the zone), and wait until it is
+# ISSUED (the NLB's TLS listener needs it). Sets bridge_cert_arn / bridge_cert_source=issued. Same approach as phase gateway-cert.
+bridge_cert_issue() {
+  local domain=$1 cert rec rname rtype rvalue zone status n waits=60
+  cert="$(get_metadata "bridge_cert_arn")"
+  [[ "$(get_metadata "bridge_cert_source")" == "issued" ]] || cert=""
+  [[ -n "${cert}" ]] || cert="$(gateway_cert_find "${domain}")"
+  if [[ -z "${cert}" ]]; then
+    cert="$(aws acm request-certificate --region "${AWS_REGION}" --domain-name "${domain}" --validation-method DNS \
+      --tags "Key=straiker:cluster,Value=${CLUSTER_NAME}" "Key=managed_by,Value=straiker-installer" \
+      --query CertificateArn --output text)" || { mark_phase_blocked "Could not request an ACM certificate for ${domain}."; return 1; }
+    log "Requested ACM certificate for the bridge receiver ${domain}: ${cert}"
+  else
+    log "Reusing ACM certificate for ${domain}: ${cert}"
+  fi
+  set_metadata "bridge_cert_arn" "${cert}"
+  set_metadata "bridge_cert_source" "issued"
+  status="$(gateway_cert_status "${cert}")"
+  if [[ "${status}" != "ISSUED" ]]; then
+    zone="$(gateway_find_zone "${domain}")"
+    rec="$(gateway_cert_validation_record "${cert}")"
+    if [[ -n "${rec}" ]]; then
+      read -r rname rtype rvalue <<<"${rec}"
+      if [[ -n "${zone}" ]]; then
+        route53_upsert "${zone}" "${rname}" "${rtype}" "${rvalue}" \
+          || { mark_phase_blocked "Could not write the validation record to Route53 zone ${zone} (needs route53:ChangeResourceRecordSets)."; return 1; }
+        log "Wrote the bridge certificate's DNS validation record to Route53 zone ${zone}."
+      else
+        waits=20 # a person has to add the record: do not wait as long
+        log "No public Route53 zone for ${domain} in this account. ADD THIS DNS RECORD where ${domain} is hosted (the bridge step waits for it):"
+        log "    ${rname}  ${rtype}  ${rvalue}"
+      fi
+    fi
+    for n in $(seq 1 "${waits}"); do
+      status="$(gateway_cert_status "${cert}")"
+      [[ "${status}" == "ISSUED" ]] && break
+      [[ "${status}" == "FAILED" || "${status}" == "VALIDATION_TIMED_OUT" || "${status}" == "REVOKED" || "${status}" == "EXPIRED" ]] && break
+      sleep 15
+    done
+  fi
+  if [[ "${status}" != "ISSUED" ]]; then
+    mark_phase_blocked "The bridge certificate ${cert} is '${status:-unknown}', not ISSUED. DNS validation needs this record where ${domain} is hosted: ${rname:-?}  ${rtype:-?}  ${rvalue:-?}. Re-run the phase once it is added."
+    return 1
+  fi
+  log "The bridge certificate is issued."
+}
+
+# After the receiver's NLB exists: point the host name at it (Route53 zone for the name in this account), or print the record to add.
+bridge_dns_ensure() {
+  local domain=$1 host=$2 zone
+  [[ -n "${domain}" ]] || { log "Bridge receiver address: ${host}. Point the host name of its certificate at it (CNAME)."; return 0; }
+  # --dns-mode private: the name lives in the private zone. When the installer owns the zone (create / existing) it writes the record
+  # there; otherwise the private DNS handover page lists it for the customer's DNS team.
+  if [[ "$(get_metadata "dns_mode")" == "private" ]]; then
+    case "$(get_metadata "private_zone_mode")" in
+      create | existing)
+        zone="$(get_metadata "private_zone_id")"
+        if [[ -n "${zone}" ]] && route53_upsert "${zone}" "${domain}" CNAME "${host}"; then
+          log "Pointed ${domain} at the bridge receiver (private zone ${zone})."
+        else
+          log "WARNING: could not write the DNS record for ${domain} into private zone ${zone:-?}: add  ${domain}  CNAME  ${host}"
+        fi
+        ;;
+      *) log "The bridge receiver's record (${domain} CNAME ${host}) is on the private DNS handover page." ;;
+    esac
+    return 0
+  fi
+  zone="$(gateway_find_zone "${domain}")"
+  if [[ -z "${zone}" ]]; then
+    log "ADD THIS DNS RECORD where ${domain} is hosted:  ${domain}  CNAME  ${host}"
+    set_metadata "bridge_dns_record" "${domain} CNAME ${host}"
+    return 0
+  fi
+  route53_upsert "${zone}" "${domain}" CNAME "${host}" \
+    || { log "WARNING: could not write the DNS record for ${domain} (needs route53:ChangeResourceRecordSets): ${domain}  CNAME  ${host}"; return 0; }
+  log "Pointed ${domain} at the bridge receiver (Route53 zone ${zone}). Customers send OTLP to https://${domain}"
+}
+
+# Skywalker bridge (--pathfinder): the L7 detect/protect receiver customers' gateways send traces to. It writes assembled traces to the
+# skywalker bucket and notifies pathfinder through its SQS queue (both made by aws-data with --pathfinder; Pod Identity role bridge_data),
+# and calls pathfinder through the api-gateway with the gateway client. Its chart values are under straiker.bridge, and its credentials
+# are an existing Secret (the chart's own is skipped, see scripts/sync-bridge-chart.sh), so it has its own install.
+install_bridge() {
+  local ecr_registry=$1 chart="${CHARTS_ROOT}/platform-bridge" tag reg ns_url="${INFRA_NAMESPACE}.svc.cluster.local" gw
+  local internal_key client_id="" client_secret=""
+  [[ -d "${chart}" ]] || { mark_phase_blocked "No ${chart}."; return 1; }
+  tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
+  if [[ "${tag}" == "unreleased" ]]; then
+    mark_phase_blocked "The bridge chart is vendored without a released image (appVersion 'unreleased'). Build and push the onprem-v<version> image (straiker-ai/skywalker, branch onprem/release-next), then run scripts/sync-bridge-chart.sh <tag>."
+    return 1
+  fi
+  if [[ -z "$(get_metadata "pathfinder_queue_urls_pathfinder")" || -z "$(get_metadata "pathfinder_bucket_names_skywalker")" ]]; then
+    mark_phase_blocked "No pathfinder queue or skywalker bucket in install state. Run phase 'aws-data' with --pathfinder first."
+    return 1
+  fi
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) is missing. Run phase 'shared-secrets' first."
+    return 1
+  fi
+  # The gateway client: the shared S2S client (--saas-auth), as for the other pathfinder-suite services.
+  load_s2s_gateway_client
+  client_id="${S2S_CLIENT_ID}"; client_secret="${S2S_CLIENT_SECRET}"
+  # Receiver exposure: flag > remembered > private. The NLB terminates TLS, so a certificate is always needed; the AWS Load Balancer
+  # Controller provisions it (the Service annotations are controller annotations).
+  local mode cert cidrs scheme domain
+  mode="${BRIDGE_EXPOSURE:-$(get_metadata "bridge_exposure")}"
+  mode="${mode:-private}"
+  case "${mode}" in private | public) ;; *)
+    mark_phase_blocked "--bridge-exposure must be private or public (got '${mode}')."
+    return 1
+    ;;
+  esac
+  cidrs="${BRIDGE_ALLOWED_CIDRS:-$(get_metadata "bridge_allowed_cidrs")}"
+  domain="${BRIDGE_DOMAIN:-$(get_metadata "bridge_domain")}"
+  if [[ -z "${domain}" && -n "$(get_metadata "custom_domain")" ]]; then domain="$(custom_domain_hostname sink)"; fi
+  if [[ -n "${domain}" && ! "${domain}" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
+    mark_phase_blocked "--bridge-domain must be a lower-case host name such as sink.customer.com (got '${domain}')."
+    return 1
+  fi
+  if [[ -n "${BRIDGE_CERT_ARN}" ]]; then
+    cert="${BRIDGE_CERT_ARN}"
+    if [[ ! "${cert}" =~ ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$ ]]; then
+      mark_phase_blocked "--bridge-cert-arn must be an ACM certificate ARN (got '${cert}')."
+      return 1
+    fi
+    if [[ "${cert}" != *":acm:${AWS_REGION}:"* ]]; then
+      mark_phase_blocked "The bridge certificate must be in the cluster's region (${AWS_REGION}): a load balancer cannot use a certificate from another region."
+      return 1
+    fi
+    set_metadata "bridge_cert_arn" "${cert}"
+    set_metadata "bridge_cert_source" "own"
+  elif [[ "$(get_metadata "bridge_cert_source")" == "own" ]]; then
+    cert="$(get_metadata "bridge_cert_arn")"
+  elif [[ "$(get_metadata "dns_mode")" == "private" ]]; then
+    # ACM validates a public certificate through public DNS, which a private name does not have.
+    mark_phase_blocked "--dns-mode private: the bridge receiver's name has no public DNS, so the installer cannot issue its certificate. Pass --bridge-cert-arn <your ACM certificate in ${AWS_REGION}> for ${domain:-the bridge host name}."
+    return 1
+  else
+    if [[ -z "${domain}" ]]; then
+      mark_phase_blocked "The bridge receiver needs TLS and a name: pass --bridge-domain <name> (the installer issues the certificate) or --bridge-cert-arn <ACM certificate in ${AWS_REGION}>; --custom-domain gives the default sink.<domain>."
+      return 1
+    fi
+    bridge_cert_issue "${domain}" || return 1
+    cert="$(get_metadata "bridge_cert_arn")"
+  fi
+  if ! kubectl get deploy aws-load-balancer-controller -n kube-system >/dev/null 2>&1; then
+    mark_phase_blocked "The bridge receiver's load balancer needs the AWS Load Balancer Controller (deployment aws-load-balancer-controller in kube-system)."
+    return 1
+  fi
+  if [[ "${mode}" == "public" && -z "${cidrs}" ]]; then
+    log "WARNING: --bridge-exposure public without --bridge-allowed-cidrs: the bridge receiver accepts connections from any address."
+  fi
+  set_metadata "bridge_exposure" "${mode}"
+  set_metadata "bridge_cert_arn" "${cert}"
+  set_metadata "bridge_allowed_cidrs" "${cidrs}"
+  set_metadata "bridge_domain" "${domain}"
+  scheme="internal"; [[ "${mode}" == "public" ]] && scheme="internet-facing"
+  local -a bridge_lb=(
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme=${scheme}"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-type=external"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-cert=${cert}"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-ports=443"
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-ssl-negotiation-policy=ELBSecurityPolicy-TLS13-1-2-2021-06"
+  )
+  if [[ "${mode}" == "public" && -n "${cidrs}" ]]; then
+    bridge_lb+=(--set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/load-balancer-source-ranges=${cidrs//,/\\,}")
+  fi
+  gw="http://api-gateway.${ns_url}:443"
+  kubectl create secret generic bridge-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=COGNITO_TOKEN_URL="${gw}/auth/token" --from-literal=COGNITO_CLIENT_ID="${client_id}" \
+    --from-literal=COGNITO_CLIENT_SECRET="${client_secret}" --from-literal=VERCEL_API_KEY="${internal_key}" \
+    --from-literal=INTERNAL_OTLP_EXPORT_TOKEN="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  reg="$(docker_registry_with_prefix "${ecr_registry}")"
+  log "Installing the Skywalker bridge (${tag})..."
+  helm upgrade --install bridge "${chart}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${chart}/values-onprem.yaml" \
+    --set-string "straiker.bridge.image.registry=${reg}/straiker" --set-string "straiker.bridge.image.version=${tag}" \
+    --set-string "straiker.bridge.existingSecret=bridge-secrets-onprem" \
+    --set-string "straiker.bridge.app.region=${AWS_REGION}" \
+    --set-string "straiker.bridge.exporter.bucket=$(get_metadata "pathfinder_bucket_names_skywalker")" \
+    --set-string "straiker.bridge.exporter.traceSqsUrl=$(get_metadata "pathfinder_queue_urls_pathfinder")" \
+    --set-string "straiker.bridge.compass.url=${gw}/internal/compass/v1" \
+    --set-string "straiker.bridge.pathfinder.url=${gw}/internal/detection" \
+    --set-string "straiker.bridge.policies.url=${gw}" \
+    --set-string "straiker.bridge.cognito.tokenUrl=${gw}/auth/token" \
+    --set-string "straiker.bridge.vercelAPI.service=http://straiker-frontend-service.${ns_url}" \
+    --set-string "straiker.bridge.envoy.image.repository=${reg}/envoyproxy/envoy" \
+    --set-string "straiker.bridge.service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-name=$(printf '%s' "${CLUSTER_NAME}-sink" | cut -c1-32)" \
+    ${bridge_lb[@]+"${bridge_lb[@]}"}
+  # The receiver's address: the customer points the host name of the certificate at it (CNAME / Route53 alias).
+  local nlb="" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    nlb="$(kubectl get svc bridge-envoy-public -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+    [[ -n "${nlb}" ]] && break
+    sleep 10
+  done
+  if [[ -n "${nlb}" ]]; then
+    set_metadata "bridge_nlb_hostname" "${nlb}"
+    log "Bridge receiver (${mode}): ${nlb}"
+    bridge_dns_ensure "${domain}" "${nlb}"
+  else
+    log "WARNING: the bridge receiver's load balancer has no address yet: check 'kubectl get svc bridge-envoy-public -n ${INFRA_NAMESPACE}'."
+  fi
+}
+
+# pathfinder's 3rd-party services (--pathfinder): agent-scanner (scheduler + worker; Liquibase schema first) and ingest-api (webhook +
+# SQS consumer). Both use the data tier's "agent_scanner" database and the SQS ingest queue made by aws-data. Their charts' values
+# are under straiker.agentscanner / straiker.ingestapi, so they have their own install instead of the platform-service loop.
+install_3p_services() {
+  local ecr_registry=$1 ns_url="${INFRA_NAMESPACE}.svc.cluster.local" reg dsn tag_as tag_ia queue
+  local ch_as="${CHARTS_ROOT}/platform-agent-scanner" ch_ia="${CHARTS_ROOT}/platform-ingest-api"
+  tag_as="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${ch_as}/Chart.yaml")"
+  tag_ia="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${ch_ia}/Chart.yaml")"
+  if [[ "${tag_as}" == "unreleased" || "${tag_ia}" == "unreleased" ]]; then
+    mark_phase_blocked "The ingest-api / agent-scanner charts are vendored without released images (appVersion 'unreleased'). Build and push the onprem-v<version> images, then run scripts/sync-3p-charts.sh <tag>."
+    return 1
+  fi
+  queue="$(get_metadata "pathfinder_queue_urls_ingest")"
+  dsn="$(kubectl get secret straiker-db-dsn -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.AGENT_SCANNER_DATABASE_CONNECTION_STRING}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${queue}" || -z "${dsn}" ]]; then
+    mark_phase_blocked "No ingest queue in install state or no AGENT_SCANNER_DATABASE_CONNECTION_STRING in straiker-db-dsn. Run phases 'aws-data' and 'data-bootstrap' with --pathfinder first."
+    return 1
+  fi
+  local internal_key registry_key
+  internal_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.INTERNAL_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  registry_key="$(kubectl get secret platform-secret -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PLATFORM_INTERNAL_S2S_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "${internal_key}" || -z "${registry_key}" ]]; then
+    mark_phase_blocked "INTERNAL_API_KEY (${SHARED_SECRETS_NAME}) or PLATFORM_INTERNAL_S2S_API_KEY (platform-secret) is missing. Run phases 'shared-secrets' and 'data-bootstrap' first."
+    return 1
+  fi
+  reg="$(docker_registry_with_prefix "${ecr_registry}")/straiker"
+
+  # Credentials as Secrets (the charts' own are skipped, see scripts/sync-3p-charts.sh). The gateway client is the --saas-auth S2S client
+  # (load_s2s_gateway_client); PostHog is empty on-prem. The M365 app credentials are Straiker's own SaaS integration (not used on-prem),
+  # but both services refuse to start with them empty ("M365 client ID and secret are required"): an inert placeholder is set instead.
+  local PF_UNUSED_PLACEHOLDER="not-configured-onprem"
+  load_s2s_gateway_client
+  kubectl create secret generic agent-scanner-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=S6R_DATABASE_URL="${dsn}" --from-literal=S6R_SINK_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=S6R_SINK_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
+    --from-literal=S6R_M365_CLIENT_ID="${PF_UNUSED_PLACEHOLDER}" --from-literal=S6R_M365_CLIENT_SECRET="${PF_UNUSED_PLACEHOLDER}" --from-literal=S6R_INTERNAL_API_API_KEY="${internal_key}" \
+    --from-literal=S6R_SINK_PLATFORM_S2S_TOKEN="${registry_key}" --from-literal=S6R_POSTHOG_API_KEY="" --from-literal=S6R_POSTHOG_PERSONAL_API_KEY="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl create secret generic ingest-api-secrets-onprem -n "${INFRA_NAMESPACE}" \
+    --from-literal=INGEST_DATABASE_URL="${dsn}" --from-literal=INGEST_COGNITO_CLIENT_ID="${S2S_CLIENT_ID}" --from-literal=INGEST_COGNITO_CLIENT_SECRET="${S2S_CLIENT_SECRET}" \
+    --from-literal=INGEST_INTERNAL_API_API_KEY="${internal_key}" --from-literal=INGEST_M365_CLIENT_ID="${PF_UNUSED_PLACEHOLDER}" --from-literal=INGEST_M365_CLIENT_SECRET="${PF_UNUSED_PLACEHOLDER}" \
+    --from-literal=INGEST_SENTRY_REGISTRY_S2S_KEY="${registry_key}" --from-literal=INGEST_POSTHOG_API_KEY="" \
+    --from-literal=INGEST_POSTHOG_PERSONAL_API_KEY="" --from-literal=INGEST_OTLP_INTERNAL_TOKEN="" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  # The Liquibase schema (SaaS CD runs it from a runner): a Job from the migrations image, derived from the same DSN.
+  log "Migrating the agent-scanner database (${tag_as})..."
+  kubectl create secret generic agent-scanner-migrate-env -n "${INFRA_NAMESPACE}" --from-literal=AGENT_SCANNER_DATABASE_CONNECTION_STRING="${dsn}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl delete job agent-scanner-migrate -n "${INFRA_NAMESPACE}" --ignore-not-found >/dev/null
+  kubectl apply -n "${INFRA_NAMESPACE}" -f - >/dev/null <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-scanner-migrate
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: ${reg}/agent-scanner-migrations:${tag_as}
+          args: ["update"]
+          envFrom:
+            - secretRef:
+                name: agent-scanner-migrate-env
+EOF
+  kubectl wait --for=condition=complete job/agent-scanner-migrate -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null 2>&1 \
+    || { mark_phase_blocked "The agent-scanner database migration did not complete: kubectl logs job/agent-scanner-migrate -n ${INFRA_NAMESPACE}"; return 1; }
+
+  # The chart's river-migrate Job is a pre-install hook that runs as the chart's ServiceAccount, but the ServiceAccount is an ordinary
+  # release resource, created after the hooks: on a fresh install the Job's pod is forbidden ("serviceaccount not found") and the hook
+  # times out. Create it first, labelled for Helm to adopt (name pinned by values-onprem.yaml: serviceAccount.name).
+  local sa_as="straiker-3p-scanner-sa"
+  if ! kubectl get serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    kubectl create serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" >/dev/null || { mark_phase_blocked "Cannot create ServiceAccount ${sa_as}."; return 1; }
+    kubectl annotate serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "meta.helm.sh/release-name=agent-scanner" \
+      "meta.helm.sh/release-namespace=${INFRA_NAMESPACE}" --overwrite >/dev/null
+    kubectl label serviceaccount "${sa_as}" -n "${INFRA_NAMESPACE}" "app.kubernetes.io/managed-by=Helm" --overwrite >/dev/null
+  fi
+  # HA: 2 workers, spread across the zones (the chart's default is off; verify-data-layer fails when replicas share a zone).
+  local -a as_ha=()
+  ha_enabled && as_ha=(--set "straiker.agentscanner.worker.replicas=2" --set "straiker.agentscanner.worker.topologySpread.enabled=true")
+  log "Installing agent-scanner (${tag_as})..."
+  helm upgrade --install agent-scanner "${ch_as}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m ${as_ha[@]+"${as_ha[@]}"} \
+    -f "${ch_as}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
+    --set-string "straiker.agentscanner.image.registry=${reg}" --set-string "straiker.agentscanner.image.version=${tag_as}" \
+    --set-string "straiker.agentscanner.existingSecret=agent-scanner-secrets-onprem" \
+    --set-string "straiker.agentscanner.sqs.queueUrl=${queue}" --set-string "straiker.agentscanner.sqs.region=${AWS_REGION}" \
+    --set-string "straiker.agentscanner.sink.pathfinder.url=http://api-gateway.${ns_url}:443/internal/detection" \
+    --set-string "straiker.agentscanner.sink.cognito.tokenUrl=http://api-gateway.${ns_url}:443/auth/token" \
+    --set-string "straiker.agentscanner.sink.platform.url=http://registry.${ns_url}:80" \
+    --set-string "straiker.agentscanner.internalAPI.service=http://straiker-frontend-service.${ns_url}" || return 1
+  log "Installing ingest-api (${tag_ia})..."
+  helm upgrade --install ingest-api "${ch_ia}" --namespace "${INFRA_NAMESPACE}" --wait --timeout 10m \
+    -f "${ch_ia}/values-onprem.yaml" --set-string "straiker.environment=onprem" \
+    --set-string "straiker.ingestapi.image.registry=${reg}" --set-string "straiker.ingestapi.image.version=${tag_ia}" \
+    --set-string "straiker.ingestapi.existingSecret=ingest-api-secrets-onprem" \
+    --set-string "straiker.ingestapi.sqs.queueUrl=${queue}" --set-string "straiker.ingestapi.sqs.region=${AWS_REGION}" \
+    --set-string "straiker.ingestapi.cognito.tokenUrl=http://api-gateway.${ns_url}:443/auth/token" \
+    --set-string "straiker.ingestapi.agentScanner.url=http://api-gateway.${ns_url}:443/internal/agent-config" \
+    --set-string "straiker.ingestapi.internalApi.service=http://straiker-frontend-service.${ns_url}" \
+    --set-string "straiker.ingestapi.sentry.registryUrl=http://registry.${ns_url}:80"
+}
+
 phase_platform_services() {
   if [[ "${DATA_LAYER}" != "true" ]]; then
     log "--data-layer not set — skipping platform services."
@@ -7343,8 +8420,10 @@ phase_platform_services() {
     return
   fi
 
-  local svc chart tag key
-  for svc in ${PLATFORM_SERVICES}; do
+  local svc chart tag key services="${PLATFORM_SERVICES}" connect_was_installed=false
+  # --pathfinder (aws-data created its queues, streams and buckets): pathfinder joins the platform services.
+  if [[ "$(get_metadata "pathfinder")" == "true" && " ${services} " != *" pathfinder "* ]]; then services+=" pathfinder"; fi
+  for svc in ${services}; do
     if [[ "${svc}" == "api-gateway" ]]; then
       install_api_gateway "${ecr_registry}" || return
       continue
@@ -7353,9 +8432,34 @@ phase_platform_services() {
     [[ -d "${chart}" ]] || { mark_phase_blocked "Unknown platform service '${svc}' (no ${chart})."; return; }
     tag="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${chart}/Chart.yaml")"
     key="straiker.${svc}"
+    # Chart values keys have no dash; the Deployment is named "<release>", not "<release>-deployment".
+    local dep_name="${svc}-deployment"
+    if [[ "${svc}" == "policy-consumer" ]]; then key="straiker.policyconsumer"; dep_name="${svc}"; fi
     local -a extra=()
     case "${svc}" in
-      foundation) extra+=(--set-string "${key}.bus.saslRegion=${AWS_REGION}") ;;
+      foundation)
+        extra+=(--set-string "${key}.bus.saslRegion=${AWS_REGION}")
+        if saas_auth_on; then
+          # Internal NLB for the Cognito trigger Lambdas (they resolve users through foundation); its security group admits only them.
+          # It needs the AWS Load Balancer Controller, which phase alb-controller installs later: until then the Service has no address
+          # and this release's --wait would time out. Without the controller foundation is installed without the NLB, and phase
+          # cognito-triggers (after alb-controller) adds it.
+          if lb_controller_present; then
+            extra+=(--set "${key}.internalNlb.enabled=true" --set-string "${key}.internalNlb.name=$(foundation_nlb_name)"
+              --set-string "${key}.internalNlb.securityGroup=$(get_metadata "foundation_nlb_sg")")
+          else
+            log "AWS Load Balancer Controller not installed yet: foundation's internal NLB is added by phase cognito-triggers."
+          fi
+          # The first admin must exist in foundation's user directory: with the triggers, email/password sign-in is refused for anyone
+          # who is not a platform user. Foundation ensures this operator at every start (ensure-only; the Users page owns the rest).
+          # admin_email is otherwise only remembered by phase straiker-edge (later): on a first run it is still empty here, so
+          # take --admin-email and remember it now.
+          if [[ -n "${ADMIN_EMAIL}" ]]; then set_metadata "admin_email" "${ADMIN_EMAIL}"; fi
+          if [[ -n "$(get_metadata "admin_email")" ]]; then
+            extra+=(--set-string "${key}.authz.bootstrapOperators=$(get_metadata "admin_email")")
+          fi
+        fi
+        ;;
       registry)
         extra+=(--set-string "${key}.bus.sasl.region=${AWS_REGION}" --set-string "${key}.secrets.prefix=${CLUSTER_NAME}/platform/integration/")
         # Argus control catalog (Controls page, default policies): fetched through the gateway's /internal/argus tier with
@@ -7369,14 +8473,66 @@ phase_platform_services() {
           --set-string "${key}.benthos.image=$(docker_registry_with_prefix "${ecr_registry}")/redpandadata/connect:$(mirrored_image_tag redpandadata/connect)")
         ;;
       connect)
+        # Optional Slack/Teams OAuth (only when the customer passed the URLs; the state secret comes through platform-secret).
+        if [[ -n "$(connect_oauth_url redirect)" ]]; then
+          extra+=(--set-string "${key}.oauth.redirectBaseURL=$(connect_oauth_url redirect)")
+        fi
+        if [[ -n "$(connect_oauth_url return)" ]]; then
+          extra+=(--set-string "${key}.oauth.returnURL=$(connect_oauth_url return)")
+        fi
+        kubectl get deploy connect-connect -n "${INFRA_NAMESPACE}" >/dev/null 2>&1 && connect_was_installed=true
         extra+=(--set-string "${key}.secrets.prefix=${CLUSTER_NAME}/platform/connect/" --set-string "${key}.email.region=${AWS_REGION}" --set-string "${key}.notify.bus.sasl.region=${AWS_REGION}")
-        if [[ -n "$(get_metadata "ses_domain")" ]]; then
+        if ! connect_ses_enabled; then
+          log "connect: --dns-mode private, so email delivery (SES) is off: no From address is set (Slack, Teams and the connection registry are unaffected)."
+        elif [[ -n "$(get_metadata "ses_domain")" ]]; then
           extra+=(--set-string "${key}.email.defaultFrom=notifications@$(get_metadata "ses_domain")")
         elif [[ -n "$(get_metadata "ses_existing_arn")" ]]; then
           extra+=(--set-string "${key}.email.defaultFrom=$(get_metadata "ses_from")" --set-string "${key}.email.region=$(get_metadata "ses_existing_arn" | cut -d: -f4)")
         fi
         ;;
+      policy-consumer)
+        # Controls enforcement: calls registry (actions:execute, enrichment:lookup) and connect notify-api (notify:send); the
+        # Deployment is not restarted by helm on secret changes, so the chart is the only writer of its settings.
+        extra+=(--set-string "${key}.bus.sasl.region=${AWS_REGION}"
+          --set-string "${key}.registryURL=http://registry.${INFRA_NAMESPACE}.svc.cluster.local:80"
+          --set-string "${key}.notifyURL=http://connect-notify.${INFRA_NAMESPACE}.svc.cluster.local:80")
+        ;;
       portico) extra+=(--set-string "${key}.internalApi.url=http://straiker-frontend-service.${INFRA_NAMESPACE}.svc.cluster.local") ;;
+      pathfinder)
+        if [[ "${tag}" == "unreleased" ]]; then
+          mark_phase_blocked "The pathfinder chart is vendored without a released image (appVersion 'unreleased'). Build and push the onprem-v<version> image, then run scripts/sync-pathfinder-chart.sh <tag>."
+          return
+        fi
+        ensure_pathfinder_inputs || return
+        local pf_ns_url="${INFRA_NAMESPACE}.svc.cluster.local" pf_brokers pf_msk_arn
+        pf_msk_arn="$(get_metadata "msk_cluster_arn")"
+        pf_brokers="$(aws kafka get-bootstrap-brokers --cluster-arn "${pf_msk_arn}" --region "${AWS_REGION}" \
+          --query 'BootstrapBrokerStringSaslIam' --output text 2>/dev/null || true)"
+        if [[ -z "${pf_brokers}" || "${pf_brokers}" == "None" ]]; then
+          mark_phase_blocked "Could not get SASL/IAM bootstrap brokers for ${pf_msk_arn} (pathfinder's grid publisher)."
+          return
+        fi
+        # Queue, streams and bucket made by the data tier (--pathfinder); names are in install state.
+        extra+=(--set-string "${key}.awsRegion=${AWS_REGION}"
+          --set-string "${key}.existingSecret=pathfinder-secrets-onprem"
+          --set-string "${key}.source.sqs.queueUrl=$(get_metadata "pathfinder_queue_urls_pathfinder")"
+          --set-string "${key}.sink.verdict.s3.bucket=$(get_metadata "pathfinder_bucket_names_skywalker")"
+          --set-string "${key}.sink.verdict.s3.region=${AWS_REGION}"
+          --set-string "${key}.sink.verdict.kds.streamArn=$(get_metadata "pathfinder_stream_arns_detection-events")"
+          --set-string "${key}.sink.verdict.kds.awsRegion=${AWS_REGION}"
+          --set-string "${key}.sink.turns.kds.streamArn=$(get_metadata "pathfinder_stream_arns_turns")"
+          --set-string "${key}.sink.turns.kds.awsRegion=${AWS_REGION}"
+          --set-string "${key}.sink.turns.incident_kds.streamArn=$(get_metadata "pathfinder_stream_arns_turns-flagged")"
+          --set-string "${key}.sink.turns.incident_kds.awsRegion=${AWS_REGION}"
+          --set-string "${key}.argus.url=http://argus-service.argus.svc.cluster.local:80"
+          --set-string "${key}.internalAPI.service=http://straiker-frontend-service.${pf_ns_url}"
+          --set-string "${key}.s2s.gatewayUrl=http://api-gateway.${pf_ns_url}:443"
+          --set-string "${key}.s2s.tokenUrl=http://api-gateway.${pf_ns_url}:443/auth/token"
+          --set-string "${key}.registry.url=http://registry.${pf_ns_url}:80"
+          --set-string "${key}.grid.brokers=${pf_brokers//,/\\,}"
+          --set-string "${key}.grid.region=${AWS_REGION}"
+          --set-string "${key}.grid.transcriptBucket=$(get_metadata "grid_artifacts_bucket")")
+        ;;
       grid)
         extra+=(--set-string "${key}.registryBaseURL=http://registry.${INFRA_NAMESPACE}.svc.cluster.local:80")
         # ClickHouse as replicas + Keeper: grid's migrations must create Replicated* tables (init container rewrite).
@@ -7428,13 +8584,24 @@ phase_platform_services() {
       --set "${key}.observability.otel.requireSecret=false" \
       ${extra[@]+"${extra[@]}"}
     cfg_after="$(kubectl get configmap "${svc}-config" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data}' 2>/dev/null | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12 || true)"
-    if [[ -n "${cfg_before}" && "${cfg_before}" != "${cfg_after}" ]] && kubectl get deploy "${svc}-deployment" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
+    if [[ -n "${cfg_before}" && "${cfg_before}" != "${cfg_after}" ]] && kubectl get deploy "${dep_name}" -n "${INFRA_NAMESPACE}" >/dev/null 2>&1; then
       log "Configuration of '${svc}' changed: restarting it."
-      kubectl rollout restart "deploy/${svc}-deployment" -n "${INFRA_NAMESPACE}" >/dev/null
-      kubectl rollout status "deploy/${svc}-deployment" -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null \
+      kubectl rollout restart "deploy/${dep_name}" -n "${INFRA_NAMESPACE}" >/dev/null
+      kubectl rollout status "deploy/${dep_name}" -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null \
         || { mark_phase_blocked "'${svc}' did not become ready after its configuration changed."; return; }
     fi
   done
+  # connect reads its OAuth URLs and state secret at start; the chart has no checksum and its Deployment is not "<svc>-deployment",
+  # so the generic restart above does not cover it. Restart it when this run changed them (not on its first install).
+  if [[ "${CONNECT_OAUTH_CHANGED}" == "true" && "${connect_was_installed}" == "true" ]]; then
+    log "connect: OAuth settings changed, restarting connect."
+    kubectl rollout restart deploy/connect-connect -n "${INFRA_NAMESPACE}" >/dev/null
+    kubectl rollout status deploy/connect-connect -n "${INFRA_NAMESPACE}" --timeout=10m >/dev/null \
+      || { mark_phase_blocked "connect did not become ready after its OAuth settings changed."; return; }
+  fi
+  if [[ "$(get_metadata "surveyor")" == "true" ]]; then install_surveyor "${ecr_registry}" || return; fi
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_3p_services "${ecr_registry}" || return; fi
+  if [[ "$(get_metadata "pathfinder")" == "true" ]]; then install_bridge "${ecr_registry}" || return; fi
   apply_ha_pdbs "${INFRA_NAMESPACE}" foundation-deployment grid-deployment portico-deployment registry-deployment api-gateway api-gateway-deployment
 }
 
@@ -7464,10 +8631,13 @@ patch_shared_secret() {
   kubectl patch secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" --type=merge -p "${patch_json}" >/dev/null
 }
 
-# Argus v3's Secrets Manager bundle <cluster>/argus/v3: Terraform generates SYS__INFERENCE_API_KEY; the two service keys must
-# EQUAL the ones the gateway and platform already hold, so they are copied here (never regenerated) and only when different.
+# Argus v3's Secrets Manager bundle <cluster>/argus/v3. Three values must EQUAL ones held elsewhere, so they are copied here
+# (never regenerated) and only when different: the two service keys (gateway, platform) and SYS__INFERENCE_API_KEY, which must
+# be the VLLM_API_KEY the model servers check. Terraform seeds its own random SYS__INFERENCE_API_KEY, so without this copy every
+# classifier call from Argus gets a 401 and no guardrail ever fires (allow, controls: []).
 ensure_argus_v3_secret() {
-  local name="${CLUSTER_NAME}/${ARGUS_V3_SECRET}" gw platform bundle merged
+  local name="${CLUSTER_NAME}/${ARGUS_V3_SECRET}" gw platform bundle merged inference_key
+  inference_key="$(kubectl get secret "${SHARED_SECRETS_NAME}" -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.VLLM_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)"
   gw="$(aws secretsmanager get-secret-value --secret-id "${CLUSTER_NAME}/platform/api-gateway" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
   platform="$(aws secretsmanager get-secret-value --secret-id "${CLUSTER_NAME}/platform/keys" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
   bundle="$(aws secretsmanager get-secret-value --secret-id "${name}" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || true)"
@@ -7475,12 +8645,13 @@ ensure_argus_v3_secret() {
     mark_phase_blocked "Cannot fill ${name}: ${CLUSTER_NAME}/platform/api-gateway, ${CLUSTER_NAME}/platform/keys and ${name} must exist (run phase aws-data first)."
     return 1
   fi
-  merged="$(GW="${gw}" PLATFORM="${platform}" BUNDLE="${bundle}" python3 - <<'PY'
+  merged="$(GW="${gw}" PLATFORM="${platform}" BUNDLE="${bundle}" INFERENCE_KEY="${inference_key}" python3 - <<'PY'
 import json, os, sys
 gw, platform, bundle = (json.loads(os.environ[k]) for k in ("GW", "PLATFORM", "BUNDLE"))
 want = {
     "SYS__ARGUS_INTERNAL_S2S_KEY": gw.get("SYS__ARGUS_INTERNAL_S2S_KEY", ""),
     "SYS__PLATFORM_INTERNAL_S2S_API_KEY": platform.get("PLATFORM_INTERNAL_S2S_API_KEY", ""),
+    "SYS__INFERENCE_API_KEY": os.environ.get("INFERENCE_KEY", ""),
 }
 missing = [k for k, v in want.items() if not v]
 if missing:
@@ -7497,7 +8668,7 @@ PY
     SAME) return 0 ;;
   esac
   aws secretsmanager put-secret-value --secret-id "${name}" --region "${AWS_REGION}" --secret-string "${merged}" >/dev/null || return 1
-  log "Filled ${name} with the gateway and platform service keys."
+  log "Filled ${name} with the gateway and platform service keys and the inference key."
 }
 
 # $1=plaintext password. Prints its bcrypt hash (cost 10) on stdout — dex's
@@ -7654,6 +8825,14 @@ dns_private() {
   [[ "${DNS_MODE:-$(get_metadata "dns_mode")}" == "private" ]]
 }
 
+# connect always runs; its email delivery (Amazon SES) is on unless --dns-mode private: a private DNS zone cannot own an SES
+# sending identity, so a private install gets no SES send grant and no connect From address (email destinations and the
+# Straiker email system channel are unavailable; Slack/Teams and the connection registry are unaffected). Cognito's own mail
+# (--ses-*) is separate and unchanged.
+connect_ses_enabled() {
+  ! dns_private
+}
+
 # How the private zone is provided: create (new zone, attached to the cluster's VPC), existing (a zone of this account is
 # associated with it), or external (the zone belongs to someone else, in another account or another DNS system: the installer
 # prints the records and the association commands). Empty outside private mode.
@@ -7675,6 +8854,13 @@ private_dns_hosts() {
     local gw; gw="${GATEWAY_DOMAIN:-$(get_metadata "gateway_domain")}"
     if [[ -n "${gw}" ]]; then printf '%s\n' "${gw}"; else custom_domain_hostname api; printf '\n'; fi
   fi
+}
+
+# The Skywalker bridge receiver's host name (--pathfinder): served by its own internal NLB and its own certificate, so it is not one of
+# private_dns_hosts (the console's certificate does not have to cover it). Empty until the bridge is installed with a name.
+private_dns_bridge_host() {
+  [[ -n "$(get_metadata "bridge_nlb_hostname")" ]] || return 0
+  get_metadata "bridge_domain"
 }
 
 # Application layer — frontend/bifrost/dex/caddy (charts/straiker-core,
@@ -7702,6 +8888,21 @@ phase_straiker_core() {
 
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
+
+  # The console is the SaaS build: its records are in DynamoDB (aws-data) and its sign-in is Cognito with the SaaS triggers
+  # (phase cognito-triggers adds the role and straikerId claims the console requires). Without them no one can sign in.
+  if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
+    mark_phase_blocked "The console needs AWS (DynamoDB and Cognito); this installer cannot run it on GKE."
+    return
+  fi
+  if [[ "${DATA_LAYER}" != "true" ]]; then
+    mark_phase_blocked "The console needs the AWS data layer (DynamoDB tables, Cognito): run with --data-layer (scripts/install-data-layer.sh)."
+    return
+  fi
+  if ! saas_auth_on; then
+    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>)."
+    return
+  fi
 
   helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
   helm repo update "${HELM_REPO_NAME}" >/dev/null
@@ -7821,15 +9022,15 @@ phase_straiker_core() {
         --set-string "straiker-frontend.frontend.opensearch.credentialsSecret=opensearch-credentials"
       )
     fi
-    if [[ "$(get_metadata "saas_frontend")" == "true" ]]; then
-      cmd+=(
-        --set "straiker-frontend.frontend.serviceAccount.create=true"
-        --set-string "straiker-frontend.frontend.saasBackends.region=${AWS_REGION}"
-        --set-string "straiker-frontend.frontend.saasBackends.dynamodbTable=$(get_metadata "saas_dynamodb_table_name")"
-        --set-string "straiker-frontend.frontend.saasBackends.dynamodbGuardrailsTable=$(get_metadata "saas_dynamodb_guardrails_table_name")"
-        --set-string "straiker-frontend.frontend.saasBackends.auditLogsStream=$(get_metadata "saas_audit_logs_stream")"
-      )
-    fi
+    cmd+=(
+      --set "straiker-frontend.frontend.serviceAccount.create=true"
+      --set-string "straiker-frontend.frontend.saasBackends.region=${AWS_REGION}"
+      --set-string "straiker-frontend.frontend.saasBackends.dynamodbTable=$(get_metadata "saas_dynamodb_table_name")"
+      --set-string "straiker-frontend.frontend.saasBackends.dynamodbGuardrailsTable=$(get_metadata "saas_dynamodb_guardrails_table_name")"
+      --set-string "straiker-frontend.frontend.saasBackends.auditLogsStream=$(get_metadata "saas_audit_logs_stream")"
+      --set-string "straiker-frontend.frontend.saasBackends.artifactsBucket=$(get_metadata "artifacts_bucket")"
+    )
+    sync_console_artifacts
     local cg_secret cg_email
     cg_secret="$(get_metadata "cognito_secret_name")"
     if [[ -n "${cg_secret}" ]]; then
@@ -7841,6 +9042,8 @@ phase_straiker_core() {
       set_metadata "admin_email" "${cg_email}"
       ensure_cognito_oidc_secret "${cg_secret}" || return
       ensure_cognito_admin_user "${cg_email}" || return
+      seed_console_dynamodb "$(get_metadata "saas_dynamodb_table_name")" "${cg_email}" \
+        "${STRAIKER_CUSTOMER_NAME:-$(get_metadata "straiker_customer_name")}" || return
       cmd+=(
         --set "straiker-frontend.dex.enabled=false"
         --set "straiker-frontend.frontend.serviceAccount.create=true"
@@ -9273,9 +10476,10 @@ phase_straiker_argus_v3() {
   )
   # HA: the transcript compactor runs 2 (a consumer group: the topic's partitions are shared between the pods).
   production_sizing && cmd+=(--set "argus.compactor.replicaCount=2")
-  # MSK (IAM): every producer/consumer block gets the same brokers and region.
+  # MSK (IAM): every producer/consumer block gets the same brokers and region. `directives` carries the policy
+  # changes to the detectors: without it the guardrails never see their policy and stay silent.
   local block
-  for block in agentConfig grid transcript metricsStream compactor; do
+  for block in agentConfig directives grid transcript metricsStream compactor; do
     cmd+=(--set-string "argus.${block}.bootstrapServers=${brokers}" --set-string "argus.${block}.region=${AWS_REGION}")
   done
   # Model endpoints: only for the servers this install deploys. An unset endpoint leaves its controls "unavailable".
@@ -9831,6 +11035,9 @@ phase_alb_controller() {
   helm repo add --force-update "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}" >/dev/null
   helm repo update "${ALB_CONTROLLER_HELM_REPO_NAME}" >/dev/null
 
+  # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only nodes are
+  # the tainted system nodes (CriticalAddonsOnly): without this toleration the controller pods stay Pending until Helm's wait times
+  # out ("context deadline exceeded"). Same reason as the external-secrets phase.
   helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${ALB_CONTROLLER_HELM_REPO_NAME}/aws-load-balancer-controller" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
@@ -9838,6 +11045,10 @@ phase_alb_controller() {
     --set "clusterName=${cluster_name}" \
     --set "serviceAccount.create=true" \
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
+    --set-string "tolerations[0].key=CriticalAddonsOnly" \
+    --set-string "tolerations[0].operator=Equal" \
+    --set-string "tolerations[0].value=true" \
+    --set-string "tolerations[0].effect=NoSchedule" \
     --wait \
     --timeout "${HELM_TIMEOUT}"
   gateway_adopt_lb_controller || return 0 # blocked: it says why
@@ -10698,6 +11909,18 @@ private_dns_handover() {
   gw_lb="$(kubectl get svc api-gateway -n "${INFRA_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
   [[ -n "${alb_host}" ]] || alb_host="(not ready yet: run  kubectl get ingress -n ${INFRA_NAMESPACE})"
   [[ -n "${gw_lb}" ]] || gw_lb="(not ready yet: run  kubectl get svc api-gateway -n ${INFRA_NAMESPACE})"
+  # The bridge receiver (own internal NLB), when it is one of the hosts.
+  local bridge_host bridge_lb n_hosts
+  bridge_host="$(private_dns_bridge_host)"
+  bridge_lb="$(get_metadata "bridge_nlb_hostname")"
+  [[ -n "${bridge_lb}" ]] || bridge_lb="(not ready yet: run  kubectl get svc bridge-envoy-public -n ${INFRA_NAMESPACE})"
+  n_hosts="$(printf '%s\n' ${hosts} | grep -c .)"
+  # The record value for a host: the console and Ascend ride the ALB, the bridge has its own NLB, everything else is the gateway's.
+  dns_value_for() {
+    if [[ -n "${bridge_host}" && "$1" == "${bridge_host}" ]]; then printf '%s' "${bridge_lb}"
+    elif [[ "$1" != "$(custom_domain_hostname straiker)" && "$1" != "$(custom_domain_hostname straiker-ascend)" ]]; then printf '%s' "${gw_lb}"
+    else printf '%s' "${alb_host}"; fi
+  }
   [[ -n "${vpc}" ]] || vpc="(the cluster's VPC id)"
   file="${HOME}/.straiker/private-dns-handover-${CLUSTER_NAME}.txt"
   mkdir -p "${HOME}/.straiker"
@@ -10712,13 +11935,13 @@ private_dns_handover() {
     echo "in your DNS."
     echo
     echo "------------------------------------------------------------------"
-    echo "STEP 1 of 2: Add 3 DNS records"
+    echo "STEP 1 of 2: Add ${n_hosts} DNS records"
     echo "------------------------------------------------------------------"
     echo "Where: your DNS zone \"${domain}\""
     echo "       (in Route 53: Hosted zones > open the zone > Create record)"
-    echo "Type:  CNAME (for all three)      TTL: 60"
+    echo "Type:  CNAME (for all of them)      TTL: 60"
     for h in ${hosts}; do
-      if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+      value="$(dns_value_for "${h}")"
       echo
       echo "  Name:   ${h}"
       echo "  Value:  ${value}"
@@ -10765,7 +11988,7 @@ private_dns_handover() {
     echo "------------------------------------------------------------------"
     echo "WHEN BOTH STEPS ARE DONE: check it worked"
     echo "------------------------------------------------------------------"
-    echo "On the machine that ran the installer (all 3 names must say PASS):"
+    echo "On the machine that ran the installer (all ${n_hosts} names must say PASS):"
     echo
     echo "    scripts/install-data-layer.sh --cluster-name ${CLUSTER_NAME} \\"
     echo "      --region ${region} --tf-prefix ${TF_PREFIX} --check-dns"
@@ -10780,7 +12003,7 @@ private_dns_handover() {
       echo "cat > straiker-dns-records.json <<'EOF'"
       echo '{"Changes": ['
       for h in ${hosts}; do
-        if [[ "${h}" != "$(custom_domain_hostname straiker)" && "${h}" != "$(custom_domain_hostname straiker-ascend)" ]]; then value="${gw_lb}"; else value="${alb_host}"; fi
+        value="$(dns_value_for "${h}")"
         echo "${sep}{\"Action\": \"UPSERT\", \"ResourceRecordSet\": {\"Name\": \"${h}\", \"Type\": \"CNAME\", \"TTL\": 60, \"ResourceRecords\": [{\"Value\": \"${value}\"}]}}"
         sep=","
       done
@@ -10809,6 +12032,10 @@ private_dns_report() {
   zmode="$(private_zone_mode)"
   zid="$(get_metadata "private_zone_id")"
   hosts="$(private_dns_hosts)"
+  # The bridge receiver (--pathfinder) is listed and checked with the rest; its record names its own load balancer.
+  local bridge_host_r
+  bridge_host_r="$(private_dns_bridge_host)"
+  [[ -z "${bridge_host_r}" ]] || hosts="$(printf '%s\n%s' "${hosts}" "${bridge_host_r}")"
   alb_host="$(kubectl get ingress -n "${INFRA_NAMESPACE}" -o jsonpath='{range .items[*]}{.status.loadBalancer.ingress[0].hostname}{"\n"}{end}' 2>/dev/null | awk 'NF {print; exit}')"
   vpc="$(aws eks describe-cluster --name "${CLUSTER_NAME}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
 
@@ -11061,7 +12288,12 @@ show_api_client_reminder() {
   log ""
   log "API access (scripts, CI, integrations): the API gateway is https://${gw}"
   log "  Token endpoint : POST https://${gw}/auth/token   (grant_type=client_credentials; client_id and client_secret in the form body or HTTP Basic)"
-  log "  Client         : id 'onprem-client'; the secret is in Kubernetes Secret api-gateway-oauth (namespace ${INFRA_NAMESPACE})."
+  if saas_auth_on; then
+    log "  Client         : Cognito app client 'api' (client credentials, SaaS scopes); id and secret in Secrets Manager $(get_metadata "cognito_s2s_secret")."
+    log "  PAT exchange   : through the Cognito triggers (phase cognito-triggers must be done)."
+  else
+    log "  Client         : id 'onprem-client'; the secret is in Kubernetes Secret api-gateway-oauth (namespace ${INFRA_NAMESPACE})."
+  fi
   log "  Manage clients : scripts/api-client.sh list | show --reveal | add NAME | rotate | remove NAME | token"
   log "  Detection API  : POST https://${gw}/api/v3/detect with an agent key (sk_agt_...) created in the console, as the Bearer token."
   log "  (The console host straiker.<domain> has its own /oauth/token for browser sign-in only; do not use it for API clients.)"
@@ -12158,6 +13390,7 @@ run_phase() {
     cert-manager) phase_cert_manager ;;
     alb-controller) phase_alb_controller ;;
     external-dns) phase_external_dns ;;
+    cognito-triggers) phase_cognito_triggers ;;
     straiker-edge) phase_straiker_edge ;;
     observability) phase_observability ;;
     *)
@@ -12235,9 +13468,12 @@ main() {
   # The data tier is always on for AWS (see DATA_LAYER above).
   if [[ "${CLOUD_PROVIDER}" == "aws" ]]; then DATA_LAYER=true; else DATA_LAYER=false; fi
   # The data tier provisions ClickHouse and Aurora, which registry and grid need (grid's migration creates the
-  # tables ingest writes to), so they join the default set. An explicit PLATFORM_SERVICES always wins.
+  # tables ingest writes to), so they join the default set. connect is always deployed too (connections and notifications);
+  # its email delivery (SES) is the only part that depends on --dns-mode (see connect_ses_enabled). policy-consumer (controls
+  # enforcement: it creates the policy.turns topic Argus writes, runs enforcement rules, alerts through connect) follows. An explicit
+  # PLATFORM_SERVICES always wins.
   if [[ "${DATA_LAYER}" == "true" && "${PLATFORM_SERVICES_EXPLICIT}" != true ]]; then
-    PLATFORM_SERVICES="foundation registry databridge portico grid api-gateway"
+    PLATFORM_SERVICES="foundation registry databridge portico grid api-gateway connect policy-consumer"
   fi
   if [[ "${CLOUD_PROVIDER}" == "gke" ]]; then
     resolve_gcp_region
@@ -12278,6 +13514,8 @@ main() {
   capture_install_config
   require_defend_prereqs
   remember_inference_settings || exit 1 # after capture_install_config: it needs the selected products
+  remember_connect_oauth_settings # optional connect Slack/Teams OAuth: nothing happens without its flags
+  remember_saas_auth
   # The gateway's domain/certificate choice is validated now, not 25 minutes into the install (same function, run without touching state).
   if [[ "${DATA_LAYER}" == "true" ]]; then
     ( mark_phase_blocked() { echo "ERROR: $1" >&2; return 1; }; set_metadata() { :; }; remember_gateway_settings ) || exit 1
@@ -12318,6 +13556,7 @@ main() {
   log "Install completed successfully."
   log "State file: ${STATE_FILE}"
   show_access_info
+  show_connect_oauth_info
   show_api_client_reminder
   show_bootstrap_admin_reminder
   show_final_summary

@@ -26,30 +26,33 @@ data:
     --   psql -v admin_email="..." -v customer_name="..." -f bootstrap.sql
     --
     -- OIDC (the bundled Dex IdP, or a customer's own IdP) is the only on-prem
-    -- login path — this just pre-provisions the admin's email + role so their
-    -- first OIDC login (whichever IdP returns a matching email) logs in as
-    -- admin rather than being JIT-provisioned as a viewer. The actual credential
-    -- (Dex's password DB, or the customer's IdP) lives outside this DB.
+    -- login path.
     --
-    -- If no admin email is provided, bootstrap falls back to admin@example.com so
-    -- the default self-hosted tenant always gets a seeded admin account.
 
-    INSERT INTO customers (name, disable_password_login)
-    SELECT COALESCE(NULLIF(:'customer_name', ''), 'My Company'), COALESCE(NULLIF(:'disable_password_login', ''), 'false')::boolean
+    -- The customer is always id 1: the installer seeds the console's DynamoDB customer as straikerId 1, and the sign-in page
+    -- looks this row up by that id (a row with any other id hides the disable_password_login flag, so the dead Dex
+    -- "Sign in with local admin" button stays visible).
+    INSERT INTO customers (id, name, disable_password_login)
+    SELECT 1, COALESCE(NULLIF(:'customer_name', ''), 'My Company'), COALESCE(NULLIF(:'disable_password_login', ''), 'false')::boolean
     WHERE NOT EXISTS (SELECT 1 FROM customers);
+
+    -- Keep the serial ahead of the explicit id.
+    SELECT setval(pg_get_serial_sequence('customers', 'id'), GREATEST((SELECT max(id) FROM customers), 1));
+
+    -- Repair an install bootstrapped before this fix (its only customer row got id 2). Skipped, not failed, if rows in other
+    -- tables still reference the old id.
+    DO $$
+    BEGIN
+      UPDATE customers SET id = 1
+      WHERE id = 2 AND (SELECT count(*) FROM customers) = 1 AND NOT EXISTS (SELECT 1 FROM customers WHERE id = 1);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'customers.id left at 2: other tables reference it';
+    END $$;
 
     -- Chart value frontend.bootstrap.disablePasswordLogin ("" = leave the stored value alone).
     UPDATE customers SET disable_password_login = NULLIF(:'disable_password_login', '')::boolean
     WHERE NULLIF(:'disable_password_login', '') IS NOT NULL;
 
-    INSERT INTO onprem_users (email, straiker_id, role)
-    SELECT
-    	COALESCE(NULLIF(:'admin_email', ''), 'admin@example.com'),
-    	id,
-    	'admin'
-    FROM customers
-    LIMIT 1
-    ON CONFLICT (email) DO UPDATE SET
-    	straiker_id = EXCLUDED.straiker_id,
-    	role = EXCLUDED.role;
+    -- The first admin, the environments, the application and the id counters are DynamoDB records (the console is the SaaS
+    -- build): the installer seeds them (seed_console_dynamodb). Only the customer row lives in Postgres.
 {{- end }}

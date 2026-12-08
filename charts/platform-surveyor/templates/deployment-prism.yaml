@@ -1,0 +1,151 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prism
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.prism.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "prism.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "prism.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Forces a rolling restart whenever either ConfigMap prism reads
+        # changes — since pipeline.yaml/prism.yaml are only read once at
+        # process startup (cmd/prism/main.go), not watched/reloaded.
+        checksum/pipeline-config: {{ include (print $.Template.BasePath "/configmap-pipeline.yaml") . | sha256sum }}
+        checksum/prism-config: {{ include (print $.Template.BasePath "/configmap-prism.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: straiker-prism
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: prism
+          image: "{{ .Values.prism.image.repository }}:{{ .Values.prism.image.tag }}"
+          imagePullPolicy: {{ .Values.prism.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - "-c"
+            - "/etc/straiker-prism/prism.yaml"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 8082
+              protocol: TCP
+          env:
+            {{- if .Values.scanCredentials.enabled }}
+            - name: SCAN_CREDENTIAL_AUTH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "scanCredentials.authSecretName is required" .Values.scanCredentials.authSecretName }}
+                  key: {{ .Values.scanCredentials.authSecretKey }}
+            {{- end }}
+            {{- if .Values.tunnelScans.enabled }}
+            - name: TUNNEL_AUTH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "tunnelScans.authSecretName is required" .Values.tunnelScans.authSecretName }}
+                  key: {{ .Values.tunnelScans.authSecretKey }}
+                  # Optional: without the Secret, /internal/tunnel/authorize is not served.
+                  optional: true
+            {{- end }}
+            # Without both, /internal/tunnel/lease is not served (Prism logs a warning).
+            # Optional so a missing Secret stops tunnel scans only, never Prism.
+            - name: BROKER_URL
+              value: {{ .Values.tunnelScans.brokerUrl | quote }}
+            - name: PLATFORM_INTERNAL_S2S_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "tunnelScans.s2sSecretName is required" .Values.tunnelScans.s2sSecretName }}
+                  key: {{ .Values.tunnelScans.s2sSecretKey }}
+                  optional: true
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: STRAIKER_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: prism-postgres-dsn
+                  key: STRAIKER_POSTGRES_DSN
+          volumeMounts:
+            - name: config
+              mountPath: /etc/straiker-prism
+              readOnly: true
+            - name: pipeline
+              mountPath: /etc/straiker
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 60
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3
+          {{- with .Values.prism.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: straiker-prism-config
+        - name: pipeline
+          configMap:
+            name: straiker-prism
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpread }}
+      {{- if .enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .maxSkew }}
+          {{- with .minDomains }}
+          minDomains: {{ . }}
+          {{- end }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "prism.selectorLabels" $ | nindent 14 }}
+          {{- with .matchLabelKeys }}
+          matchLabelKeys:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

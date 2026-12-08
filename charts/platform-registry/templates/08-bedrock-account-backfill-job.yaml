@@ -1,0 +1,79 @@
+{{- $backfill := .Values.straiker.registry.bedrockAccountBackfill }}
+{{- if $backfill.enabled }}
+{{- /*
+  A Job's pod template can't be patched, and CD sets a new image.version on every deploy, so a
+  Job with a fixed name makes the next upgrade fail. The name carries a hash of the registry
+  values the Job is built from (image, backfill settings, service account, scheduling): when
+  any of them changes the release holds a new Job, and Helm deletes the old one instead of
+  patching it. So while enabled, every deploy that changes them runs the backfill again; it is
+  idempotent, and a dry run writes nothing.
+*/}}
+{{- $spec := .Values.straiker.registry | toYaml | sha256sum | trunc 8 }}
+# One run of `registry backfill-bedrock-account`: docs/BEDROCK_ACCOUNT_BACKFILL.md. It records
+# aws_account on Bedrock access-key integrations onboarded before the account was recorded for
+# keys. Without apply it only reports (Job <name>-bedrock-account-backfill-dry-run-<hash>). The
+# Job reads the same ConfigMap and Secret as the Deployment: the database, and the Secrets
+# Manager prefix its keys are stored under.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "straiker.name" . }}-bedrock-account-backfill{{ if not $backfill.apply }}-dry-run{{ end }}-{{ $spec }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    # Not app.straiker.io/app: registry. The Service selects on that, and this pod must
+    # never receive traffic.
+    app.straiker.io/app: registry-bedrock-account-backfill
+    {{- include "straiker.labels" . | nindent 4 }}
+spec:
+  backoffLimit: {{ $backfill.backoffLimit }}
+  activeDeadlineSeconds: {{ $backfill.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ $backfill.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        app.straiker.io/app: registry-bedrock-account-backfill
+        {{- include "straiker.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      # The Service named `registry` injects REGISTRY_PORT=tcp://<ip>:<port> into every pod
+      # in the namespace, which the config loader cannot parse as the int it expects.
+      enableServiceLinks: false
+      serviceAccountName: {{ .Values.straiker.registry.serviceAccount.name }}
+      {{- if .Values.straiker.registry.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.straiker.registry.image.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: bedrock-account-backfill
+          image: "{{ .Values.straiker.registry.image.registry }}/{{ .Values.straiker.registry.image.name }}:{{ .Values.straiker.registry.image.version }}"
+          imagePullPolicy: {{ .Values.straiker.registry.image.pullPolicy }}
+          # The app image uses CMD ["/straiker/registry"] (no ENTRYPOINT): without `command`
+          # the kubelet would exec the first arg as a binary.
+          command: ["/straiker/registry"]
+          args:
+            - "backfill-bedrock-account"
+            {{- if $backfill.apply }}
+            - "--apply"
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "straiker.name" . }}-config
+            - secretRef:
+                name: {{ .Values.straiker.registry.secretName }}
+          resources:
+            {{- toYaml $backfill.resources | nindent 12 }}
+      {{- with .Values.straiker.registry.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.registry.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.registry.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

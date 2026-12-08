@@ -37,7 +37,7 @@ image:
   # Overridden per deploy with --set image.tag. The `v3-` prefix is what keeps
   # the two engines' tags apart in a repository they share; ECR tags here are
   # immutable, so a collision would be a failed push rather than a silent swap.
-  tag: v3-42f20012839da1ebf91d9b9603b3892381029e1c
+  tag: v3-5abf1e0736bf23f04905998dcf423bfe2ae6eace
   pullPolicy: IfNotPresent
 
 # The pods are reached only by the API gateway, in-cluster, over
@@ -266,6 +266,20 @@ argus:
     saslMechanism: "OAUTHBEARER"   # MSK IAM
     region: "us-east-1"
 
+  # Inbound identity and session blocks (`policy.directives`, compacted, written by
+  # registry). The Deployment renders only with enabled, brokers AND topic set.
+  # On in dev only (S6REKSDevArgusPodPolicy v18 reads it); overlays restate it off.
+  directives:
+    enabled: true
+    replicaCount: 1
+    bootstrapServers: "<msk-bootstrap>:9098"
+    topic: "policy.directives"
+    # Under the `argus-agent-config*` prefix the pod policy already grants.
+    groupId: "argus-agent-config-directives-v3"
+    autoOffsetReset: "earliest"
+    saslMechanism: "OAUTHBEARER"   # MSK IAM
+    region: "us-east-1"
+
   # Per-tenant config (MSK), consumed inside the agent-config daemon on its brokers
   # and auth; today it delivers only each tenant's own KMS key for transcripts.
   # No consumer group, so the pod role needs ReadData/DescribeTopic on the topic
@@ -290,6 +304,9 @@ argus:
     bootstrapServers: "<msk-bootstrap>:9098"
     topicEvents: "s6r.events"
     topicFindings: "s6r.findings"
+    # `policy.turns` for the platform's policy-consumer; empty is off. On in dev
+    # only (S6REKSDevArgusPodPolicy writes any topic); overlays restate it off.
+    topicTurns: "policy.turns"
     saslMechanism: "OAUTHBEARER"   # MSK IAM
     region: "us-east-1"
     clientId: "argus-grid-producer-v3"

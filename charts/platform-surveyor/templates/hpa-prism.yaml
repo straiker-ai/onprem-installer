@@ -1,0 +1,23 @@
+{{- if .Values.prism.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: prism
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: prism
+  minReplicas: {{ .Values.prism.hpa.minReplicas }}
+  maxReplicas: {{ .Values.prism.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.prism.hpa.targetCPUUtilizationPercentage }}
+{{- end }}

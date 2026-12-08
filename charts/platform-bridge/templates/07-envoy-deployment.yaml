@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.straiker.io/app: straiker-bridge-envoy
+    {{- include "straiker.labels" . | nindent 4 }}
+  name: {{ include "straiker.name" . }}-envoy-deployment
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.straiker.bridge.envoy.replicas | default 1 }}
+  selector:
+    matchLabels:
+      app.straiker.io/app: straiker-bridge-envoy
+      {{- include "straiker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/06-envoy-config.yaml") . | sha256sum }}
+        checksum/proto-descriptors: {{ include (print $.Template.BasePath "/05-proto-descriptors-configmap.yaml") . | sha256sum }}
+      labels:
+        app.straiker.io/app: straiker-bridge-envoy
+        {{- include "straiker.labels" . | nindent 8 }}
+    spec:
+      {{- if .Values.straiker.bridge.envoy.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.straiker.bridge.envoy.image.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      volumes:
+        - name: envoy-config
+          configMap:
+            name: {{ include "straiker.name" . }}-envoy-config
+        - name: proto-descriptors
+          configMap:
+            name: bridge-proto-descriptors
+      containers:
+        - name: envoy
+          image: {{ .Values.straiker.bridge.envoy.image.repository | default "envoyproxy/envoy" }}:{{ .Values.straiker.bridge.envoy.image.tag | default "v1.36.2" }}
+          ports:
+            - containerPort: 443
+              protocol: TCP
+              name: https
+            - containerPort: 9901
+              protocol: TCP
+              name: admin
+          volumeMounts:
+            - name: envoy-config
+              mountPath: /etc/envoy
+              readOnly: true
+            - name: proto-descriptors
+              mountPath: /etc/envoy/descriptors
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+          readinessProbe:
+            httpGet:
+              path: "/ready"
+              port: 9901
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: "/stats"
+              port: 9901
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          env:
+          - name: ENVOY_LOG_LEVEL
+            value: "info"
+          command:
+            - /usr/local/bin/envoy
+            - -c
+            - /etc/envoy/envoy.yaml
+            - --service-cluster
+            - straiker-bridge-proxy
+      {{- with .Values.straiker.bridge.nodeSelector }}
+      nodeSelector:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.bridge.affinity }}
+      affinity:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.bridge.tolerations }}
+      tolerations:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1

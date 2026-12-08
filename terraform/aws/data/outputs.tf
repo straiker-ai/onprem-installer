@@ -156,10 +156,66 @@ output "secret_names" {
 }
 
 output "saas_frontend" {
-  description = "SaaS frontend backends (null when var.saas_frontend is null): DYNAMODB_TABLE_NAME, DYNAMODB_GUARDRAILS_TABLE_NAME, AUDIT_LOGS_STREAM."
-  value = local.saas_frontend ? {
-    dynamodb_table_name            = aws_dynamodb_table.saas_environment[0].name
-    dynamodb_guardrails_table_name = aws_dynamodb_table.saas_guardrail[0].name
-    audit_logs_stream              = aws_kinesis_stream.saas_audit[0].name
+  description = "Console backends: DYNAMODB_TABLE_NAME (the environment table), DYNAMODB_GUARDRAILS_TABLE_NAME, AUDIT_LOGS_STREAM."
+  value = {
+    dynamodb_table_name            = aws_dynamodb_table.this["environment"].name
+    dynamodb_guardrails_table_name = aws_dynamodb_table.saas_guardrail.name
+    audit_logs_stream              = aws_kinesis_stream.saas_audit.name
+  }
+}
+
+output "artifacts_bucket" {
+  description = "Console download artifacts bucket (frontend AWS_ARTIFACTS_BUCKET); the installer uploads coding_agents/ packages into it."
+  value       = aws_s3_bucket.artifacts.id
+}
+
+output "surveyor" {
+  description = "Surveyor backend (null when var.surveyor is null): the blob bucket name and its s3:// URL (prism's blob.url)."
+  value = local.surveyor ? {
+    blob_bucket = aws_s3_bucket.surveyor_blob[0].bucket
+    blob_url    = "s3://${aws_s3_bucket.surveyor_blob[0].bucket}"
   } : null
+}
+
+output "pathfinder" {
+  description = "Pathfinder backends (null when var.pathfinder is null): queue URLs and names, stream names and ARNs, bucket names."
+  value = local.pathfinder ? {
+    queue_urls   = { for k, q in aws_sqs_queue.pathfinder : k => q.url }
+    queue_names  = { for k, q in aws_sqs_queue.pathfinder : k => q.name }
+    stream_names = { for k, s in aws_kinesis_stream.pathfinder : k => s.name }
+    stream_arns  = { for k, s in aws_kinesis_stream.pathfinder : k => s.arn }
+    bucket_names = { for k, b in aws_s3_bucket.pathfinder : k => b.bucket }
+  } : null
+}
+
+output "cognito_triggers" {
+  description = "The Cognito trigger Lambdas (null when var.cognito_triggers has no lambda_code): function names and ARNs, and the client the PAT exchange uses."
+  value = local.triggers_on ? {
+    functions     = { for k, f in aws_lambda_function.cognito_trigger : k => { name = f.function_name, arn = f.arn } }
+    u2s_client_id = aws_cognito_user_pool_client.u2s[0].id
+    vpc_attached  = local.trigger_vpc != null
+  } : null
+}
+
+output "cognito_trigger_network" {
+  description = "Security groups of the Cognito triggers and of foundation's internal load balancer (null unless var.cognito_trigger_network)."
+  value = var.cognito_trigger_network ? {
+    lambda_security_group_id = aws_security_group.cognito_trigger[0].id
+    nlb_security_group_id    = aws_security_group.foundation_nlb[0].id
+  } : null
+}
+
+output "cognito_s2s_clients" {
+  description = "S2S app clients: key => client id and the Secrets Manager secret holding id and secret."
+  value = {
+    for k, c in aws_cognito_user_pool_client.s2s : k => {
+      client_id   = c.id
+      secret_name = aws_secretsmanager_secret.s2s_client[k].name
+    }
+  }
+}
+
+output "cognito_u2s_client_id" {
+  description = "App client of the PAT exchange (no secret, custom-auth only); the api-gateway's cognito.u2s-client-id. Empty unless var.cognito_trigger_network."
+  value       = try(aws_cognito_user_pool_client.u2s[0].id, "")
 }

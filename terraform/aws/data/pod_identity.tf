@@ -107,7 +107,7 @@ data "aws_iam_policy_document" "pod" {
   }
 
   dynamic "statement" {
-    for_each = each.value.saas_frontend_data && local.saas_frontend ? [1] : []
+    for_each = each.value.saas_frontend_data ? [1] : []
     content {
       sid = "SaasFrontendDynamo"
       actions = [
@@ -116,18 +116,101 @@ data "aws_iam_policy_document" "pod" {
         "dynamodb:TransactGetItems", "dynamodb:TransactWriteItems",
       ]
       resources = [
-        aws_dynamodb_table.saas_environment[0].arn, "${aws_dynamodb_table.saas_environment[0].arn}/index/*",
-        aws_dynamodb_table.saas_guardrail[0].arn, "${aws_dynamodb_table.saas_guardrail[0].arn}/index/*",
+        aws_dynamodb_table.this["environment"].arn, "${aws_dynamodb_table.this["environment"].arn}/index/*",
+        aws_dynamodb_table.saas_guardrail.arn, "${aws_dynamodb_table.saas_guardrail.arn}/index/*",
       ]
     }
   }
 
   dynamic "statement" {
-    for_each = each.value.saas_frontend_data && local.saas_frontend ? [1] : []
+    for_each = each.value.artifacts_read ? [1] : []
+    content {
+      sid       = "ArtifactsRead"
+      actions   = ["s3:GetObject", "s3:ListBucket"]
+      resources = [local.artifacts_bucket_arn, "${local.artifacts_bucket_arn}/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.saas_frontend_data ? [1] : []
     content {
       sid       = "SaasFrontendAudit"
       actions   = ["kinesis:PutRecord", "kinesis:PutRecords", "kinesis:DescribeStreamSummary"]
-      resources = [aws_kinesis_stream.saas_audit[0].arn]
+      resources = [aws_kinesis_stream.saas_audit.arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.surveyor_data && local.surveyor ? [1] : []
+    content {
+      sid       = "SurveyorBlob"
+      actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListBucket"]
+      resources = [aws_s3_bucket.surveyor_blob[0].arn, "${aws_s3_bucket.surveyor_blob[0].arn}/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid = "PathfinderQueues"
+      actions = [
+        "sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:ReceiveMessage", "sqs:DeleteMessage",
+        "sqs:SendMessage", "sqs:ChangeMessageVisibility",
+      ]
+      resources = [for q in aws_sqs_queue.pathfinder : q.arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid = "PathfinderStreams"
+      actions = [
+        "kinesis:PutRecord", "kinesis:PutRecords", "kinesis:DescribeStream", "kinesis:DescribeStreamSummary",
+        "kinesis:ListShards", "kinesis:GetShardIterator", "kinesis:GetRecords",
+      ]
+      resources = [for s in aws_kinesis_stream.pathfinder : s.arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid       = "PathfinderBuckets"
+      actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListBucket"]
+      resources = flatten([for b in aws_s3_bucket.pathfinder : [b.arn, "${b.arn}/*"]])
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.pathfinder_data && local.pathfinder ? [1] : []
+    content {
+      sid     = "PathfinderBedrock"
+      actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+      resources = [
+        "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/*",
+        "arn:aws:bedrock:*::foundation-model/*",
+      ]
+    }
+  }
+
+  # Skywalker Bridge, as SaaS platform/skywalker-bridge/tf: write assembled traces under trace-pathfinder/sdk/ in the
+  # skywalker bucket and notify pathfinder through its queue. Nothing else (no read, no other prefixes, no Bedrock).
+  dynamic "statement" {
+    for_each = each.value.bridge_data && local.pathfinder ? [1] : []
+    content {
+      sid       = "BridgeStoreAssembledTraces"
+      actions   = ["s3:PutObject"]
+      resources = ["${aws_s3_bucket.pathfinder["skywalker"].arn}/trace-pathfinder/sdk/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = each.value.bridge_data && local.pathfinder ? [1] : []
+    content {
+      sid       = "BridgeNotifyPathfinder"
+      actions   = ["sqs:SendMessage", "sqs:GetQueueUrl"]
+      resources = [aws_sqs_queue.pathfinder["pathfinder"].arn]
     }
   }
 

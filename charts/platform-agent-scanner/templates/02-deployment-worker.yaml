@@ -1,0 +1,133 @@
+{{- if .Values.straiker.agentscanner.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scanner-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.straiker.io/app: agent-scanner
+    app.straiker.io/component: worker
+    {{- include "straiker.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.straiker.agentscanner.worker.replicas }}
+  selector:
+    matchLabels:
+      app.straiker.io/app: agent-scanner
+      app.straiker.io/component: worker
+      {{- include "straiker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        app.straiker.io/app: agent-scanner
+        app.straiker.io/component: worker
+        {{- include "straiker.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/04-config.yaml") . | sha256sum }}
+        checksum/secrets: {{ include (print $.Template.BasePath "/05-secrets.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ .Values.straiker.agentscanner.serviceAccount.name }}
+
+      containers:
+      - name: scanner
+        image: "{{ .Values.straiker.agentscanner.image.registry }}/{{ .Values.straiker.agentscanner.image.name }}:{{ .Values.straiker.agentscanner.image.version }}"
+        imagePullPolicy: {{ .Values.straiker.agentscanner.image.pullPolicy }}
+
+        envFrom:
+          - secretRef:
+              name: {{ .Values.straiker.agentscanner.existingSecret | default (printf "%s-secrets" (include "straiker.name" .)) }}
+          - secretRef:
+              name: otel-secret
+              optional: true
+
+        env:
+          - name: S6R_MODE
+            value: "worker"
+          - name: S6R_ENVIRONMENT
+            value: "{{ .Values.straiker.environment }}"
+          - name: OTEL_SERVICE_NAME
+            value: "agent-runtime-scanner-worker"
+          - name: PGAPPNAME
+            value: "agent-runtime-scanner-worker"
+          - name: OTEL_RESOURCE_ATTRIBUTES
+            value: "service.version={{ .Values.straiker.agentscanner.image.version }},deployment.environment={{ .Values.straiker.environment }}"
+
+        volumeMounts:
+          - name: config
+            mountPath: /etc/scanner/config.yaml
+            subPath: config.yaml
+            readOnly: true
+
+        ports:
+        - name: http
+          containerPort: {{ .Values.straiker.agentscanner.port }}
+          protocol: TCP
+
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+        resources:
+          {{- toYaml .Values.straiker.agentscanner.worker.resources | nindent 10 }}
+
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+          readOnlyRootFilesystem: true
+
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "straiker.name" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+
+      {{- with .Values.straiker.agentscanner.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.straiker.agentscanner.worker.topologySpread }}
+      {{- if .enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .maxSkew }}
+          {{- with .minDomains }}
+          minDomains: {{ . }}
+          {{- end }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              app.straiker.io/app: agent-scanner
+              app.straiker.io/component: worker
+              {{- include "straiker.selectorLabels" $ | nindent 14 }}
+          {{- with .matchLabelKeys }}
+          matchLabelKeys:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+      {{- end }}
+
+      {{- with .Values.straiker.agentscanner.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
