@@ -201,9 +201,11 @@ imageMirror:
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/external-secrets/external-secrets
       tag: "v0.14.4"
       destRepository: external-secrets/external-secrets
-    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/confluentinc/cp-kafka
-      tag: "7.7.1"
-      destRepository: confluentinc/cp-kafka
+    # cp-kafka with the aws-msk-iam-auth jar baked in (built by infra's onprem-mirror project), so the MSK topics job
+    # downloads nothing.
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/confluentinc/cp-kafka-msk-iam
+      tag: "7.7.1-2.3.7"
+      destRepository: confluentinc/cp-kafka-msk-iam
   image:
     repository: gcr.io/go-containerregistry/crane
     tag: debug

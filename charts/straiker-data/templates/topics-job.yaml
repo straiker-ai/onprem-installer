@@ -12,12 +12,14 @@ spec:
     spec:
       restartPolicy: Never
       serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- if not .Values.images.kafkaIamAuthJar }}
       initContainers:
         - name: fetch-iam-auth-jar
           image: {{ .Values.images.curl }}
           command: ["curl", "-fsSL", "-o", "/jars/aws-msk-iam-auth-all.jar", {{ .Values.images.mskIamAuthJarUrl | quote }}]
           volumeMounts:
             - { name: jars, mountPath: /jars }
+      {{- end }}
       containers:
         - name: create-topics
           image: {{ .Values.images.kafka }}
@@ -25,13 +27,16 @@ spec:
             # Pod Identity does not inject a region; the IAM login module needs one.
             - { name: AWS_REGION, value: {{ required "aws.region is required" .Values.aws.region | quote }} }
             - { name: BOOTSTRAP_BROKERS, value: {{ .Values.msk.bootstrapBrokers | quote }} }
+            - { name: MSK_IAM_AUTH_JAR, value: {{ .Values.images.kafkaIamAuthJar | default "/jars/aws-msk-iam-auth-all.jar" | quote }} }
+          {{- if not .Values.images.kafkaIamAuthJar }}
           volumeMounts:
             - { name: jars, mountPath: /jars }
+          {{- end }}
           command: ["/bin/bash", "-c"]
           args:
             - |
               set -euo pipefail
-              export CLASSPATH=/jars/aws-msk-iam-auth-all.jar
+              export CLASSPATH="$MSK_IAM_AUTH_JAR"
               cat >/tmp/client.properties <<'EOF2'
               security.protocol=SASL_SSL
               sasl.mechanism=AWS_MSK_IAM
@@ -49,6 +54,8 @@ spec:
               create_topic {{ .name | quote }} {{ .partitions }} {{ .retentionMs | int64 }} {{ .cleanupPolicy | default "delete" }}{{ if .maxMessageBytes }} {{ .maxMessageBytes | int64 }}{{ end }}
               {{- end }}
               kafka-topics --bootstrap-server "$BOOTSTRAP_BROKERS" --command-config /tmp/client.properties --list
+      {{- if not .Values.images.kafkaIamAuthJar }}
       volumes:
         - { name: jars, emptyDir: {} }
+      {{- end }}
 {{- end }}

@@ -5445,10 +5445,14 @@ phase_data_bootstrap() {
   if [[ -n "${data_ecr}" ]]; then
     data_sets+=(--set-string "images.psql=$(docker_registry_with_prefix "${data_ecr}")/library/postgres:16-alpine")
   fi
-  # The MSK topics job's Kafka CLI image, when the release (or the mirror Job) has put it in this install's ECR.
+  # The MSK topics job's Kafka CLI image with the aws-msk-iam-auth jar baked in, when the release (or the mirror Job) has
+  # put it in this install's ECR: the job then downloads nothing. Otherwise the chart's cp-kafka + jar from GitHub.
   local kafka_repo
-  kafka_repo="$(ecr_mirror_repo confluentinc/cp-kafka 7.7.1)"
-  [[ -z "${kafka_repo}" ]] || data_sets+=(--set-string "images.kafka=${kafka_repo}:7.7.1")
+  kafka_repo="$(ecr_mirror_repo confluentinc/cp-kafka-msk-iam 7.7.1-2.3.7)"
+  if [[ -n "${kafka_repo}" ]]; then
+    data_sets+=(--set-string "images.kafka=${kafka_repo}:7.7.1-2.3.7"
+      --set-string "images.kafkaIamAuthJar=/usr/share/java/kafka/aws-msk-iam-auth-all.jar")
+  fi
   # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then
     data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")

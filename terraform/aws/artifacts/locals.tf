@@ -33,7 +33,7 @@ locals {
     "eks/aws-load-balancer-controller",
     "external-dns/external-dns",
     "external-secrets/external-secrets",
-    "confluentinc/cp-kafka",
+    "confluentinc/cp-kafka-msk-iam",
     "straiker/frontend",
     "straiker/frontend-migrate",
     "straiker/vllm",
