@@ -6,6 +6,8 @@
 #             -> ONE artifact charts:<version>, one layer (.tgz) per chart
 #   installer: this repo's scripts + terraform + charts, as one tarball (+ lambda/cognito-lambda.zip, the --saas-auth Cognito trigger
 #             code, when --cognito-lambda-zip is given; install-straiker.sh uses it when --cognito-lambda-zip is not passed)
+#   tofu    : the offline OpenTofu bundle an air-gapped install runs from (scripts/release/build-tofu-bundle.sh): tofu binaries,
+#             a provider mirror, each unit's module cache and provider lock -> ONE artifact tofu:<version>, one layer (.tar.gz)
 #   models  : S3 onprem-artifact-models (charts/straiker-artifact/values.yaml modelSync list), one artifact per model
 #   release : release.json listing every artifact with its digest (signed with cosign when --sign-key is given)
 # A layer that is already in the registry is not uploaded again, so a new version re-uploads only what changed.
@@ -33,7 +35,7 @@ SOURCE_REGION="us-east-1"
 WORK_DIR=""
 MODE="plan"
 SIZES=false
-ONLY="images,charts,installer,models,release"
+ONLY="images,charts,installer,tofu,models,release"
 SIGN_KEY=""
 LAMBDA_ZIP=""
 CHUNK_GIB=1 # layers/files above this are uploaded as parts (the Distr gateway times out finalizing one huge blob)
@@ -72,6 +74,7 @@ human() { awk -v b="$1" 'BEGIN{ s="B KiB MiB GiB TiB"; split(s,u," "); i=1; whil
 need=(yq jq)
 [[ "${MODE}" == push || "${SIZES}" == true ]] && need+=(crane aws)
 [[ "${MODE}" == push ]] && need+=(helm oras)
+[[ "${MODE}" == push ]] && want tofu && need+=(tofu curl unzip)
 [[ -n "${SIGN_KEY}" ]] && need+=(cosign)
 [[ -z "${LAMBDA_ZIP}" ]] || [[ -s "${LAMBDA_ZIP}" ]] || { echo "ERROR: --cognito-lambda-zip ${LAMBDA_ZIP} is missing or empty." >&2; exit 2; }
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -121,6 +124,7 @@ build_list() {
     --argjson charts "${charts}" --argjson tp "$(third_party_charts)" '{
       version: $v, registry: $reg,
       installer: {dest: ($reg + "/installer:" + $v)},
+      tofu: {dest: ($reg + "/tofu:" + $v)},
       images: $images, charts: $charts,
       thirdPartyCharts: [$tp[] | . + {dest: ($reg + "/charts:" + $v), file: (.name + "-" + .version + ".tgz")}],
       models: $models
@@ -148,7 +152,7 @@ plan() {
   n_img="$(jq '.images | length' "${LIST}")"; n_chart="$(jq '.charts | length' "${LIST}")"
   n_tp="$(jq '.thirdPartyCharts | length' "${LIST}")"; n_mod="$(jq '.models | length' "${LIST}")"
   echo "Release ${VERSION} -> ${REGISTRY}"
-  echo "  images ${n_img}, charts ${n_chart} (+${n_tp} third-party), models ${n_mod}, installer 1, release manifest 1"
+  echo "  images ${n_img}, charts ${n_chart} (+${n_tp} third-party), models ${n_mod}, installer 1, offline OpenTofu bundle 1, release manifest 1"
   if [[ "${SIZES}" == true ]]; then
     aws_src ecr get-login-password | crane auth login "$(jq -r '.images[0].source' "${LIST}" | cut -d/ -f1)" -u AWS --password-stdin >/dev/null
   fi
@@ -174,7 +178,6 @@ plan() {
   echo "NOT YET IN THE RELEASE (still pulled from the internet by the installer; see design doc 8.1):"
   echo "  - images of the third-party charts above (Karpenter, ALB controller, external-dns, ESO): need chart rendering"
   echo "  - cert-manager chart: installer does not pin a version (install-straiker.sh phase edge)"
-  echo "  - OpenTofu binary, providers and registry modules"
   echo "  - crane and rclone job images (gcr.io / docker.io), only used by the old in-cluster copy jobs"
   echo
   echo "Full list: ${LIST}"
@@ -321,12 +324,28 @@ push_installer() {
   tar -czf "${tarball}" -C "${REPO_ROOT}" \
     --exclude='.terraform' --exclude='.terraform.lock.hcl.bak' --exclude='*.tfstate*' --exclude='.terragrunt-cache' \
     --exclude='scripts/release' --exclude='scripts/tests' --exclude='scripts/protected-clusters.txt' --exclude='*/*.md' \
-    scripts terraform charts $(cd "${REPO_ROOT}" && ls LICENSE THIRD_PARTY_LICENSES.md 2>/dev/null) \
+    scripts terraform charts $(cd "${REPO_ROOT}" && ls -d artifacts LICENSE THIRD_PARTY_LICENSES.md 2>/dev/null) \
     -C "${stage}" $([[ -n "${LAMBDA_ZIP}" ]] && echo lambda)
   log "push  installer -> $(jq -r '.installer.dest' "${LIST}")"
   (cd "${WORK_DIR}" && oras push "$(jq -r '.installer.dest' "${LIST}")" \
     --artifact-type application/vnd.straiker.onprem.installer.v1 \
     "straiker-installer-${VERSION}.tar.gz:application/vnd.straiker.onprem.installer.layer.v1.tar+gzip" >/dev/null)
+}
+
+# The offline OpenTofu bundle (build-tofu-bundle.sh) as one artifact, tofu:<version>: --airgapped installs run OpenTofu from it.
+push_tofu() {
+  already_published "$(jq -r '.tofu.dest' "${LIST}")" tofu && return 0
+  local out="${WORK_DIR}/tofu-bundle" tarball="${WORK_DIR}/tofu-offline-${VERSION}.tar.gz"
+  log "build offline OpenTofu bundle -> ${out}"
+  "${SCRIPT_DIR}/build-tofu-bundle.sh" --output "${out}"
+  rm -f "${tarball}" "${tarball}".part*
+  tar -czf "${tarball}" -C "${out}" .
+  chunk_file "${tarball}" # above the chunk size the Distr gateway times out finalizing one blob; pull joins the parts again
+  local tf tfiles=()
+  while IFS= read -r tf; do tfiles+=("${tf}:application/vnd.straiker.onprem.tofu.layer.v1.tar+gzip"); done \
+    < <(cd "${WORK_DIR}" && ls "tofu-offline-${VERSION}.tar.gz"* | sort)
+  log "push  tofu -> $(jq -r '.tofu.dest' "${LIST}") (${#tfiles[@]} file(s))"
+  (cd "${WORK_DIR}" && push_retry "$(jq -r '.tofu.dest' "${LIST}")" --artifact-type application/vnd.straiker.onprem.tofu.v1 "${tfiles[@]}")
 }
 
 push_models() {
@@ -349,7 +368,11 @@ push_release() {
   local manifest="${WORK_DIR}/release.json" img_ref="${REGISTRY}/images:${VERSION}" ch_ref="${REGISTRY}/charts:${VERSION}"
   log "read the images artifact and digest every artifact for the release manifest"
   local layers md ref r
-  for r in "${img_ref}" "${ch_ref}" "$(jq -r '.installer.dest' "${LIST}")" $(jq -r '.models[].dest' "${LIST}"); do
+  # The offline OpenTofu bundle is part of the release when it has been published for this version (push it with --only tofu).
+  local tofu_ref
+  tofu_ref="$(jq -r '.tofu.dest' "${LIST}")"
+  crane digest "${tofu_ref}" >/dev/null 2>&1 || { tofu_ref=""; log "WARN  no tofu:${VERSION} artifact: this release cannot be installed with --airgapped."; }
+  for r in "${img_ref}" "${ch_ref}" "$(jq -r '.installer.dest' "${LIST}")" ${tofu_ref:+"${tofu_ref}"} $(jq -r '.models[].dest' "${LIST}"); do
     crane digest "${r}" >/dev/null 2>&1 || { echo "ERROR: ${r} is not in the registry yet. Push it first (--only images,charts,installer,models), then the release." >&2; exit 1; }
   done
   layers="$(oras manifest fetch "${img_ref}" | jq '[.layers[] | {
@@ -361,10 +384,12 @@ push_release() {
     | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {(.[0]): .[1]}) | add // {}')"
   jq --argjson layers "${layers}" --argjson md "${md}" --arg ir "${img_ref}" --arg di "$(crane digest "${img_ref}")" \
     --arg cr "${ch_ref}" --arg dc "$(crane digest "${ch_ref}")" --arg dinst "$(crane digest "$(jq -r '.installer.dest' "${LIST}")")" \
+    --arg tr "${tofu_ref}" --arg td "$([[ -n "${tofu_ref}" ]] && crane digest "${tofu_ref}" || true)" \
     --arg lz "$([[ -n "${LAMBDA_ZIP}" ]] && sha256_of "${LAMBDA_ZIP}" || true)" '
     del(.charts[].path)
     | .imagesArtifact = {dest: $ir, digest: $di} | .chartsArtifact = {dest: $cr, digest: $dc}
     | .installer.digest = $dinst
+    | (if $tr == "" then del(.tofu) else .tofuArtifact = {dest: $tr, digest: $td} | del(.tofu) end)
     | (if $lz == "" then . else .installer.cognitoLambda = {file: "lambda/cognito-lambda.zip", sha256: $lz} end)
     | .images |= map(. as $i | ($layers | map(select(.repo == $i.repo and .tag == $i.tag)) | sort_by(.part)) as $l
         | $i + {digest: $l[0].sourceDigest, layerDigest: $l[0].layerDigest, layers: ($l | map(.layerDigest))})
@@ -394,6 +419,7 @@ distr_login
 want images && push_images
 want charts && push_charts
 want installer && push_installer
+want tofu && push_tofu
 want models && push_models
 want release && push_release
 log "done  ${REGISTRY}/release:${VERSION}"

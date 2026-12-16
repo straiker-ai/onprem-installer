@@ -295,6 +295,11 @@ spec:
               value: "dummy"
             - name: HF_HUB_OFFLINE
               value: "1"
+            # vLLM sends usage statistics to stats.vllm.ai at start unless told not to; an air-gapped install has no such route.
+            - name: VLLM_NO_USAGE_STATS
+              value: "1"
+            - name: DO_NOT_TRACK
+              value: "1"
             {{- range $name, $value := (get $kev "env" | default dict) }}
             - name: {{ $name }}
               value: {{ $value | quote }}

@@ -45,6 +45,54 @@ scope_tf_work_dirs() {
 export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-${TF_BASE_ROOT}/plugin-cache}"
 mkdir -p "${TF_PLUGIN_CACHE_DIR}"
 
+# An --airgapped install (install-straiker.sh) has no registry or GitHub to reach: `tofu init` without -upgrade (which re-resolves every
+# provider and module online), with the provider mirror config the installer wrote. INIT_UPGRADE is empty then.
+INIT_UPGRADE="-upgrade"
+AIRGAP_BUNDLE=""
+if [[ -f "${STATE_FILE}" ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("install", {}).get("metadata", {}).get("airgapped") == "true" else 1)' "${STATE_FILE}" 2>/dev/null; then
+  INIT_UPGRADE=""
+  export CHECKPOINT_DISABLE=1
+  unset TF_PLUGIN_CACHE_DIR TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE
+  # The install remembered where its release folder is: it holds the provider mirror, the module caches and the tofu binary, which
+  # /tmp (cleared by many hosts) does not keep.
+  airgap_rel="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("install", {}).get("metadata", {}).get("release_dir", ""))' "${STATE_FILE}" 2>/dev/null || true)"
+  if [[ -n "${airgap_rel}" && -s "${airgap_rel}/tofu/manifest.json" ]]; then
+    AIRGAP_BUNDLE="${airgap_rel}/tofu"
+    mkdir -p "${HOME}/.straiker"
+    (umask 077; cat > "${HOME}/.straiker/airgap.tofurc" <<RC
+provider_installation {
+  filesystem_mirror {
+    path = "${AIRGAP_BUNDLE}/providers"
+  }
+  direct {
+    exclude = ["*/*"]
+  }
+}
+RC
+    )
+    export TF_CLI_CONFIG_FILE="${HOME}/.straiker/airgap.tofurc"
+    airgap_os="$(uname -s | tr '[:upper:]' '[:lower:]')"; airgap_arch="$(uname -m)"
+    case "${airgap_arch}" in x86_64) airgap_arch=amd64 ;; aarch64) airgap_arch=arm64 ;; esac
+    if [[ -x "${AIRGAP_BUNDLE}/bin/${airgap_os}_${airgap_arch}/tofu" ]]; then export PATH="${AIRGAP_BUNDLE}/bin/${airgap_os}_${airgap_arch}:${PATH}"; fi
+  else
+    echo "WARNING: this install is air-gapped, but its release folder '${airgap_rel:-<not recorded>}' (with the tofu bundle) is not here: tofu would try the internet. Restore the folder and re-run." >&2
+  fi
+fi
+
+# Air-gapped: a unit's module cache and provider lock come from the release folder when its working directory no longer has them.
+seed_airgap_unit() { # <dir>
+  [[ -n "${AIRGAP_BUNDLE}" ]] || return 0
+  local dir=$1 unit
+  unit="${dir#"${TF_WORK_ROOT}"/}"; unit="${unit//\//-}"
+  if [[ ! -s "${dir}/.terraform/modules/modules.json" && -f "${AIRGAP_BUNDLE}/modules/${unit}/modules.json" ]]; then
+    mkdir -p "${dir}/.terraform"; rm -rf "${dir}/.terraform/modules"
+    cp -R "${AIRGAP_BUNDLE}/modules/${unit}" "${dir}/.terraform/modules"
+  fi
+  if [[ ! -f "${dir}/.terraform.lock.hcl" && -f "${AIRGAP_BUNDLE}/locks/${unit}.terraform.lock.hcl" ]]; then
+    cp "${AIRGAP_BUNDLE}/locks/${unit}.terraform.lock.hcl" "${dir}/.terraform.lock.hcl"
+  fi
+}
+
 NUKE_EKS_PATH="${INSTALLER_BUNDLE_HOME}/scripts/nuke-eks.sh"
 
 DEFAULT_NAMESPACE="straiker"
@@ -1059,7 +1107,8 @@ phase_edge_infra_destroy() {
   tf_state_guard "${bucket_name}" || return 0
 
   write_edge_infra_backend_config "${bucket_name}"
-  tofu -chdir="${EDGE_INFRA_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  seed_airgap_unit "${EDGE_INFRA_DIR}"
+  tofu -chdir="${EDGE_INFRA_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${EDGE_INFRA_DIR}" destroy -auto-approve -input=false \
     -var="region=${AWS_REGION}" \
     -var="prefix=${TF_PREFIX}" \
@@ -1093,7 +1142,8 @@ phase_observability_destroy() {
   state_bucket_present "${bucket_name}" || return 0
   tf_state_guard "${bucket_name}" || return 0
   write_observability_backend_config "${bucket_name}"
-  tofu -chdir="${OBSERVABILITY_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  seed_airgap_unit "${OBSERVABILITY_DIR}"
+  tofu -chdir="${OBSERVABILITY_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${OBSERVABILITY_DIR}" destroy -auto-approve -input=false \
     -var="region=${AWS_REGION}" \
     -var="cluster_name=${CLUSTER_NAME}"
@@ -1218,7 +1268,8 @@ phase_data_destroy() {
   tf_state_guard "${bucket_name}" || return 0
 
   write_data_backend_config "${bucket_name}"
-  tofu -chdir="${DATA_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  seed_airgap_unit "${DATA_DIR}"
+  tofu -chdir="${DATA_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   if [[ -z "$(tofu -chdir="${DATA_DIR}" state list 2>/dev/null)" ]]; then
     log "The data layer's state is empty: nothing to destroy."
     purge_scheduled_secrets
@@ -1327,7 +1378,8 @@ phase_artifacts_destroy() {
   state_bucket_present "${bucket_name}" || return 0
   tf_state_guard "${bucket_name}" || return 0
   write_artifacts_backend_config "${bucket_name}"
-  tofu -chdir="${ARTIFACTS_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  seed_airgap_unit "${ARTIFACTS_DIR}"
+  tofu -chdir="${ARTIFACTS_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   if [[ -z "$(tofu -chdir="${ARTIFACTS_DIR}" state list 2>/dev/null)" ]]; then
     log "The artifacts state is empty: nothing to destroy."
     return
@@ -1395,7 +1447,8 @@ phase_eks_cluster_destroy() {
   terminate_karpenter_nodes
   wait_for_cluster_load_balancers_gone
   cleanup_dns_and_certificates
-  tofu -chdir="${EKS_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  seed_airgap_unit "${EKS_DIR}"
+  tofu -chdir="${EKS_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${EKS_DIR}" destroy -auto-approve -input=false
   verify_cluster_gone
   cleanup_kubeconfig
@@ -1431,7 +1484,8 @@ phase_eks_cluster_destroy_gke() {
   confirm_destruction "${CLUSTER_NAME}" || return
 
   terminate_karpenter_nodes_gke
-  tofu -chdir="${GKE_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  seed_airgap_unit "${GKE_DIR}"
+  tofu -chdir="${GKE_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${GKE_DIR}" destroy -auto-approve -input=false \
     -var="region=${GCP_REGION}" -var="project_id=${GCP_PROJECT_OPT}" -var="cluster_name=${CLUSTER_NAME}"
   verify_cluster_gone_gke

@@ -52,6 +52,9 @@ CLOUDTRAIL_MULTI_REGION=""
 KMS_LAYOUT=""
 CHARTS_FROM_ECR=""
 RELEASE_DIR=""
+AIRGAPPED=false
+VPC_ENDPOINTS=""
+ADMIN_EMAIL=""
 ENABLE_OTEL=""
 AURORA_LAYOUT=""
 BIFROST_POSTGRES=""
@@ -121,6 +124,8 @@ Options:
                              api.D certificate is still requested by the installer (it prints the DNS records to add)
   --products LIST            default: ascend,defend
   --ai-provider-mode M       own-keys | bedrock | trial-key (default: bedrock)
+  --airgapped                no internet egress: install from --release-dir alone (see install-straiker.sh --help)
+  --vpc-endpoints M          with --airgapped: create | existing (who provides the AWS service endpoints of the VPC)
   --release-dir DIR          a release downloaded from Distr with scripts/straiker-release.sh pull: images and models are
                              loaded from DIR into your ECR and S3 bucket (no copy from Straiker's registry). Needs oras.
   --saas-auth                sign-in as in SaaS: Cognito Lambda triggers, foundation behind an internal NLB, the gateway on Cognito (PAT exchange via CUSTOM_AUTH)
@@ -172,6 +177,7 @@ Options:
   --tf-prefix P              prefix of the Terraform state bucket and of the account-wide IAM role names (default s6r-onprem).
                              A second install in the same AWS account needs its own, e.g. --tf-prefix vb
   --alarm-email ADDR         subscribe ADDR to the CloudWatch alarm topic (repeatable; each confirms AWS's mail)
+  --admin-email ADDR         the first admin of the console (needed by --airgapped, whose sign-in is Keycloak)
   --installer-arg ARG        extra argument for install-straiker.sh (repeatable)
   --timeout-minutes N        give up waiting after N minutes in total (default: 240)
   --poll-seconds N           seconds between checks while waiting (default: 30)
@@ -217,6 +223,9 @@ while [[ $# -gt 0 ]]; do
     --kms-layout) KMS_LAYOUT="${2:-}"; shift 2 ;;
     --charts-from-ecr) CHARTS_FROM_ECR=true; shift ;;
     --release-dir) RELEASE_DIR="${2:-}"; shift 2 ;;
+    --airgapped) AIRGAPPED=true; shift ;;
+    --vpc-endpoints) VPC_ENDPOINTS="${2:-}"; shift 2 ;;
+    --admin-email) ADMIN_EMAIL="${2:-}"; shift 2 ;;
     --otel) ENABLE_OTEL=true; shift ;;
     --aurora-layout) AURORA_LAYOUT="${2:-}"; shift 2 ;;
     --bifrost-postgres) BIFROST_POSTGRES=true; shift ;;
@@ -278,6 +287,8 @@ fi
 [[ ! "${CLUSTER_NAME}" =~ (aws|amazon|cognito) ]] || die "--cluster-name '${CLUSTER_NAME}' is not usable: it names the Cognito sign-in domain, which may not contain 'aws', 'amazon' or 'cognito'"
 [[ -n "${CUSTOMER_NAME}" ]] || die "--customer-name is required"
 [[ "${PROVISION_STRATEGY}" =~ ^(min|ha|max)$ ]] || die "--provision-strategy must be min, ha or max"
+# --airgapped has no public DNS or public certificates: private mode is the only one it can use.
+[[ "${AIRGAPPED}" != true || -n "${DNS_MODE}" ]] || DNS_MODE=private
 [[ -z "${DNS_MODE}" || "${DNS_MODE}" =~ ^(public|private)$ ]] || die "--dns-mode must be public or private"
 if [[ "${DNS_MODE}" == "private" ]]; then
   if [[ "${EDGE_TYPE_EXPLICIT}" == true && "${EDGE_TYPE}" != "alb" ]]; then die "--dns-mode private needs --edge-type alb (an internal load balancer), not ${EDGE_TYPE}"; fi
@@ -546,6 +557,9 @@ run_args=("${base_args[@]}" --install-eks --data-layer --provision-strategy "${P
 [[ -n "${KMS_LAYOUT}" ]] && run_args+=(--kms-layout "${KMS_LAYOUT}")
 [[ "${CHARTS_FROM_ECR}" == true ]] && run_args+=(--charts-from-ecr)
 [[ -n "${RELEASE_DIR}" ]] && run_args+=(--release-dir "${RELEASE_DIR}")
+[[ "${AIRGAPPED}" == true ]] && run_args+=(--airgapped)
+[[ -n "${VPC_ENDPOINTS}" ]] && run_args+=(--vpc-endpoints "${VPC_ENDPOINTS}")
+[[ -n "${ADMIN_EMAIL}" ]] && run_args+=(--admin-email "${ADMIN_EMAIL}")
 [[ "${ENABLE_OTEL}" == true ]] && run_args+=(--otel)
 [[ -n "${AURORA_LAYOUT}" ]] && run_args+=(--aurora-layout "${AURORA_LAYOUT}")
 [[ "${BIFROST_POSTGRES}" == true ]] && run_args+=(--bifrost-postgres)

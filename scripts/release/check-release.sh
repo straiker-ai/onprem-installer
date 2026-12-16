@@ -40,6 +40,11 @@ if ! oras pull "${REGISTRY}/release:${VERSION}" -o "${W}/rel" >/dev/null 2>&1 ||
   echo; echo "RESULT: ${fail} problem(s)"; exit 1
 fi
 RJ="${W}/rel/release.json"
+if [[ -n "$(jq -r '.tofuArtifact.dest // empty' "${W}/rel/release.json")" ]]; then
+  if crane digest "${REGISTRY}/tofu:${VERSION}" >/dev/null 2>&1; then ok "tofu:${VERSION}"; else bad "tofu:${VERSION} is named in release.json but not published"; fi
+else
+  warn "release.json has no tofuArtifact: this release cannot be installed with --airgapped"
+fi
 while IFS= read -r ref; do
   if crane digest "${ref}" >/dev/null 2>&1; then ok "model ${ref##*/models/}"; else bad "model ${ref} is not published"; fi
 done < <(jq -r '.models[].dest' "${RJ}")
@@ -53,6 +58,10 @@ for pair in "imagesArtifact:images" "chartsArtifact:charts"; do
   have="$(jq -r ".${key}.digest // empty" "${RJ}")"; now="$(crane digest "${REGISTRY}/${repo}:${VERSION}" 2>/dev/null)"
   [[ -n "${have}" && "${have}" == "${now}" ]] && ok "${repo} digest matches the registry" || bad "${repo} digest in release.json (${have:-empty}) differs from the registry (${now:-none})"
 done
+if [[ -n "$(jq -r '.tofuArtifact.dest // empty' "${RJ}")" ]]; then
+  have="$(jq -r '.tofuArtifact.digest // empty' "${RJ}")"; now="$(crane digest "${REGISTRY}/tofu:${VERSION}" 2>/dev/null)"
+  [[ -n "${have}" && "${have}" == "${now}" ]] && ok "tofu digest matches the registry" || bad "tofu digest in release.json (${have:-empty}) differs from the registry (${now:-none})"
+fi
 have="$(jq -r '.installer.digest // empty' "${RJ}")"; now="$(crane digest "${REGISTRY}/installer:${VERSION}" 2>/dev/null)"
 [[ -n "${have}" && "${have}" == "${now}" ]] && ok "installer digest matches the registry" || bad "installer digest in release.json (${have:-empty}) differs from the registry (${now:-none})"
 
