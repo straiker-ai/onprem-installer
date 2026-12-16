@@ -18,11 +18,19 @@ data "aws_subnet" "private_each" {
   id       = each.value
 }
 
+# The zones Bedrock runtime is offered in: an endpoint in a zone the service lacks fails the apply.
+data "aws_vpc_endpoint_service" "bedrock_runtime" {
+  count        = var.bedrock_vpc_endpoint ? 1 : 0
+  service      = "bedrock-runtime"
+  service_type = "Interface"
+}
+
 locals {
-  # An interface endpoint takes at most one subnet per Availability Zone: the first private subnet (by ID) of each zone.
+  # An interface endpoint takes at most one subnet per Availability Zone: the first private subnet (by ID) of each zone the service is in.
   bedrock_endpoint_subnets = var.bedrock_vpc_endpoint ? [
     for az in sort(distinct([for s in data.aws_subnet.private_each : s.availability_zone])) :
     sort([for s in data.aws_subnet.private_each : s.id if s.availability_zone == az])[0]
+    if contains(data.aws_vpc_endpoint_service.bedrock_runtime[0].availability_zones, az)
   ] : []
 }
 
@@ -37,7 +45,10 @@ resource "aws_security_group" "bedrock_endpoint" {
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.cluster.cidr_block]
+    cidr_blocks = distinct(concat(
+      [data.aws_vpc.cluster.cidr_block],
+      [for a in data.aws_vpc.cluster.cidr_block_associations : a.cidr_block if a.state == "associated"],
+    ))
   }
 
   tags = { Name = "${var.prefix}-bedrock-endpoint" }

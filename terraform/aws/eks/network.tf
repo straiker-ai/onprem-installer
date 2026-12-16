@@ -8,10 +8,13 @@ module "vpc" {
   cidr = var.vpc_cidr
 
   azs             = local.azs
-  public_subnets  = local.public_subnets
+  public_subnets  = var.private_vpc ? [] : local.public_subnets
   private_subnets = local.private_subnets
 
-  enable_nat_gateway   = true
+  # private_vpc (air-gapped installs): no public subnets, no internet gateway, no NAT gateway. Nodes reach AWS only through the VPC
+  # endpoints of endpoints.tf; images come from this account's ECR.
+  create_igw           = !var.private_vpc
+  enable_nat_gateway   = !var.private_vpc
   single_nat_gateway   = local.single_nat_gateway
   enable_dns_hostnames = true
   enable_dns_support   = true

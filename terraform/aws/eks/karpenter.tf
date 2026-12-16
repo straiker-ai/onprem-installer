@@ -72,3 +72,13 @@ resource "aws_iam_role_policy" "karpenter_ebs_key" {
     }]
   })
 }
+
+# Air-gapped (isolated_vpc): IAM has no VPC endpoint, so Karpenter cannot create instance profiles itself. This one is made here and
+# the EC2NodeClasses reference it by name (charts/straiker-system eks.nodeInstanceProfile).
+resource "aws_iam_instance_profile" "karpenter_node" {
+  count = var.isolated_vpc ? 1 : 0
+
+  name = "KarpenterNodeProfile-${var.cluster_name}"
+  role = module.karpenter.node_iam_role_name
+  tags = local.common_tags
+}

@@ -170,6 +170,9 @@ eks:
   # --encrypt-node-volumes. Changing it on a running cluster replaces every node (the node classes change).
   ebsKmsKeyId: ""
   nodeRole: ""
+  # Air-gapped VPC (no IAM endpoint): name of an existing EC2 instance profile for the Karpenter nodes. When set, the EC2NodeClasses use
+  # instanceProfile instead of role, so Karpenter makes no IAM calls. The installer fills it from the eks Terraform output.
+  nodeInstanceProfile: ""
 
   gpu:
     # g6e added for thanos's default GPU tier (L40S, 48GB — see

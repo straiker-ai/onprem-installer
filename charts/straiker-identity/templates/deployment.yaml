@@ -1,0 +1,166 @@
+{{- if not .Values.db.host }}{{ fail "db.host is required (Keycloak's Postgres)" }}{{ end }}
+{{- if .Values.customCa.pem }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "identity.labels" . | nindent 4 }}
+data:
+  ca.pem: |
+{{ .Values.customCa.pem | indent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "identity.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "identity.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "identity.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/ca: {{ .Values.customCa.pem | sha256sum | trunc 16 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        {{- include "identity.nodeSelector" . | nindent 8 }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if gt (int .Values.replicas) 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "identity.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      containers:
+        - name: keycloak
+          image: {{ include "identity.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # "start" builds the optimized server for the options below on each start (about a minute), then runs it.
+          args: ["start"]
+          env:
+            - { name: KC_DB, value: postgres }
+            - { name: KC_DB_URL_HOST, value: {{ .Values.db.host | quote }} }
+            - { name: KC_DB_URL_PORT, value: {{ .Values.db.port | quote }} }
+            - { name: KC_DB_URL_DATABASE, value: {{ .Values.db.name | quote }} }
+            - { name: KC_DB_URL_PROPERTIES, value: {{ printf "?sslmode=%s" .Values.db.sslMode | quote }} }
+            - { name: KC_DB_USERNAME, value: {{ .Values.db.user | quote }} }
+            - name: KC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.db.passwordSecret.name }}
+                  key: {{ .Values.db.passwordSecret.key }}
+            # Public URL (scheme, host, port and path): issuer, redirects and links in emails all use it, whichever
+            # address a request came in on (the console reaches the token and JWKS endpoints in-cluster).
+            - { name: KC_HOSTNAME, value: {{ include "identity.publicUrl" . | quote }} }
+            - { name: KC_HTTP_RELATIVE_PATH, value: {{ .Values.relativePath | quote }} }
+            {{- with .Values.adminUrl }}
+            - { name: KC_HOSTNAME_ADMIN, value: {{ . | quote }} }
+            {{- end }}
+            # TLS ends at the edge; Keycloak listens on plain HTTP inside the cluster.
+            - { name: KC_HTTP_ENABLED, value: "true" }
+            - { name: KC_PROXY_HEADERS, value: xforwarded }
+            - { name: KC_HEALTH_ENABLED, value: "true" }
+            # Several replicas form one cluster through the database (jdbc-ping), no extra discovery.
+            - { name: KC_CACHE, value: ispn }
+            - { name: KC_BOOTSTRAP_ADMIN_USERNAME, value: {{ .Values.admin.username | quote }} }
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.admin.passwordSecret.name }}
+                  key: {{ .Values.admin.passwordSecret.key }}
+            {{- if .Values.customCa.pem }}
+            - { name: KC_TRUSTSTORE_PATHS, value: /etc/straiker/ca/ca.pem }
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: management, containerPort: 9000 }
+          startupProbe:
+            httpGet: { path: {{ printf "%s/health/started" .Values.relativePath }}, port: management }
+            periodSeconds: 5
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: { path: {{ printf "%s/health/ready" .Values.relativePath }}, port: management }
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: {{ printf "%s/health/live" .Values.relativePath }}, port: management }
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          {{- if .Values.customCa.pem }}
+          volumeMounts:
+            - { name: ca, mountPath: /etc/straiker/ca, readOnly: true }
+          {{- end }}
+      {{- if .Values.customCa.pem }}
+      volumes:
+        - name: ca
+          configMap:
+            name: keycloak-ca
+      {{- end }}
+{{- if gt (int .Values.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "identity.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "identity.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "identity.selectorLabels" . | nindent 6 }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "identity.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "identity.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "identity.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.service.port }}, targetPort: http }

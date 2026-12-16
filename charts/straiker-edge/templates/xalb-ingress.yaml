@@ -18,6 +18,9 @@ metadata:
     {{- if $.Values.xalb.inboundCidrs }}
     alb.ingress.kubernetes.io/inbound-cidrs: {{ $.Values.xalb.inboundCidrs | quote }}
     {{- end }}
+    {{- if and $.Values.identity.enabled (eq $r.name "frontend") }}
+    {{- include "edge.identityAlbAction" $ | nindent 4 }}
+    {{- end }}
     {{- with $r.albHealthcheckPath }}
     alb.ingress.kubernetes.io/healthcheck-path: {{ . | quote }}
     alb.ingress.kubernetes.io/success-codes: "200"
@@ -28,6 +31,9 @@ spec:
     - host: {{ printf "%s.%s" $r.albSubdomain $.Values.xalb.domain | quote }}
       http:
         paths:
+          {{- if and $.Values.identity.enabled (eq $r.name "frontend") }}
+          {{- include "edge.identityAlbPaths" $ | nindent 10 }}
+          {{- end }}
           - path: /
             pathType: Prefix
             backend:

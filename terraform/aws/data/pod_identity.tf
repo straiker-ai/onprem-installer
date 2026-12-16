@@ -224,7 +224,8 @@ data "aws_iam_policy_document" "pod" {
   }
 
   dynamic "statement" {
-    for_each = each.value.cognito_admin ? [1] : []
+    # No pools (e.g. --identity keycloak): an empty resources list is a MalformedPolicyDocument.
+    for_each = each.value.cognito_admin && length(aws_cognito_user_pool.this) > 0 ? [1] : []
     content {
       sid = "CognitoUserAdmin"
       actions = [

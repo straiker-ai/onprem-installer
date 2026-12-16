@@ -7,7 +7,9 @@
 {{- $cluster  := include "base.clusterName" . }}
 {{- $shared   := .Values.karpenter.shared }}
 {{- $eks      := .Values.eks }}
-{{- $role     := required "eks.nodeRole is required when cloudProvider=eks" $eks.nodeRole }}
+{{- $profile := $eks.nodeInstanceProfile | default "" }}
+{{- $role := "" }}
+{{- if not $profile }}{{- $role = required "eks.nodeRole is required when cloudProvider=eks (or set eks.nodeInstanceProfile for an air-gapped VPC)" $eks.nodeRole }}{{- end }}
 {{- $nc       := $eks.shared.nodeClass }}
 
 {{- include "infra.karpenterNodePool" (dict
@@ -30,7 +32,11 @@ metadata:
   labels:
     {{- include "base.labels" . | nindent 4 }}
 spec:
+  {{- if $profile }}
+  instanceProfile: {{ $profile | quote }}
+  {{- else }}
   role: {{ $role | quote }}
+  {{- end }}
   amiSelectorTerms:
     {{- toYaml $nc.amiSelectorTerms | nindent 4 }}
   subnetSelectorTerms:

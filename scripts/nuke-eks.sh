@@ -321,6 +321,24 @@ else
     aws elb delete-load-balancer --load-balancer-name "${NAME}" --region "${REGION}" 2>/dev/null || true
   done
 
+  # 2b. Delete VPC endpoints (--airgapped installs create them in this VPC): their network interfaces block deleting the
+  # subnets and the VPC. Deletion is asynchronous, so wait for them to go.
+  VPCE_IDS=$(aws ec2 describe-vpc-endpoints --region "${REGION}" \
+    --filters "Name=vpc-id,Values=${VPC_ID}" \
+    --query 'VpcEndpoints[].VpcEndpointId' --output text 2>/dev/null || echo "")
+  if [[ -n "${VPCE_IDS}" && "${VPCE_IDS}" != "None" ]]; then
+    echo "  deleting VPC endpoints ${VPCE_IDS}..."
+    # shellcheck disable=SC2086
+    aws ec2 delete-vpc-endpoints --vpc-endpoint-ids ${VPCE_IDS} --region "${REGION}" >/dev/null 2>&1 || true
+    for _ in $(seq 1 24); do
+      LEFT=$(aws ec2 describe-vpc-endpoints --region "${REGION}" \
+        --filters "Name=vpc-id,Values=${VPC_ID}" "Name=vpc-endpoint-state,Values=available,pending,deleting" \
+        --query 'length(VpcEndpoints)' --output text 2>/dev/null || echo 0)
+      [[ "${LEFT}" == "0" || "${LEFT}" == "None" ]] && break
+      sleep 5
+    done
+  fi
+
   # 3. Capture NAT GW EIP allocations before deletion — can only release after GW is gone
   EIP_ALLOC_IDS=$(aws ec2 describe-nat-gateways \
     --region "${REGION}" \

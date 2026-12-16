@@ -188,6 +188,19 @@ service:
 # a customer-supplied domain — kept independent of subdomain above so
 # renaming one doesn't silently rename the other (internal/tailscale keep
 # their own conventions unchanged).
+# --identity keycloak (charts/straiker-identity): <frontend host><path> goes to Keycloak, so sign-in stays on the console's
+# own host and certificate. Applies to the route named "frontend" in every edgeType (none: route it on your own ingress).
+identity:
+  enabled: false
+  path: /auth
+  targetService: keycloak
+  targetPort: 8080
+  # Answered 404 at the edge: Keycloak's own admin console/API and its master realm (break-glass access is a
+  # kubectl port-forward to the keycloak Service). Keycloak's docs recommend exposing only /realms and /resources.
+  blockedPaths:
+    - /auth/admin
+    - /auth/realms/master
+
 routes:
   - name: frontend
     # ALB health check (xalb): a path the service answers 200 without a session.
