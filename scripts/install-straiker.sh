@@ -5387,6 +5387,12 @@ phase_data_bootstrap() {
     --set-string "msk.bootstrapBrokers=${brokers//,/\\,}"
   )
   data_sets+=(${aurora_sets[@]+"${aurora_sets[@]}"})
+  # The db bootstrap job's psql: the postgres image mirrored into this install's ECR, not Docker Hub (the chart default).
+  local data_ecr
+  data_ecr="$(get_metadata "ecr_registry")"
+  if [[ -n "${data_ecr}" ]]; then
+    data_sets+=(--set-string "images.psql=$(docker_registry_with_prefix "${data_ecr}")/library/postgres:16-alpine")
+  fi
   # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then
     data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
