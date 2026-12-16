@@ -59,7 +59,7 @@ DEFAULT_TIMEOUT="15m"
 # straiker-ascend are always listed regardless of which products were
 # actually selected at install time; uninstalling a release that was never
 # installed is already a no-op (see phase_helm_uninstall).
-declare -a ALL_RELEASES=("straiker-edge" "straiker-core" "inference-antman" "inference-hulk" "inference-quicksilver" "inference-thor" "inference-vision" "inference-wanda" "inference-thanos" "straiker-defend" "straiker-ascend" "straiker-system" "straiker-artifact")
+declare -a ALL_RELEASES=("straiker-edge" "straiker-core" "straiker-identity" "inference-antman" "inference-hulk" "inference-quicksilver" "inference-thor" "inference-vision" "inference-wanda" "inference-thanos" "straiker-defend" "straiker-ascend" "straiker-system" "straiker-artifact")
 
 # These phases are fast, read-only-or-idempotent checks against live cluster
 # state (helm/kubectl calls that already no-op cleanly on already-gone

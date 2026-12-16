@@ -142,6 +142,8 @@ KARPENTER_IMAGE_TAG="1.14.0"
 ALB_CONTROLLER_IMAGE_TAG="v3.5.0"
 EXTERNAL_DNS_IMAGE_TAG="v0.21.0"
 ESO_IMAGE_TAG="v0.14.4"
+# --identity keycloak (charts/straiker-identity): server and its config Job use the same image.
+KEYCLOAK_IMAGE_TAG="26.8.3"
 ESO_STORE_NAME="aws-sm"
 
 # --data-layer: Cognito is the frontend's only login. First admin = --admin-email (remembered in install state);
@@ -232,6 +234,31 @@ SSO_APPLE_PRIVATE_KEY_FILE="${SSO_APPLE_PRIVATE_KEY_FILE:-}"
 ALLOW_SSO_CHANGE="${ALLOW_SSO_CHANGE:-false}"
 SKIP_SSO_PREFLIGHT="${SKIP_SSO_PREFLIGHT:-false}"
 ROTATE_ADMIN_PASSWORD="${ROTATE_ADMIN_PASSWORD:-false}"
+# --sso-type microsoft (--identity keycloak): the Entra ID tenant (directory) ID; empty = any Microsoft account.
+SSO_TENANT_ID="${SSO_TENANT_ID:-}"
+
+# The console's sign-in (ENG-563). cognito: Amazon Cognito (AWS only; its sign-in pages and SSO need the internet).
+# keycloak: Keycloak inside the install (charts/straiker-identity, phase identity), served at <console>/auth, database in the
+# install's Postgres: runs offline and on any cloud, brokers SAML / OIDC / Google / Microsoft / GitHub / LDAP. Decided on the
+# first run and remembered (switching later would orphan every user). Default cognito until keycloak has been rehearsed.
+IDENTITY="${IDENTITY:-}"
+# --identity keycloak: mail relay for invitations, password resets and the first admin's link (any SMTP server; on AWS also
+# SES SMTP). SMTP_USERNAME / SMTP_PASSWORD come from the environment, never argv. Remembered (password in Secrets Manager).
+SMTP_HOST="${SMTP_HOST:-}"
+SMTP_PORT="${SMTP_PORT:-}"
+SMTP_FROM="${SMTP_FROM:-}"
+SMTP_TLS="${SMTP_TLS:-}"
+# --identity keycloak: TOTP for local users (off|optional|required) and Keycloak's password policy string.
+MFA_MODE="${MFA_MODE:-}"
+PASSWORD_POLICY="${PASSWORD_POLICY:-}"
+# --identity keycloak: LDAP / Active Directory user federation (users sign in with their directory password). The bind
+# password comes from env LDAP_BIND_PASSWORD. Remembered (password in Secrets Manager).
+LDAP_URL="${LDAP_URL:-}"
+LDAP_BIND_DN="${LDAP_BIND_DN:-}"
+LDAP_USERS_DN="${LDAP_USERS_DN:-}"
+LDAP_VENDOR="${LDAP_VENDOR:-}"
+LDAP_USER_FILTER="${LDAP_USER_FILTER:-}"
+LDAP_START_TLS="${LDAP_START_TLS:-}"
 
 # --data-layer: Amazon SES sending domain (Cognito mail from no-reply@, connect from notifications@).
 # DNS records go into a Route53 zone of this account (found automatically, or created for the domain; then its NS
@@ -260,6 +287,8 @@ db_password_roles() {
   if [[ "${SURVEYOR:-false}" == "true" || "$(get_metadata "surveyor" 2>/dev/null || true)" == "true" ]]; then roles+=" prism"; fi
   # --pathfinder: ingest-api and agent-scanner share one "agent_scanner" database.
   if [[ "${PATHFINDER:-false}" == "true" || "$(get_metadata "pathfinder" 2>/dev/null || true)" == "true" ]]; then roles+=" agent_scanner"; fi
+  # --identity keycloak: Keycloak's own database.
+  if identity_keycloak; then roles+=" keycloak"; fi
   printf '%s' "${roles}"
 }
 # ClickHouse users (chart straiker-clickhouse `users`) whose passwords live in "<cluster>/clickhouse/credentials".
@@ -721,7 +750,7 @@ PRODUCTS_OPT=""
 declare -a VALUES_FILES=()
 # edge-infra and alb-controller run before the application charts: foundation's internal NLB (--saas-auth) and the bridge receiver's load
 # balancer are made by the AWS Load Balancer Controller, and the release's --wait would time out (or the phase block) without it.
-declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "aws-artifacts" "karpenter" "k8s-preflight" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
+declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "aws-artifacts" "karpenter" "k8s-preflight" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "identity" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
 declare -a RUN_PHASES=()
 
 CURRENT_PHASE=""
@@ -1005,6 +1034,31 @@ Options:
                                    (e.g. Entra OIDC without an email claim: preferred_username).
   --allow-sso-change               Allow replacing a different SSO provider already set up (users signed in through
                                    the old one are orphaned).
+  --identity cognito|keycloak      The console's sign-in. cognito (default): Amazon Cognito, AWS only, its sign-in and SSO
+                                   need the internet. keycloak: Keycloak inside the install at <console>/auth (phase identity),
+                                   database on the install's Postgres, no internet needed: local users (password policy,
+                                   lockout, first-login password, reset by email, TOTP) plus the --sso-* provider and/or
+                                   LDAP. With keycloak, --sso-type also takes microsoft (--sso-tenant-id <Entra tenant>) and
+                                   github; amazon and apple are Cognito-only. Okta, Entra ID, PingOne, ADFS: saml or oidc.
+                                   For no internet at all use saml (upload the metadata with --sso-saml-metadata-file; only
+                                   the users' browsers talk to the provider) or LDAP. Decided on the first run; remembered.
+  --smtp-host <host>               --identity keycloak: mail relay for invitations and password resets (the customer's
+  --smtp-port <port>               relay, or SES SMTP on AWS). Port default 587 (465 with --smtp-tls ssl). --smtp-from is
+  --smtp-from <address>            the sender address. --smtp-tls starttls (default) | ssl | none. Credentials from env
+  --smtp-tls starttls|ssl|none     SMTP_USERNAME / SMTP_PASSWORD (kept in Secrets Manager). Without SMTP there are no
+                                   emails: admins hand out temporary passwords and "Forgot password?" is hidden.
+  --mfa off|optional|required      --identity keycloak: TOTP for local users. optional (default): users may enrol;
+                                   required: every new user enrols at first sign-in, SSO and LDAP users included
+                                   (use optional when the customer's identity provider already enforces MFA).
+  --password-policy <policy>       --identity keycloak: Keycloak password policy (default: length(12) and upperCase(1) and
+                                   lowerCase(1) and digits(1) and specialChars(1) and notUsername and notEmail and
+                                   passwordHistory(5)).
+  --ldap-url <ldaps://host:636>    --identity keycloak: LDAP / Active Directory users sign in with their directory password
+  --ldap-bind-dn <dn>              (read-only; imported on first sign-in). Bind password from env LDAP_BIND_PASSWORD.
+  --ldap-users-dn <dn>             --ldap-vendor ad (default) | other; --ldap-user-filter <(memberOf=...)> narrows who may
+  --ldap-vendor ad|other           sign in; --ldap-start-tls for ldap:// with StartTLS. Trusts --ca-bundle-file.
+  --ldap-user-filter <filter>
+  --ldap-start-tls
   --release-dir <dir>              A release downloaded from Distr (scripts/straiker-release.sh pull). The artifacts-sync phase pushes
                                    its images to this install's ECR and its models to the models bucket from this machine, instead of
                                    the in-cluster copy from Straiker's registry. Needs oras and aws on this machine.
@@ -1645,6 +1699,10 @@ Installer phases:
                              this phase just performs the kubectl write once the
                              cluster/Secret are guaranteed ready. These are actual
                              credential values, never written to ~/.straiker/install.json.
+ 9b) identity            - only with --identity keycloak: Keycloak (charts/straiker-identity) at <console>/auth,
+                             database "keycloak" on Aurora, realm "straiker" (console client, password policy,
+                             lockout, MFA, SMTP, the --sso-* provider, LDAP, the first admin) applied by a Job.
+                             Writes the SSO hand-over sheet (~/.straiker/sso-handoff-<cluster>.md).
  10) straiker-core        - install/upgrade release 'straiker-core' (frontend, bifrost,
                              dex, caddy — its own standalone chart). Runs after
                              straiker-system since frontend connects to that chart's
@@ -2294,6 +2352,62 @@ parse_args() {
       --sso-domains)
         SSO_DOMAINS=${2:-}
         shift 2
+        ;;
+      --sso-tenant-id)
+        SSO_TENANT_ID=${2:-}
+        shift 2
+        ;;
+      --identity)
+        IDENTITY=${2:-}
+        shift 2
+        ;;
+      --smtp-host)
+        SMTP_HOST=${2:-}
+        shift 2
+        ;;
+      --smtp-port)
+        SMTP_PORT=${2:-}
+        shift 2
+        ;;
+      --smtp-from)
+        SMTP_FROM=${2:-}
+        shift 2
+        ;;
+      --smtp-tls)
+        SMTP_TLS=${2:-}
+        shift 2
+        ;;
+      --mfa)
+        MFA_MODE=${2:-}
+        shift 2
+        ;;
+      --password-policy)
+        PASSWORD_POLICY=${2:-}
+        shift 2
+        ;;
+      --ldap-url)
+        LDAP_URL=${2:-}
+        shift 2
+        ;;
+      --ldap-bind-dn)
+        LDAP_BIND_DN=${2:-}
+        shift 2
+        ;;
+      --ldap-users-dn)
+        LDAP_USERS_DN=${2:-}
+        shift 2
+        ;;
+      --ldap-vendor)
+        LDAP_VENDOR=${2:-}
+        shift 2
+        ;;
+      --ldap-user-filter)
+        LDAP_USER_FILTER=${2:-}
+        shift 2
+        ;;
+      --ldap-start-tls)
+        LDAP_START_TLS=true
+        shift
         ;;
       --sso-apple-team-id)
         SSO_APPLE_TEAM_ID=${2:-}
@@ -4099,10 +4213,22 @@ phase_aws_data() {
     saas_auth_secrets='"platform/cognito/pat-exchange-assertion-secret": { "description": "PAT exchange assertion secret (plain string, shared with the api-gateway); read by the Cognito triggers" },
     "platform/platform-internal-s2s-key": { "description": "Foundation internal S2S key (plain string); read by the Cognito triggers", "password_length": 48 },'
   fi
+  # --identity keycloak: Keycloak's own secrets (master-realm admin, the console's client secret).
+  local identity_secrets=""
+  if identity_keycloak; then
+    identity_secrets='"identity/keycloak": {
+      "description": "Keycloak: master-realm admin password and the console client secret; synced to K8s by External Secrets",
+      "generated_keys": ["ADMIN_PASSWORD", "CONSOLE_CLIENT_SECRET"],
+      "password_length": 40
+    },'
+  fi
+  # Keycloak installs create no user pool: a CognitoUserAdmin statement with no pool ARNs is a malformed policy.
+  local frontend_cognito_admin=true
+  identity_keycloak && frontend_cognito_admin=false
   local saas_frontend_identity='"frontend": {
       "namespace": "'"${INFRA_NAMESPACE}"'",
       "service_account": "straiker-frontend",
-      "cognito_admin": true,
+      "cognito_admin": '"${frontend_cognito_admin}"',
       "ses_send": true,
       "artifacts_read": true,
       "saas_frontend_data": true
@@ -4169,6 +4295,7 @@ phase_aws_data() {
   },
   "secrets": {
     ${saas_auth_secrets}
+    ${identity_secrets}
     "platform/shared": {
       "description": "Shared service keys and bootstrap admin login (Secret straiker-secrets); synced to K8s by External Secrets",
       "generated_keys": [$(printf '"%s",' ${SHARED_SECRET_PROPS} | sed 's/,$//')]
@@ -4212,8 +4339,16 @@ EOF
     set_metadata "opensearch_create_slr" "${os_slr}"
   fi
 
+  # Lock the sign-in choice from here on (the default, cognito, when --identity was never given).
+  set_metadata "identity" "$(identity_mode)"
   remember_sso_settings || return
   TF_VAR_cognito_identity_providers="$(sso_identity_providers_json)"
+  # --identity keycloak: no Cognito pool at all (the provider is configured in Keycloak by phase identity).
+  if identity_keycloak; then
+    TF_VAR_cognito_identity_providers='{}'
+    TF_VAR_cognito_pools='{}'
+    export TF_VAR_cognito_pools
+  fi
   export TF_VAR_cognito_identity_providers
 
   remember_ses_settings || return
@@ -4375,7 +4510,7 @@ EOF
     set_metadata "cognito_s2s_secret" "$(tofu -chdir="${DATA_DIR}" output -json cognito_s2s_clients 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("api",{}).get("secret_name",""))' 2>/dev/null || true)"
     set_metadata "foundation_nlb_sg" "$(tofu -chdir="${DATA_DIR}" output -json cognito_trigger_network 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("nlb_security_group_id",""))' 2>/dev/null || true)"
   fi
-  write_sso_handoff
+  identity_keycloak || write_sso_handoff
   local saas_json cf
   saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
   for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
@@ -5453,6 +5588,10 @@ phase_data_bootstrap() {
     data_sets+=(--set-string "images.kafka=${kafka_repo}:7.7.1-2.3.7"
       --set-string "images.kafkaIamAuthJar=/usr/share/java/kafka/aws-msk-iam-auth-all.jar")
   fi
+  # --identity keycloak: Keycloak's database (role password in db/passwords, key PASSWORD_keycloak of straiker-db-dsn).
+  if identity_keycloak; then
+    data_sets+=(--set-string "databases.keycloak.envKey=KEYCLOAK_DATABASE_CONNECTION_STRING")
+  fi
   # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then
     data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
@@ -5679,6 +5818,377 @@ gateway_via_alb() {
 # foundation's internal NLB, which exists only after platform-services, so: phase aws-data creates the security groups and the two
 # secret containers; platform-services installs foundation with the NLB and the gateway on Cognito; this phase uploads the zip, fills the
 # secrets, waits for the NLB address and re-applies the data module with the triggers.
+# ---- Console sign-in: Cognito or Keycloak (--identity, ENG-563) ---------------------------------------------------------------
+# The remembered choice wins; before the first run records one, the flag (default cognito).
+identity_mode() {
+  local m
+  m="$(get_metadata "identity" 2>/dev/null || true)"
+  if [[ -z "${m}" ]]; then
+    m="$(printf '%s' "${IDENTITY:-cognito}" | tr '[:upper:]' '[:lower:]')"
+  fi
+  printf '%s' "${m}"
+}
+identity_keycloak() { [[ "$(identity_mode)" == "keycloak" ]]; }
+
+# Validates --identity and the Keycloak settings and remembers them (no secrets: phase identity stores those). Runs at
+# start-up, before any phase, so a bad value stops the install before anything is built. Errors go to stderr.
+remember_identity() {
+  local want stored
+  want="$(printf '%s' "${IDENTITY}" | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "${want}" && "${want}" != "cognito" && "${want}" != "keycloak" ]]; then
+    echo "ERROR: --identity must be cognito or keycloak." >&2
+    return 1
+  fi
+  stored="$(get_metadata "identity")"
+  # Sign-in exists once aws-data has run (it builds the Cognito pool, or records keycloak) or a pool/realm is recorded.
+  local built=false aws_data_status
+  aws_data_status="$(get_phase_status aws-data 2>/dev/null || echo not_started)"
+  if [[ "${aws_data_status}" != "not_started" && "${aws_data_status}" != "skipped" || -n "$(get_metadata "cognito_pool_id")$(get_metadata "keycloak_issuer")" ]]; then
+    built=true
+  fi
+  # Installs that predate the flag and already ran aws-data are Cognito installs (switching would destroy their pool).
+  if [[ -z "${stored}" && "${built}" == true ]]; then
+    stored=cognito
+    set_metadata "identity" "cognito"
+  fi
+  # The choice is locked once sign-in exists; before that the flag may still change it.
+  if [[ -n "${stored}" && -n "${want}" && "${want}" != "${stored}" ]]; then
+    if [[ "${built}" == true ]]; then
+      echo "ERROR: this install signs in with ${stored}; switching to ${want} would leave every user without an account. Start a new install for ${want}." >&2
+      return 1
+    fi
+    set_metadata "identity" "${want}"
+  fi
+  # Only an explicit flag is recorded here; phase aws-data records the effective choice when it builds sign-in.
+  [[ -n "${stored}" || -z "${want}" ]] || set_metadata "identity" "${want}"
+  identity_keycloak || return 0
+
+  if [[ "${SAAS_AUTH}" == true ]] || saas_auth_on; then
+    echo "ERROR: --saas-auth is Cognito's (Lambda triggers on the user pool); with --identity keycloak the gateway signs its own tokens. Drop --saas-auth." >&2
+    return 1
+  fi
+  if [[ -n "${MFA_MODE}" ]]; then
+    case "${MFA_MODE}" in off|optional|required) set_metadata "identity_mfa" "${MFA_MODE}" ;; *)
+      echo "ERROR: --mfa must be off, optional or required." >&2; return 1 ;;
+    esac
+  fi
+  [[ -n "${PASSWORD_POLICY}" ]] && set_metadata "identity_password_policy" "${PASSWORD_POLICY}"
+  if [[ -n "${SMTP_HOST}${SMTP_FROM}" ]]; then
+    if [[ -z "${SMTP_HOST}" || ! "${SMTP_FROM}" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+      echo "ERROR: SMTP needs --smtp-host <host> and --smtp-from <address>." >&2
+      return 1
+    fi
+    case "${SMTP_TLS:-starttls}" in starttls|ssl|none) ;; *) echo "ERROR: --smtp-tls must be starttls, ssl or none." >&2; return 1 ;; esac
+    if [[ -n "${SMTP_PORT}" && ! "${SMTP_PORT}" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: --smtp-port must be a number." >&2
+      return 1
+    fi
+    set_metadata "smtp_host" "${SMTP_HOST}"
+    set_metadata "smtp_port" "${SMTP_PORT}"
+    set_metadata "smtp_from" "${SMTP_FROM}"
+    set_metadata "smtp_tls" "${SMTP_TLS:-starttls}"
+  fi
+  if [[ -n "${LDAP_URL}${LDAP_BIND_DN}${LDAP_USERS_DN}" ]]; then
+    if [[ ! "${LDAP_URL}" =~ ^ldaps?:// || -z "${LDAP_BIND_DN}" || -z "${LDAP_USERS_DN}" ]]; then
+      echo "ERROR: LDAP needs --ldap-url <ldaps://host:636>, --ldap-bind-dn <dn> and --ldap-users-dn <dn> (password in env LDAP_BIND_PASSWORD)." >&2
+      return 1
+    fi
+    if [[ "${LDAP_URL}" == ldap://* && "${LDAP_START_TLS}" != true ]]; then
+      echo "ERROR: --ldap-url ldap:// sends the directory passwords in clear: use ldaps:// or add --ldap-start-tls." >&2
+      return 1
+    fi
+    case "${LDAP_VENDOR:-ad}" in ad|other) ;; *) echo "ERROR: --ldap-vendor must be ad or other." >&2; return 1 ;; esac
+    set_metadata "ldap_url" "${LDAP_URL}"
+    set_metadata "ldap_bind_dn" "${LDAP_BIND_DN}"
+    set_metadata "ldap_users_dn" "${LDAP_USERS_DN}"
+    set_metadata "ldap_vendor" "${LDAP_VENDOR:-ad}"
+    set_metadata "ldap_user_filter" "${LDAP_USER_FILTER}"
+    set_metadata "ldap_start_tls" "${LDAP_START_TLS:-false}"
+  fi
+}
+
+# Keycloak's address as the console's browser sees it (same rule as straiker-frontend's "frontend.origin"): the custom domain
+# when there is one, otherwise empty (the charts then default to https://app.<appDomain>:<edge port>).
+identity_console_origin() {
+  local custom_domain
+  custom_domain="$(get_metadata "custom_domain")"
+  if [[ -n "${custom_domain}" && ( "${EDGE_TYPE}" == "none" || "${EDGE_TYPE}" == "alb" || "${EDGE_TYPE}" == "xalb" || "${EDGE_TYPE}" == "tailscale" ) ]]; then
+    printf 'https://%s' "$(custom_domain_hostname straiker)"
+  fi
+}
+
+# The console's origin for the realm (redirect URI, SAML entity ID): the custom-domain origin, or the charts' default.
+identity_effective_origin() {
+  local o
+  o="$(identity_console_origin)"
+  if [[ -z "${o}" ]]; then
+    local app_domain="straiker.internal" values_file v
+    for values_file in "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"; do
+      v="$(sed -n 's/^  appDomain: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${values_file}" | head -1)"
+      [[ -n "${v}" ]] && app_domain="${v}"
+    done
+    o="https://app.${app_domain}:8443"
+  fi
+  printf '%s' "${o}"
+}
+
+# Secrets the realm needs that the operator supplies (SMTP login, LDAP bind password): new values from the environment go to
+# Secrets Manager <cluster>/identity/credentials (merged with what is there); prints the stored JSON.
+identity_credentials_json() {
+  local sid="${CLUSTER_NAME}/identity/credentials" current merged tmp
+  current="$(aws secretsmanager get-secret-value --secret-id "${sid}" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || echo '{}')"
+  merged="$(CUR="${current}" SU="${SMTP_USERNAME:-}" SP="${SMTP_PASSWORD:-}" LP="${LDAP_BIND_PASSWORD:-}" python3 -c '
+import json, os
+c = json.loads(os.environ["CUR"] or "{}")
+for k, e in (("smtp_username", "SU"), ("smtp_password", "SP"), ("ldap_bind_password", "LP")):
+    if os.environ[e]:
+        c[k] = os.environ[e]
+print(json.dumps(c))')"
+  if [[ "${merged}" != "${current}" ]]; then
+    tmp="$(mktemp)"
+    chmod 600 "${tmp}"
+    printf '%s' "${merged}" > "${tmp}"
+    if ! sm_put_secret_file "${sid}" "${tmp}"; then
+      rm -f "${tmp}"
+      echo "ERROR: could not store the SMTP/LDAP credentials in Secrets Manager (${sid})." >&2
+      return 1
+    fi
+    rm -f "${tmp}"
+  fi
+  printf '%s' "${merged}"
+}
+
+# The first admin's temporary password: generated once (it must meet the realm's password policy, so it has every
+# character class), kept in Secrets Manager <cluster>/identity/first-admin, never shown in logs.
+identity_first_admin_password() {
+  local sid="${CLUSTER_NAME}/identity/first-admin" pw tmp
+  pw="$(secret_bundle_value "${sid}" password)"
+  if [[ -z "${pw}" ]]; then
+    pw="$(python3 -c '
+import secrets, string
+a = string.ascii_letters + string.digits
+print("".join(secrets.choice(a) for _ in range(20)) + "#" + secrets.choice(string.ascii_uppercase) + secrets.choice(string.ascii_lowercase) + secrets.choice(string.digits) + "!")')"
+    tmp="$(mktemp)"
+    chmod 600 "${tmp}"
+    PW="${pw}" python3 -c 'import json, os; print(json.dumps({"password": os.environ["PW"]}))' > "${tmp}"
+    sm_put_secret_file "${sid}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    rm -f "${tmp}"
+  fi
+  printf '%s' "${pw}"
+}
+
+# Phase identity (--identity keycloak): Keycloak in the install, its realm, the hand-over sheet for the customer's IT.
+phase_identity() {
+  if ! identity_keycloak; then
+    log "Skipping: the console signs in with Cognito (--identity keycloak not set)."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "--identity is cognito."
+    return
+  fi
+  if [[ "${DATA_LAYER}" != "true" ]]; then
+    mark_phase_blocked "--identity keycloak keeps Keycloak's database on the install's Aurora: run with --data-layer."
+    return
+  fi
+  require_command helm
+  require_command kubectl
+  require_command aws
+  require_command python3
+  ensure_k8s_ready_for_charts || return
+
+  local admin_email
+  admin_email="${ADMIN_EMAIL:-$(get_metadata "admin_email")}"
+  if [[ -z "${admin_email}" ]]; then
+    mark_phase_blocked "Keycloak needs the first admin: pass --admin-email <address> (remembered in install state)."
+    return
+  fi
+  set_metadata "admin_email" "${admin_email}"
+
+  local aurora_host
+  aurora_host="$(get_metadata "aurora_endpoint")"
+  if [[ -z "${aurora_host}" ]]; then
+    mark_phase_blocked "No aurora_endpoint in install state. Run phase 'aws-data' first."
+    return
+  fi
+  if ! kubectl get secret straiker-db-dsn -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PASSWORD_keycloak}' 2>/dev/null | grep -q .; then
+    mark_phase_blocked "Keycloak's database password (straiker-db-dsn PASSWORD_keycloak) is missing: re-run phases aws-data and data-bootstrap (--phase aws-data --rerun-phase, then --phase data-bootstrap --rerun-phase)."
+    return
+  fi
+
+  # Keycloak's own secrets (master-realm admin, the console's client secret), generated by Terraform in aws-data.
+  ensure_synced_secret straiker-identity "${CLUSTER_NAME}/identity/keycloak" straiker-identity "%s" \
+    "ADMIN_PASSWORD CONSOLE_CLIENT_SECRET" || return
+  local console_secret
+  console_secret="$(secret_bundle_value "${CLUSTER_NAME}/identity/keycloak" CONSOLE_CLIENT_SECRET)"
+  if [[ -z "${console_secret}" ]]; then
+    mark_phase_blocked "Secrets Manager ${CLUSTER_NAME}/identity/keycloak has no CONSOLE_CLIENT_SECRET: re-run phase aws-data (--rerun-phase)."
+    return
+  fi
+
+  local creds first_pw origin
+  creds="$(identity_credentials_json)" || { mark_phase_blocked "Could not store the SMTP/LDAP credentials in Secrets Manager."; return; }
+  first_pw="$(identity_first_admin_password)" || { mark_phase_blocked "Could not store the first admin's temporary password in Secrets Manager."; return; }
+  origin="$(identity_effective_origin)"
+
+  # The customer's provider: SAML metadata (stored file, or the URL fetched now) or OIDC discovery, read here and turned
+  # into explicit settings, so Keycloak never needs to fetch them itself.
+  local sso_type sso_name saml_xml="" oidc_disc="" sso_secret=""
+  sso_type="$(get_metadata "sso_type")"
+  sso_name="$(get_metadata "sso_name")"
+  if [[ -n "${sso_name}" ]]; then
+    case "${sso_type}" in
+      SAML)
+        if [[ -n "$(get_metadata "sso_saml_metadata_file")" && -r "$(get_metadata "sso_saml_metadata_file")" ]]; then
+          saml_xml="$(cat "$(get_metadata "sso_saml_metadata_file")")"
+        elif [[ -n "$(get_metadata "sso_saml_metadata_url")" ]]; then
+          saml_xml="$(curl -fsS --max-time 20 --proto '=https' "$(get_metadata "sso_saml_metadata_url")" 2>/dev/null || true)"
+        fi
+        if [[ -z "${saml_xml}" ]]; then
+          mark_phase_blocked "Cannot read the SAML metadata of '${sso_name}': pass --sso-saml-metadata-file <xml> (download it from the provider)."
+          return
+        fi
+        ;;
+      OIDC)
+        oidc_disc="$(curl -fsS --max-time 20 --proto '=https' "$(get_metadata "sso_oidc_issuer")/.well-known/openid-configuration" 2>/dev/null || true)"
+        if [[ -z "${oidc_disc}" ]]; then
+          mark_phase_blocked "Cannot read the OIDC discovery document of '${sso_name}' ($(get_metadata "sso_oidc_issuer")/.well-known/openid-configuration) from this machine."
+          return
+        fi
+        ;;
+    esac
+    if [[ "${sso_type}" != "SAML" ]]; then
+      sso_secret="$(secret_bundle_value "${CLUSTER_NAME}/cognito/sso-credentials" client_secret)"
+      if [[ -z "${sso_secret}" ]]; then
+        mark_phase_blocked "No client secret stored for '${sso_name}': pass it in env SSO_CLIENT_SECRET with the --sso-* flags (phase aws-data stores it)."
+        return
+      fi
+    fi
+  fi
+
+  local mfa
+  mfa="$(get_metadata "identity_mfa")"
+  mfa="${mfa:-optional}"
+  local cfg_dir
+  cfg_dir="$(mktemp -d)"
+  chmod 700 "${cfg_dir}"
+  if ! OUT_DIR="${cfg_dir}" REALM=straiker ORIGIN="${origin}" CONSOLE_CLIENT_ID=straiker-console CONSOLE_CLIENT_SECRET="${console_secret}" \
+      DISPLAY_NAME="${STRAIKER_CUSTOMER_NAME:-$(get_metadata "straiker_customer_name")}" \
+      PASSWORD_POLICY="$(get_metadata "identity_password_policy")" \
+      SMTP_HOST="$(get_metadata "smtp_host")" SMTP_PORT="$(get_metadata "smtp_port")" SMTP_FROM="$(get_metadata "smtp_from")" \
+      SMTP_TLS="$(get_metadata "smtp_tls")" \
+      SMTP_USERNAME="$(printf '%s' "${creds}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("smtp_username",""))')" \
+      SMTP_PASSWORD="$(printf '%s' "${creds}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("smtp_password",""))')" \
+      ADMIN_EMAIL="${admin_email}" ADMIN_TEMP_PASSWORD="${first_pw}" MFA="${mfa}" \
+      SSO_TYPE="${sso_name:+${sso_type}}" SSO_ALIAS="${sso_name}" SSO_DISPLAY_NAME="${sso_name}" \
+      SSO_CLIENT_ID="$(get_metadata "sso_client_id")" SSO_CLIENT_SECRET="${sso_secret}" SSO_EMAIL_CLAIM="$(get_metadata "sso_email_claim")" \
+      SSO_TENANT_ID="$(get_metadata "sso_tenant_id")" SSO_DOMAINS="$(get_metadata "sso_domains")" \
+      SSO_SAML_METADATA="${saml_xml}" SSO_OIDC_DISCOVERY="${oidc_disc}" \
+      LDAP_URL="$(get_metadata "ldap_url")" LDAP_BIND_DN="$(get_metadata "ldap_bind_dn")" LDAP_USERS_DN="$(get_metadata "ldap_users_dn")" \
+      LDAP_VENDOR="$(get_metadata "ldap_vendor")" LDAP_USER_FILTER="$(get_metadata "ldap_user_filter")" \
+      LDAP_START_TLS="$(get_metadata "ldap_start_tls")" \
+      LDAP_BIND_PASSWORD="$(printf '%s' "${creds}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ldap_bind_password",""))')" \
+      python3 "${REPO_ROOT}/scripts/keycloak-realm.py"; then
+    rm -rf "${cfg_dir}"
+    mark_phase_blocked "Could not render Keycloak's realm configuration (see the error above)."
+    return
+  fi
+  if [[ -n "$(get_metadata "ldap_url")" ]] && ! printf '%s' "${creds}" | grep -q '"ldap_bind_password"'; then
+    rm -rf "${cfg_dir}"
+    mark_phase_blocked "LDAP needs the bind password: env LDAP_BIND_PASSWORD (stored in Secrets Manager ${CLUSTER_NAME}/identity/credentials)."
+    return
+  fi
+  # The realm configuration holds secrets: a Secret applied by kubectl (never helm values, which land in release history).
+  kubectl create secret generic straiker-identity-config -n "${INFRA_NAMESPACE}" --from-file="${cfg_dir}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null || { rm -rf "${cfg_dir}"; return 1; }
+  rm -rf "${cfg_dir}"
+
+  local -a cmd=(
+    helm upgrade --install straiker-identity "${CHARTS_ROOT}/straiker-identity"
+    --namespace "${INFRA_NAMESPACE}" --wait --timeout "${HELM_TIMEOUT}"
+    --set-string "db.host=${aurora_host}"
+    --set "db.port=$(get_metadata "aurora_port")"
+    --set-string "config.secretName=straiker-identity-config"
+    --set-string "config.adminEmail=${admin_email}"
+    --set-string "config.mfa=${mfa}"
+    --set "config.smtpEnabled=$([[ -n "$(get_metadata "smtp_host")" ]] && echo true || echo false)"
+  )
+  # Always the same origin the realm (redirect URI, SAML entity ID) and keycloak_issuer were built from, so Keycloak's
+  # KC_HOSTNAME can never drift from what the console checks.
+  cmd+=(--set-string "origin=${origin}")
+  local keycloak_repo
+  keycloak_repo="$(ecr_mirror_repo keycloak/keycloak "${KEYCLOAK_IMAGE_TAG}")"
+  if [[ -n "${keycloak_repo}" ]]; then
+    cmd+=(--set-string "global.dockerRegistry=${keycloak_repo%/keycloak/keycloak}")
+  elif [[ -n "$(get_metadata "ecr_registry")" ]]; then
+    log "WARN  keycloak/keycloak:${KEYCLOAK_IMAGE_TAG} is not in the install's ECR mirror; pulling it from quay.io (needs internet)."
+  fi
+  production_sizing && cmd+=(--set replicas=2)
+  local customer_ca
+  customer_ca="$(customer_ca_file)"
+  [[ -n "${customer_ca}" ]] && cmd+=(--set-file "customCa.pem=${customer_ca}")
+  # No --values files: they are written for straiker-core, and a global.dockerRegistry there would point Keycloak's image at
+  # a registry that does not hold it. Everything this chart needs is set above.
+  log "Installing Keycloak (release straiker-identity) and applying realm 'straiker' (this takes a few minutes on the first run)..."
+  if ! "${cmd[@]}"; then
+    # The realm is applied by a hook Job whose output helm does not show: print it so the cause is on screen.
+    log "Keycloak configuration job output (kubectl -n ${INFRA_NAMESPACE} logs job/keycloak-config):"
+    kubectl -n "${INFRA_NAMESPACE}" logs job/keycloak-config --tail=40 2>/dev/null | sed 's/^/    /' || true
+    mark_phase_blocked "Keycloak did not install or its realm configuration failed (output above). Fix and re-run --phase identity --rerun-phase."
+    return
+  fi
+
+  set_metadata "keycloak_issuer" "${origin}/auth/realms/straiker"
+  write_keycloak_sso_handoff "${origin}"
+  log "Keycloak is up: ${origin}/auth (realm straiker). First admin ${admin_email} signs in at ${origin} with the temporary"
+  log "password from: aws secretsmanager get-secret-value --secret-id ${CLUSTER_NAME}/identity/first-admin --region ${AWS_REGION} --query SecretString --output text"
+  [[ -n "$(get_metadata "smtp_host")" ]] && log "  (they were also emailed a link to set their password)."
+  log "Keycloak's own admin console (break-glass; the edge does not expose it): kubectl -n ${INFRA_NAMESPACE} port-forward svc/keycloak 8080:8080,"
+  log "  then http://localhost:8080/auth/admin  user admin, password: Secrets Manager ${CLUSTER_NAME}/identity/keycloak ADMIN_PASSWORD."
+}
+
+# Hand-over sheet for the customer's IT (no secrets): what to register at their identity provider for Keycloak.
+write_keycloak_sso_handoff() {
+  local origin="$1" name type base f
+  name="$(get_metadata "sso_name")"
+  [[ -n "${name}" ]] || return 0
+  type="$(get_metadata "sso_type")"
+  base="${origin}/auth/realms/straiker"
+  mkdir -p "${HOME}/.straiker"
+  f="${HOME}/.straiker/sso-handoff-${CLUSTER_NAME}.md"
+  {
+    echo "# Straiker sign-in: settings for your identity provider (${name}, ${type})"
+    echo
+    case "${type}" in
+      SAML)
+        echo "Register Straiker as a SAML 2.0 service provider (application):"
+        echo
+        echo "| Setting | Value |"
+        echo "|---|---|"
+        echo "| Entity ID / Audience | \`${base}\` |"
+        echo "| ACS (reply) URL, HTTP-POST | \`${base}/broker/${name}/endpoint\` |"
+        echo "| Service provider metadata | \`${base}/broker/${name}/endpoint/descriptor\` |"
+        echo "| NameID format | emailAddress (or persistent, with an email attribute) |"
+        echo "| Attributes | \`email\` (required), \`givenName\`, \`sn\` (optional) |"
+        echo
+        echo "Send back: your IdP metadata XML (the install reads it from a file; no connection from Straiker to your provider is needed)."
+        ;;
+      *)
+        echo "Register Straiker as a web application (OIDC / OAuth 2.0, authorization code):"
+        echo
+        echo "| Setting | Value |"
+        echo "|---|---|"
+        echo "| Redirect (callback) URI | \`${base}/broker/${name}/endpoint\` |"
+        echo "| Scopes | openid email profile |"
+        echo "| Client authentication | client secret, sent in the request body (client_secret_post) |"
+        echo
+        echo "Send back: client ID and client secret (the secret over a secure channel)."
+        [[ "${type}" == "OIDC" ]] && echo "Keycloak (inside the install) calls your provider's token and JWKS endpoints: allow that egress."
+        ;;
+    esac
+    echo
+    echo "Users sign in at ${origin}. Allowed email domains: $(get_metadata "sso_domains")."
+  } > "${f}"
+  log "SSO hand-over sheet for the customer's IT: ${f}"
+}
+
 saas_auth_on() { [[ "$(get_metadata "saas_auth")" == "true" ]]; }
 # --saas-auth was on at some point: its security groups and secret containers exist and stay (state), even after --no-saas-auth.
 saas_auth_provisioned() { saas_auth_on || [[ -n "$(get_metadata "foundation_nlb_sg")" ]]; }
@@ -6894,7 +7404,11 @@ sso_preflight() {
       if [[ -n "${url}" ]]; then
         if ! curl -fsS --max-time 20 --proto '=https' -o "${tmp}" "${url}" 2>/dev/null; then
           rm -f "${tmp}"
-          mark_phase_blocked "The SAML metadata URL is not reachable from here (${url}). Cognito fetches it from AWS, so it must be public: use --sso-saml-metadata-file for a private provider, or --skip-sso-preflight if only this machine cannot reach it."
+          if identity_keycloak; then
+            mark_phase_blocked "The SAML metadata URL is not reachable from here (${url}). The installer reads it to configure Keycloak: use --sso-saml-metadata-file (download it from the provider) instead."
+          else
+            mark_phase_blocked "The SAML metadata URL is not reachable from here (${url}). Cognito fetches it from AWS, so it must be public: use --sso-saml-metadata-file for a private provider, or --skip-sso-preflight if only this machine cannot reach it."
+          fi
           return 1
         fi
       else
@@ -6938,7 +7452,11 @@ print("%d %s" % (days, last.date()))
     OIDC)
       if ! curl -fsS --max-time 20 --proto '=https' -o "${tmp}" "${issuer%/}/.well-known/openid-configuration" 2>/dev/null; then
         rm -f "${tmp}"
-        mark_phase_blocked "The OIDC discovery document is not reachable (${issuer%/}/.well-known/openid-configuration). Cognito fetches it from AWS, so the issuer must be public; use --skip-sso-preflight if only this machine cannot reach it."
+        if identity_keycloak; then
+          mark_phase_blocked "The OIDC discovery document is not reachable from here (${issuer%/}/.well-known/openid-configuration). The installer reads it to configure Keycloak; Keycloak itself must also reach the provider's token and JWKS URLs."
+        else
+          mark_phase_blocked "The OIDC discovery document is not reachable (${issuer%/}/.well-known/openid-configuration). Cognito fetches it from AWS, so the issuer must be public; use --skip-sso-preflight if only this machine cannot reach it."
+        fi
         return 1
       fi
       if ! out="$(python3 -c '
@@ -6971,20 +7489,39 @@ remember_sso_settings() {
   if [[ -z "${type}" ]]; then
     if [[ -n "${SSO_SAML_METADATA_URL}${SSO_SAML_METADATA_FILE}" ]]; then type=saml; elif [[ -n "${SSO_OIDC_ISSUER}" ]]; then type=oidc; fi
   fi
-  case "${type}" in
-    google) ctype=Google; name=Google ;;
-    facebook) ctype=Facebook; name=Facebook ;;
-    amazon) ctype=LoginWithAmazon; name=LoginWithAmazon ;;
-    apple) ctype=SignInWithApple; name=SignInWithApple ;;
-    saml) ctype=SAML; name="${SSO_NAME}" ;;
-    oidc) ctype=OIDC; name="${SSO_NAME}" ;;
-    *)
-      mark_phase_blocked "--sso-type must be one of google, facebook, amazon, apple, saml, oidc."
-      return 1
-      ;;
-  esac
+  if identity_keycloak; then
+    # Keycloak: the name is the provider's alias in the realm (built-ins keep Keycloak's own ids).
+    case "${type}" in
+      google) ctype=Google; name=google ;;
+      microsoft) ctype=Microsoft; name=microsoft ;;
+      github) ctype=GitHub; name=github ;;
+      facebook) ctype=Facebook; name=facebook ;;
+      saml) ctype=SAML; name="${SSO_NAME}" ;;
+      oidc) ctype=OIDC; name="${SSO_NAME}" ;;
+      *)
+        mark_phase_blocked "--sso-type with --identity keycloak must be one of saml, oidc, google, microsoft, github, facebook (Okta, Entra ID, PingOne, ADFS: saml or oidc)."
+        return 1
+        ;;
+    esac
+  else
+    case "${type}" in
+      google) ctype=Google; name=Google ;;
+      facebook) ctype=Facebook; name=Facebook ;;
+      amazon) ctype=LoginWithAmazon; name=LoginWithAmazon ;;
+      apple) ctype=SignInWithApple; name=SignInWithApple ;;
+      saml) ctype=SAML; name="${SSO_NAME}" ;;
+      oidc) ctype=OIDC; name="${SSO_NAME}" ;;
+      *)
+        mark_phase_blocked "--sso-type must be one of google, facebook, amazon, apple, saml, oidc."
+        return 1
+        ;;
+    esac
+  fi
   if [[ "${ctype}" == "SAML" || "${ctype}" == "OIDC" ]]; then
-    if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9-]{1,30}[A-Za-z0-9]$ ]] || [[ "${name}" =~ ^(COGNITO|Google|Facebook|LoginWithAmazon|SignInWithApple)$ ]]; then
+    # Keycloak's own social aliases are only reserved for --identity keycloak (Cognito accepts them as custom names).
+    local reserved='^(COGNITO|Google|Facebook|LoginWithAmazon|SignInWithApple)$'
+    identity_keycloak && reserved='^(COGNITO|Google|Facebook|LoginWithAmazon|SignInWithApple|google|microsoft|github|facebook)$'
+    if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9-]{1,30}[A-Za-z0-9]$ ]] || [[ "${name}" =~ ${reserved} ]]; then
       mark_phase_blocked "--sso-name is required for saml/oidc: 3-32 letters, digits or hyphens (no underscore), not a built-in provider name."
       return 1
     fi
@@ -7107,6 +7644,7 @@ remember_sso_settings() {
   set_metadata "sso_domains" "${SSO_DOMAINS}"
   set_metadata "sso_apple_team_id" "${SSO_APPLE_TEAM_ID}"
   set_metadata "sso_apple_key_id" "${SSO_APPLE_KEY_ID}"
+  set_metadata "sso_tenant_id" "${SSO_TENANT_ID}"
 }
 
 # JSON for Terraform's cognito_identity_providers from the remembered settings ({} when none). Secrets are read from
@@ -8153,9 +8691,14 @@ load_s2s_gateway_client() {
   if saas_auth_on; then
     S2S_CLIENT_ID="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
     S2S_CLIENT_SECRET="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
+  elif identity_keycloak; then
+    # The gateway signs its own client-credentials tokens (oauth.mode inmemory; any requested scope): its first client
+    # (Secret api-gateway-oauth, created by install_api_gateway) serves the suite, so no Cognito is needed.
+    S2S_CLIENT_ID="$(kubectl get secret api-gateway-oauth -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.client-id}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    S2S_CLIENT_SECRET="$(kubectl get secret api-gateway-oauth -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.client-secret}' 2>/dev/null | base64 -d 2>/dev/null || true)"
   fi
   if [[ -z "${S2S_CLIENT_ID}" || -z "${S2S_CLIENT_SECRET}" ]]; then
-    log "WARNING: no gateway client for the pathfinder suite (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to the gateway will be refused."
+    log "WARNING: no gateway client for the pathfinder suite (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api, or --identity keycloak with the api-gateway installed); its calls to the gateway will be refused."
   fi
 }
 
@@ -9044,8 +9587,8 @@ phase_straiker_core() {
     mark_phase_blocked "The console needs the AWS data layer (DynamoDB tables, Cognito): run with --data-layer (scripts/install-data-layer.sh)."
     return
   fi
-  if ! saas_auth_on; then
-    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>)."
+  if ! saas_auth_on && ! identity_keycloak; then
+    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>), or sign in with Keycloak (--identity keycloak)."
     return
   fi
 
@@ -9177,7 +9720,47 @@ phase_straiker_core() {
     sync_console_artifacts
     local cg_secret cg_email
     cg_secret="$(get_metadata "cognito_secret_name")"
-    if [[ -n "${cg_secret}" ]]; then
+    if identity_keycloak; then
+      # Keycloak (phase identity) is the console's OIDC provider. The browser goes to <origin>/auth (through the edge); the
+      # console calls the token and JWKS endpoints in-cluster. Only email and expiry come from the token: the role and the
+      # organization are the console's own records (first admin seeded below; SSO and LDAP users are created on first
+      # sign-in as viewers, limited to the allowed domains). Keycloak shows its own sign-in page: email and password, the
+      # customer's provider as a button, "Forgot password?" with SMTP.
+      local kc_issuer kc_internal
+      kc_issuer="$(get_metadata "keycloak_issuer")"
+      if [[ -z "${kc_issuer}" ]]; then
+        mark_phase_blocked "Keycloak is not set up yet: run phase identity first (--phase identity)."
+        return
+      fi
+      cg_email="${ADMIN_EMAIL:-$(get_metadata "admin_email")}"
+      kc_internal="http://keycloak.${INFRA_NAMESPACE}.svc.cluster.local:8080/auth/realms/straiker/protocol/openid-connect"
+      seed_console_dynamodb "$(get_metadata "saas_dynamodb_table_name")" "${cg_email}" \
+        "${STRAIKER_CUSTOMER_NAME:-$(get_metadata "straiker_customer_name")}" || return
+      local kc_domains="${cg_email#*@}"
+      [[ -n "$(get_metadata "sso_domains")" ]] && kc_domains="$(get_metadata "sso_domains"),${kc_domains}"
+      cmd+=(
+        --set "straiker-frontend.dex.enabled=false"
+        --set "straiker-frontend.frontend.serviceAccount.create=true"
+        --set-string "straiker-frontend.frontend.oidc.issuer=${kc_issuer}"
+        --set-string "straiker-frontend.frontend.oidc.clientId=straiker-console"
+        --set-string "straiker-frontend.frontend.oidc.clientSecretSecret.name=straiker-identity"
+        --set-string "straiker-frontend.frontend.oidc.clientSecretSecret.key=CONSOLE_CLIENT_SECRET"
+        --set-string "straiker-frontend.frontend.oidc.authorizationEndpoint=${kc_issuer}/protocol/openid-connect/auth"
+        --set-string "straiker-frontend.frontend.oidc.tokenEndpoint=${kc_internal}/token"
+        --set-string "straiker-frontend.frontend.oidc.jwksUri=${kc_internal}/certs"
+        --set-string "straiker-frontend.frontend.oidc.displayName=Sign in"
+        --set "straiker-frontend.frontend.oidc.autoProvision=true"
+        --set-string "straiker-frontend.frontend.oidc.defaultRole=viewer"
+        --set-string "straiker-frontend.frontend.oidc.allowedDomains=${kc_domains//,/\\,}"
+        --set-string "straiker-frontend.frontend.bootstrap.adminEmail=${cg_email}"
+        # Hides the bundled Dex's "local admin" button and the console's own Cognito email form: Keycloak's page has both.
+        --set-string "straiker-frontend.frontend.bootstrap.disablePasswordLogin=true"
+      )
+      # Console invitations: no SES identity = the console sends nothing itself (Keycloak's SMTP does the password links).
+      local ses_from
+      ses_from="$(get_metadata "ses_sender")"
+      [[ -n "${ses_from}" ]] && cmd+=(--set-string "straiker-frontend.frontend.email.sourceEmail=Straiker <${ses_from}>")
+    elif [[ -n "${cg_secret}" ]]; then
       cg_email="${ADMIN_EMAIL:-$(get_metadata "admin_email")}"
       if [[ -z "${cg_email}" ]]; then
         mark_phase_blocked "Cognito is the login: pass --admin-email <address> (the first admin; remembered in install state)."
@@ -11557,6 +12140,10 @@ phase_straiker_edge() {
 
   if [[ "${EDGE_TYPE}" == "none" ]]; then
     log "Edge type is 'none' — skipping straiker-edge entirely. Point your own ingress/LoadBalancer at straiker-frontend-service and straiker-ascend-control-plane directly."
+    if identity_keycloak; then
+      log "NOTE  --identity keycloak: your ingress must also route <console host>/auth and /auth/* to Service keycloak:8080 (namespace ${INFRA_NAMESPACE}),"
+      log "      and answer 404 for /auth/admin and /auth/realms/master (Keycloak's own admin console stays off the network)."
+    fi
     return
   fi
 
@@ -11646,6 +12233,14 @@ phase_straiker_edge() {
     --timeout "${HELM_TIMEOUT}"
     --set "edgeType=${EDGE_TYPE}"
   )
+  # --identity keycloak: <console>/auth goes to Keycloak (phase identity).
+  if identity_keycloak; then
+    cmd+=(--set "identity.enabled=true")
+    if [[ -n "${CHART_VERSION}" ]]; then
+      log "WARN  --identity keycloak with --chart-version ${CHART_VERSION}: straiker-edge comes from the published charts, and only"
+      log "      straiker-edge 0.9.0 and later route /auth to Keycloak. With an older one, console sign-in fails (404 on /auth)."
+    fi
+  fi
   ha_enabled && cmd+=(--set "replicas=2")
   if [[ "${EDGE_TYPE}" == "tailscale" ]]; then
     cmd+=(--set "tailscale.domain=$(get_metadata "custom_domain")")
@@ -13529,6 +14124,7 @@ run_phase() {
     ingest) phase_ingest ;;
     verify-data-layer) phase_verify_data_layer ;;
     ai-provider-secrets) phase_ai_provider_secrets ;;
+    identity) phase_identity ;;
     straiker-core) phase_straiker_core ;;
     straiker-inference) phase_straiker_inference ;;
     straiker-argus-v3) phase_straiker_argus_v3 ;;
@@ -13664,6 +14260,7 @@ main() {
   remember_inference_settings || exit 1 # after capture_install_config: it needs the selected products
   remember_connect_oauth_settings # optional connect Slack/Teams OAuth: nothing happens without its flags
   remember_saas_auth
+  remember_identity || exit 1 # --identity cognito|keycloak and the Keycloak settings: validated before anything is built
   # The gateway's domain/certificate choice is validated now, not 25 minutes into the install (same function, run without touching state).
   if [[ "${DATA_LAYER}" == "true" ]]; then
     ( mark_phase_blocked() { echo "ERROR: $1" >&2; return 1; }; set_metadata() { :; }; remember_gateway_settings ) || exit 1

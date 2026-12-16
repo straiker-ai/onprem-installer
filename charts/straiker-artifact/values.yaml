@@ -206,6 +206,10 @@ imageMirror:
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/confluentinc/cp-kafka-msk-iam
       tag: "7.7.1-2.3.7"
       destRepository: confluentinc/cp-kafka-msk-iam
+    # --identity keycloak (charts/straiker-identity): the server and its realm-config Job.
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/keycloak/keycloak
+      tag: "26.8.3"
+      destRepository: keycloak/keycloak
   image:
     repository: gcr.io/go-containerregistry/crane
     tag: debug
