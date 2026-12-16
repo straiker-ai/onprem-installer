@@ -92,5 +92,19 @@ else
   echo "  skip  helm not installed"
 fi
 
+echo "== 6. tofu init reuses a seeded module cache with no network, and -upgrade does not"
+if command -v tofu >/dev/null 2>&1; then
+  M="${T}/mod"; mkdir -p "${M}/.terraform/modules/m" "${M}/.terraform/modules/m.sub"
+  printf 'module "m" {\n  source  = "terraform-aws-modules/vpc/aws"\n  version = "~> 5.0"\n}\n' > "${M}/main.tf"
+  printf 'module "sub" {\n  source  = "terraform-aws-modules/kms/aws"\n  version = "~> 2.0"\n}\n' > "${M}/.terraform/modules/m/main.tf"
+  echo 'output "y" { value = 2 }' > "${M}/.terraform/modules/m.sub/main.tf"
+  echo '{"Modules":[{"Key":"","Source":"","Dir":"."},{"Key":"m","Source":"registry.opentofu.org/terraform-aws-modules/vpc/aws","Version":"5.1.0","Dir":".terraform/modules/m"},{"Key":"m.sub","Source":"registry.opentofu.org/terraform-aws-modules/kms/aws","Version":"2.1.0","Dir":".terraform/modules/m.sub"}]}' > "${M}/.terraform/modules/modules.json"
+  dead=(env HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 CHECKPOINT_DISABLE=1)
+  if "${dead[@]}" tofu -chdir="${M}" init -backend=false -input=false >/dev/null 2>&1; then pass "init succeeds from the seeded cache (nested module included)"; else fail "init from the seeded cache failed"; fi
+  if "${dead[@]}" tofu -chdir="${M}" init -backend=false -input=false -upgrade >/dev/null 2>&1; then fail "-upgrade should have needed the registry"; else pass "-upgrade needs the registry (so the installer drops it)"; fi
+else
+  echo "  skip  tofu not installed"
+fi
+
 echo
 [[ "${fails}" == 0 ]] && echo "RESULT: all passed" || { echo "RESULT: ${fails} failed"; exit 1; }
