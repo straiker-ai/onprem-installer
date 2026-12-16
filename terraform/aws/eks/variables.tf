@@ -232,3 +232,40 @@ variable "system_node_volume_size_gb" {
   type        = number
   default     = 50
 }
+
+variable "private_vpc" {
+  description = <<-EOT
+    Air-gapped installs: create the VPC with private subnets only -- no public subnets, no internet gateway, no NAT gateway.
+    Nodes then reach AWS only through VPC endpoints (create_vpc_endpoints, or ones the customer provides) and pull every image
+    from this account's ECR. Only for a VPC this module creates (vpc_id unset); with vpc_id the customer's VPC is used as it is.
+    Fixed once the VPC exists: changing it replaces the whole network.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "create_vpc_endpoints" {
+  description = <<-EOT
+    Create the interface and gateway endpoints for the AWS services an install uses (endpoints.tf), with private DNS on, in the
+    VPC. true for a private_vpc. In a bring-your-own VPC (vpc_id) it is false when the customer's VPC already has them (the
+    installer checks) and true to have this module add the missing ones.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "isolated_vpc" {
+  description = <<-EOT
+    Air-gapped installs: Karpenter cannot reach the IAM API (IAM has no VPC endpoint), so this module creates the nodes' EC2
+    instance profile (KarpenterNodeProfile-<cluster>) and the EC2NodeClasses name it (eks.nodeInstanceProfile) instead of the role.
+    Karpenter is installed with settings.isolatedVPC=true (no Pricing API calls).
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "vpc_endpoint_extra_services" {
+  description = "Additional interface endpoint services to create beside the standard set, as the short service name after com.amazonaws.<region>. (for example \"ssmmessages\")."
+  type        = list(string)
+  default     = []
+}

@@ -11,6 +11,8 @@
 #   images/<repo>/<tag>  every container image, as an OCI layout (all platforms); one layer of the images:<ver> artifact each
 #   models/<name>  every vLLM model's files
 #   charts/        the Helm charts, as .tgz files (all in the one charts:<ver> artifact)
+#   tofu/          the offline OpenTofu bundle (tofu binary, provider mirror, module caches): what an air-gapped install
+#                  (install-straiker.sh --airgapped) runs from, instead of the OpenTofu registry and GitHub
 # Then: scripts/install-data-layer.sh ... --release-dir <dir> loads the images into your ECR and the models into your
 # S3 bucket during the install, instead of copying them from Straiker. See the install guide Straiker sends you.
 #
@@ -164,6 +166,20 @@ pull_installer() {
   touch "$(done_mark "${DIR}/installer" "${digest}")"
 }
 
+pull_tofu() { # the offline OpenTofu bundle (tofu:<ver>), when the release has one: tofu/ in the release folder
+  local ref digest out="${DIR}/tofu"
+  ref="$(jq -r '.tofuArtifact.dest // empty' "${DIR}/release.json")"; digest="$(jq -r '.tofuArtifact.digest // empty' "${DIR}/release.json")"
+  [[ -n "${ref}" ]] || { echo "  note  this release has no OpenTofu bundle: it cannot be installed with --airgapped"; return; }
+  if [[ -f "$(done_mark "${out}" "${digest}")" ]]; then echo "  ok    tofu bundle"; return; fi
+  echo "  pull  tofu bundle (OpenTofu, providers, modules)"
+  local tmp; tmp="$(mktemp -d)"
+  oras pull "${ref%:*}@${digest}" -o "${tmp}" >/dev/null
+  rm -rf "${out}"; mkdir -p "${out}"
+  tar -xzf "${tmp}"/tofu-offline-*.tar.gz -C "${out}"
+  rm -rf "${tmp}"
+  touch "$(done_mark "${out}" "${digest}")"
+}
+
 cmd_pull() {
   [[ -n "${VERSION}" ]] || die "--version is required (Straiker gives you the version, e.g. onprem-2026.12.0)."
   for t in oras helm jq; do command -v "${t}" >/dev/null 2>&1 || die "'${t}' is not installed. Run: $0 tools"; done
@@ -185,6 +201,8 @@ cmd_pull() {
 
   log "Downloading the installer"
   pull_installer
+  log "Downloading the offline OpenTofu bundle"
+  pull_tofu
   log "Downloading $(jq '.images | length' "${DIR}/release.json") container images"
   local layer
   while IFS=$'\t' read -r repo tag ref digest layer; do pull_one_image "${repo}" "${tag}" "${ref}" "${digest}" "${layer}"
@@ -220,6 +238,10 @@ cmd_verify() {
     [[ -s "${DIR}/charts/${f}" ]] || { echo "  BAD   chart ${f} (missing)"; bad=$((bad + 1)); }
   done < <(jq -r '(.charts + .thirdPartyCharts)[] | .file' "${DIR}/release.json")
   [[ -x "${DIR}/installer/scripts/install-data-layer.sh" ]] || { echo "  BAD   installer (not extracted)"; bad=$((bad + 1)); }
+  if [[ -n "$(jq -r '.tofuArtifact.dest // empty' "${DIR}/release.json")" ]]; then
+    [[ -s "${DIR}/tofu/manifest.json" && -n "$(ls -A "${DIR}/tofu/providers" 2>/dev/null)" ]] \
+      || { echo "  BAD   tofu bundle (missing or incomplete)"; bad=$((bad + 1)); }
+  fi
   [[ "${bad}" -eq 0 ]] || die "${bad} item(s) failed the check. Re-run the same pull command: it downloads only what is missing."
   log "Everything matches release.json."
 }

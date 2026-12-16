@@ -335,6 +335,14 @@ tofu_init() {
   local dir=$1 out rc=0
   shift
   reset_stale_backend_cache "${dir}"
+  if airgap_on; then
+    # Offline: no -upgrade (it re-resolves every module and provider from the registry), and the module cache and lock come from the
+    # release.
+    local a init_args=()
+    for a in "$@"; do [[ "${a}" == -upgrade ]] || init_args+=("${a}"); done
+    set -- ${init_args[@]+"${init_args[@]}"}
+    airgap_seed_tofu_dir "${dir}"
+  fi
   out="$(tofu -chdir="${dir}" init "$@" 2>&1)" || rc=$?
   printf '%s\n' "${out}"
   if [[ ${rc} -ne 0 && "${out}" == *"existing cached package"* ]]; then
@@ -347,6 +355,9 @@ tofu_init() {
     else
       echo "[*] The OpenTofu provider cache ${TF_PLUGIN_CACHE_DIR} is inconsistent: empty it and re-run." >&2
     fi
+  fi
+  if [[ ${rc} -ne 0 ]] && airgap_on; then
+    echo "[*] OpenTofu init failed in air-gapped mode. If it names a provider or module it could not find or download, the release's tofu bundle (${RELEASE_DIR}/tofu) does not match this installer's terraform/ folder: use the installer inside the release (${RELEASE_DIR}/installer) and re-pull the release." >&2
   fi
   return ${rc}
 }
@@ -719,6 +730,12 @@ PUBLIC_SUBNET_IDS=""
 # --vpc-id (your own VPC keeps its range); fixed once the cluster exists.
 VPC_CIDR=""
 INSTALL_TOFU=false
+# --airgapped (ENG-563): install with NO internet egress, from the release in --release-dir alone. Remembered, fixed for the life of
+# the install. See the "Air-gapped mode" section (airgap_*) for everything it changes.
+AIRGAPPED="${AIRGAPPED:-false}"
+# --vpc-endpoints create|existing: who provides the AWS service endpoints of a private-only VPC. Air-gapped installs default to
+# create (a new VPC) or existing (--vpc-id: the customer's VPC already has them; the installer checks).
+VPC_ENDPOINTS="${VPC_ENDPOINTS:-}"
 AUTO_YES=false
 PLAN_ONLY=false
 STATUS_ONLY=false
@@ -1062,7 +1079,18 @@ Options:
   --release-dir <dir>              A release downloaded from Distr (scripts/straiker-release.sh pull). The artifacts-sync phase pushes
                                    its images to this install's ECR and its models to the models bucket from this machine, instead of
                                    the in-cluster copy from Straiker's registry. Needs oras and aws on this machine.
-  --charts-from-ecr                Package the charts in charts/, push them to the install's ECR ("<prefix>/charts/<name>", OCI) and
+  --airgapped                      Install with NO internet egress, from --release-dir alone (one command, nothing else to download):
+                                   OpenTofu runs from the release's provider mirror and module cache; every chart and image comes
+                                   from the release/your ECR; the VPC is private-only (no NAT/IGW) with VPC endpoints for the AWS
+                                   services; the EKS API endpoint is private; sign-in is Keycloak (--identity keycloak, implied);
+                                   AI is Bedrock; the Straiker customer key is not needed. The machine running this installer must
+                                   reach the VPC (same VPC, peering, VPN or Direct Connect) and the AWS APIs (PrivateLink or proxy).
+                                   Needs --release-dir; AWS only; not with --edge-type tailscale or --ai-provider-mode trial-key/own-keys.
+                                   Remembered; fixed once the install starts.
+  --vpc-endpoints create|existing  With --airgapped: create = this installer creates the AWS service endpoints (default with a new VPC);
+                                   existing = your VPC already has them (default with --vpc-id): the installer checks, and stops with
+                                   the missing list.
+  --charts-from-ecr               Package the charts in charts/, push them to the install's ECR ("<prefix>/charts/<name>", OCI) and
                                    deploy every release from there (the reference layout; Argo-compatible). Needs the aws-artifacts phase
                                    (it creates the repos). Remembered; if a chart cannot be packaged or pulled, that chart is
                                    used straight from charts/ with a warning.
@@ -1278,6 +1306,21 @@ install_tofu() {
     return
   fi
 
+  # The release carries OpenTofu (tofu/bin/<os>_<arch>/tofu): no download, which an air-gapped install needs.
+  local bundled_tofu
+  if bundled_tofu="$(airgap_bundled_tofu)"; then
+    log "Installing OpenTofu from the release (${bundled_tofu}) to '${TOFU_BIN}'."
+    mkdir -p "${TOFU_INSTALL_DIR}"
+    cp -f "${bundled_tofu}" "${TOFU_BIN}"
+    chmod +x "${TOFU_BIN}"
+    export PATH="${TOFU_INSTALL_DIR}:${PATH}"
+    return
+  fi
+  if airgap_on; then
+    echo "ERROR: OpenTofu is not installed and the release has no tofu binary for $(airgap_os_arch) (${RELEASE_DIR}/tofu/bin). Install tofu ${TOFU_VERSION} or newer on this machine." >&2
+    exit 1
+  fi
+
   require_command curl
   require_command unzip
   require_command python3
@@ -1298,6 +1341,193 @@ install_tofu() {
   export PATH="${TOFU_INSTALL_DIR}:${PATH}"
   log "OpenTofu installed: $(tofu version -json \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["terraform_version"])')"
+}
+
+# ---- Air-gapped mode: --airgapped (ENG-563) -----------------------------------------------------------------------------------
+# One command, no internet egress: the release in --release-dir is the only source of charts, images, models, OpenTofu (binary,
+# providers, modules) and installer code. The AWS side is private: a private-only VPC with VPC endpoints (terraform/aws/eks
+# endpoints.tf), a private EKS API endpoint, Karpenter with an instance profile made by Terraform (IAM has no endpoint), Route 53
+# private zone + the customer's own certificate (--dns-mode private), Keycloak for sign-in (no Cognito hosted pages) and Bedrock
+# for AI. What this machine still needs is routed access to the VPC (the private EKS API) and to the AWS APIs (PrivateLink or a
+# proxy to the AWS endpoints); doc/airgap-install.md lists them.
+airgap_on() { [[ "${AIRGAPPED}" == true ]]; }
+
+# AWS services (short names after com.amazonaws.<region>.) the cluster reaches over VPC endpoints. Keep in step with
+# terraform/aws/eks/endpoints.tf (scripts/tests/test_airgap_endpoints.sh checks), plus bedrock-runtime from terraform/aws/edge.
+AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams bedrock-runtime"
+AIRGAP_GATEWAY_ENDPOINTS="s3 dynamodb"
+
+# Applies what --airgapped implies, once the flags are parsed (and again for a remembered install). Idempotent. A flag that
+# contradicts air-gapped mode is an error rather than silently overridden. Errors go to stderr; returns 1.
+airgap_apply_defaults() {
+  airgap_on || return 0
+  local bad=""
+  [[ "${CLOUD_PROVIDER:-aws}" == "aws" ]] || bad="${bad}  - --airgapped is for AWS (EKS) installs.\n"
+  [[ -n "${RELEASE_DIR}" ]] || bad="${bad}  - --airgapped needs --release-dir (a release pulled with scripts/straiker-release.sh pull): it is the only source of charts, images and OpenTofu.\n"
+  case "$(printf '%s' "${IDENTITY}" | tr '[:upper:]' '[:lower:]')" in
+    "") IDENTITY=keycloak ;;
+    keycloak) ;;
+    *) bad="${bad}  - --identity ${IDENTITY}: Cognito's hosted sign-in pages and federation need the internet. Use --identity keycloak (the default here).\n" ;;
+  esac
+  case "${DNS_MODE}" in
+    "") DNS_MODE=private ;;
+    private) ;;
+    *) bad="${bad}  - --dns-mode ${DNS_MODE}: public DNS and public certificates need the internet. Use --dns-mode private (the default here) with --custom-domain and your own --alb-certificate-arn.\n" ;;
+  esac
+  [[ "${EDGE_TYPE}" != "tailscale" ]] || bad="${bad}  - --edge-type tailscale needs Tailscale's control plane. Use the default internal ALB (--dns-mode private).\n"
+  case "${AI_PROVIDER_MODE}" in
+    "") AI_PROVIDER_MODE=bedrock ;;
+    bedrock) ;;
+    *) bad="${bad}  - --ai-provider-mode ${AI_PROVIDER_MODE}: it calls Straiker's broker or an AI vendor over the internet. Use bedrock (the default here, over a VPC endpoint).\n" ;;
+  esac
+  if [[ -n "${VPC_ID}" ]]; then
+    [[ -n "${VPC_ENDPOINTS}" ]] || VPC_ENDPOINTS=existing
+  else
+    [[ -z "${VPC_ENDPOINTS}" || "${VPC_ENDPOINTS}" == create ]] || bad="${bad}  - --vpc-endpoints existing needs --vpc-id: a VPC this installer creates has no endpoints yet.\n"
+    VPC_ENDPOINTS=create
+  fi
+  if [[ -n "${bad}" ]]; then
+    printf 'ERROR: --airgapped is not possible with these settings:\n%b' "${bad}" >&2
+    return 1
+  fi
+  INSTALL_TOFU=true                # tofu comes from the release when it is not installed
+  BEDROCK_VPC_ENDPOINT=true        # terraform/aws/edge creates the bedrock-runtime endpoint (skipped when the VPC has one)
+  # Private EKS API endpoint. Reachable from routed private networks only (peering, Transit Gateway, VPN, Direct Connect or an
+  # operator host in the VPC); --api-allowed-cidrs narrows it. Nothing on the internet can reach it either way.
+  CLUSTER_PUBLIC_ACCESS=false
+  CLUSTER_ENDPOINT_EXPLICIT=true
+  [[ -n "${CLUSTER_API_ALLOWED_CIDRS}" ]] || CLUSTER_API_ALLOWED_CIDRS="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+  return 0
+}
+
+# The state-file side of --airgapped, after ensure_state_file: a re-run without the flag stays air-gapped; the mode is recorded
+# and the release is checked for what an offline install needs.
+remember_airgap() {
+  local stored
+  stored="$(get_metadata "airgapped")"
+  if [[ "${stored}" == true && "${AIRGAPPED}" != true ]]; then
+    AIRGAPPED=true
+    log "This install is air-gapped (remembered); applying --airgapped."
+  fi
+  airgap_on || return 0
+  airgap_apply_defaults || return 1
+  if [[ "${stored}" != true ]]; then
+    # An install that already has its network cannot be switched: the VPC would have to be replaced.
+    if [[ "$(get_phase_status eks-cluster 2>/dev/null || echo not_started)" == "done" && -z "${VPC_ID}" ]]; then
+      echo "ERROR: --airgapped cannot be added to an install whose cluster and VPC already exist (the VPC would have to be rebuilt with no NAT or internet gateway). Install into a new cluster, or bring a private VPC with --vpc-id." >&2
+      return 1
+    fi
+    set_metadata "airgapped" "true"
+  fi
+  [[ -s "${RELEASE_DIR}/release.json" ]] || { echo "ERROR: --release-dir '${RELEASE_DIR}' has no release.json. Run scripts/straiker-release.sh pull first." >&2; return 1; }
+  if [[ ! -s "${RELEASE_DIR}/tofu/manifest.json" ]]; then
+    echo "ERROR: the release in ${RELEASE_DIR} has no OpenTofu bundle (tofu/manifest.json), which an air-gapped install needs for its providers and modules. Pull a release that has one (scripts/straiker-release.sh pull --version <ver>), or ask Straiker for it." >&2
+    return 1
+  fi
+  airgap_require_tools || return 1
+  airgap_tofu_setup || return 1
+}
+
+# Every command-line tool the install uses must be on this machine already: nothing can be downloaded. tofu is exempt (the release
+# carries it).
+airgap_require_tools() {
+  local missing="" c
+  for c in aws kubectl helm oras python3 curl; do
+    command -v "${c}" >/dev/null 2>&1 || missing="${missing} ${c}"
+  done
+  if [[ -n "${missing}" ]]; then
+    echo "ERROR: --airgapped needs these tools already installed on this machine (nothing is downloaded):${missing}." >&2
+    echo "       scripts/straiker-release.sh tools installs them on a machine that has internet; carry them across, or use a prepared image." >&2
+    return 1
+  fi
+}
+
+# Bundle layout (written by scripts/release/publish-to-distr.sh, pulled into ${RELEASE_DIR}/tofu by straiker-release.sh pull):
+#   manifest.json                     what is inside (tofu version, providers, units)
+#   bin/<os>_<arch>/tofu              the OpenTofu binary
+#   providers/                        a filesystem mirror (tofu providers mirror)
+#   modules/<unit>/                   each unit's .terraform/modules (modules.json + the module sources), <unit> = aws-eks, aws-data...
+#   locks/<unit>.terraform.lock.hcl   provider hashes per unit
+airgap_tofu_dir() { printf '%s/tofu' "${RELEASE_DIR}"; }
+
+airgap_os_arch() {
+  local os arch
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  arch="$(uname -m)"
+  case "${arch}" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+  printf '%s_%s' "${os}" "${arch}"
+}
+
+# Points OpenTofu at the release: providers only from the mirror (never the registry), and no update checks.
+airgap_tofu_setup() {
+  local bundle rc
+  bundle="$(airgap_tofu_dir)"
+  mkdir -p "${TF_BASE_ROOT}"
+  rc="${TF_BASE_ROOT}/airgap.tofurc"
+  cat > "${rc}" <<RC
+provider_installation {
+  filesystem_mirror {
+    path = "${bundle}/providers"
+  }
+  direct {
+    exclude = ["*/*"]
+  }
+}
+RC
+  export TF_CLI_CONFIG_FILE="${rc}"
+  export CHECKPOINT_DISABLE=1
+  export TF_IN_AUTOMATION=1
+  log "OpenTofu runs offline: providers from ${bundle}/providers, modules from ${bundle}/modules."
+}
+
+# The tofu binary shipped in the release for this machine, if any (echoes its path).
+airgap_bundled_tofu() {
+  [[ -n "${RELEASE_DIR}" ]] || return 1
+  local f
+  f="$(airgap_tofu_dir)/bin/$(airgap_os_arch)/tofu"
+  [[ -x "${f}" ]] || return 1
+  printf '%s' "${f}"
+}
+
+# Before an offline `tofu init` of <dir>: seed its module cache and provider lock from the bundle (init then finds every module it
+# needs already installed and does not reach the registry or GitHub).
+airgap_seed_tofu_dir() {
+  local dir=$1 unit bundle
+  bundle="$(airgap_tofu_dir)"
+  unit="${dir#"${TF_WORK_ROOT}"/}"
+  unit="${unit//\//-}"
+  if [[ ! -f "${dir}/.terraform/modules/modules.json" && -f "${bundle}/modules/${unit}/modules.json" ]]; then
+    mkdir -p "${dir}/.terraform"
+    rm -rf "${dir}/.terraform/modules"
+    cp -R "${bundle}/modules/${unit}" "${dir}/.terraform/modules"
+  fi
+  if [[ ! -f "${dir}/.terraform.lock.hcl" && -f "${bundle}/locks/${unit}.terraform.lock.hcl" ]]; then
+    cp "${bundle}/locks/${unit}.terraform.lock.hcl" "${dir}/.terraform.lock.hcl"
+  fi
+}
+
+# --vpc-id with --airgapped: the VPC must already have an endpoint (private DNS on) for every service in AIRGAP_*_ENDPOINTS, or
+# --vpc-endpoints create has this installer add them. Lists what is missing. bedrock-runtime is left to terraform/aws/edge.
+airgap_check_vpc_endpoints() {
+  local vpc=$1 have missing="" svc
+  have="$(aws ec2 describe-vpc-endpoints --region "${AWS_REGION}" \
+    --filters "Name=vpc-id,Values=${vpc}" "Name=vpc-endpoint-state,Values=available,pending" \
+    --query 'VpcEndpoints[].[ServiceName,VpcEndpointType,PrivateDnsEnabled]' --output text 2>/dev/null)" || {
+    echo "could not list the VPC's endpoints (needs ec2:DescribeVpcEndpoints)"
+    return 1
+  }
+  for svc in ${AIRGAP_INTERFACE_ENDPOINTS}; do
+    [[ "${svc}" == bedrock-runtime ]] && continue
+    awk -v s="com.amazonaws.${AWS_REGION}.${svc}" '$1 == s && $2 == "Interface" && tolower($3) == "true" {f=1} END {exit f ? 0 : 1}' <<<"${have}" || missing="${missing} ${svc}"
+  done
+  for svc in ${AIRGAP_GATEWAY_ENDPOINTS}; do
+    awk -v s="com.amazonaws.${AWS_REGION}.${svc}" '$1 == s && $2 == "Gateway" {f=1} END {exit f ? 0 : 1}' <<<"${have}" || missing="${missing} ${svc}"
+  done
+  if [[ -n "${missing}" ]]; then
+    echo "the VPC ${vpc} has no endpoint (interface endpoints need private DNS enabled) for:${missing}"
+    return 1
+  fi
+  return 0
 }
 
 # The broker identifies customers by a fixed <name>@straiker.ai header.
@@ -2175,6 +2405,18 @@ parse_args() {
         RELEASE_DIR=${2:-}
         shift 2
         ;;
+      --airgapped)
+        AIRGAPPED=true
+        shift
+        ;;
+      --vpc-endpoints)
+        VPC_ENDPOINTS=${2:-}
+        if [[ "${VPC_ENDPOINTS}" != "create" && "${VPC_ENDPOINTS}" != "existing" ]]; then
+          echo "ERROR: --vpc-endpoints must be 'create' or 'existing', got '${VPC_ENDPOINTS}'." >&2
+          exit 2
+        fi
+        shift 2
+        ;;
       --otel)
         ENABLE_OTEL=true
         shift
@@ -2601,6 +2843,9 @@ parse_args() {
         ;;
     esac
   done
+
+  # --airgapped: apply what it implies (identity, DNS mode, AI provider, private API endpoint ...) before the checks below see them.
+  airgap_apply_defaults || exit 1
 
   # Bring-your-own-VPC: --vpc-id and --private-subnet-ids must be given together or not at all — a partial set almost
   # certainly means a typo'd/forgotten flag, not a deliberate half-BYO configuration. --public-subnet-ids is optional: leave
@@ -3062,6 +3307,22 @@ emit_eks_endpoint_tfvars() {
   [[ -n "${public_cidrs}" ]] && echo "cluster_endpoint_public_access_cidrs = ${public_cidrs}"
   [[ -n "${allowed_cidrs}" ]] && echo "cluster_endpoint_private_access_cidrs = ${allowed_cidrs}"
 
+  if airgap_on; then
+    # private_vpc (no IGW/NAT/public subnets) only for a VPC this installer creates, decided once: flipping it later would replace
+    # the network.
+    local private_vpc create_endpoints=false
+    private_vpc="$(get_metadata "private_vpc")"
+    if [[ -z "${private_vpc}" ]]; then
+      private_vpc=false
+      [[ -z "${VPC_ID}" ]] && private_vpc=true
+      set_metadata "private_vpc" "${private_vpc}"
+    fi
+    [[ "${private_vpc}" == true || "${VPC_ENDPOINTS}" == create ]] && create_endpoints=true
+    echo "private_vpc          = ${private_vpc}"
+    echo "create_vpc_endpoints = ${create_endpoints}"
+    echo "isolated_vpc         = true"
+  fi
+
   # Only emitted when explicitly asked for -- leaving it unset keeps
   # terraform's null default, i.e. NAT count stays coupled to
   # provision_strategy exactly as before.
@@ -3503,18 +3764,35 @@ phase_eks_cluster() {
     # degrade roughly an hour later when the VPC CNI can no longer reach STS to
     # refresh its IRSA credentials, pods get evicted as the nodes go NotReady,
     # and nothing in the install output ever points at the actual cause.
-    local byo_subnet byo_egress
-    for byo_subnet in "${byo_priv_ids[@]}"; do
-      if ! byo_egress="$(byo_private_subnet_egress "${byo_subnet}")"; then
-        mark_phase_blocked "Bring-your-own-VPC preflight: ${byo_egress}.
+    if airgap_on; then
+      # Air-gapped: there is no internet route to look for. What the cluster needs instead is an endpoint for every AWS service it
+      # calls (or --vpc-endpoints create, which has this installer add them) and no route that would send traffic out.
+      if [[ "${VPC_ENDPOINTS}" == existing ]]; then
+        local byo_ep_missing
+        if ! byo_ep_missing="$(airgap_check_vpc_endpoints "${VPC_ID}")"; then
+          mark_phase_blocked "Air-gapped bring-your-own-VPC preflight: ${byo_ep_missing}.
+
+Create the missing endpoints in ${VPC_ID} (interface endpoints in the private subnets, private DNS enabled, a security group that allows 443 from the VPC; the S3 and DynamoDB gateway endpoints on the private route tables), or re-run with --vpc-endpoints create to have this installer add them. The list is AIRGAP_INTERFACE_ENDPOINTS / AIRGAP_GATEWAY_ENDPOINTS in the installer (bedrock-runtime is created by the edge-infra phase)."
+          return
+        fi
+        log "  ${VPC_ID}: every AWS service endpoint the install needs is present."
+      else
+        log "  ${VPC_ID}: the AWS service endpoints will be created by this installer (--vpc-endpoints create)."
+      fi
+    else
+      local byo_subnet byo_egress
+      for byo_subnet in "${byo_priv_ids[@]}"; do
+        if ! byo_egress="$(byo_private_subnet_egress "${byo_subnet}")"; then
+          mark_phase_blocked "Bring-your-own-VPC preflight: ${byo_egress}.
 
 This installer creates no NAT gateway when --vpc-id is set — your private subnets must provide their own outbound routing. Straiker cannot install or upgrade without it: the artifact mirror reads Straiker's source registry and bucket in us-east-1, which no VPC endpoint in ${AWS_REGION} can reach (interface and gateway endpoints are regional).
 
 Fix the route in your VPC, then re-run. For the full set of destinations to allow if egress is filtered, see doc/egress-allowlist.md."
-        return
-      fi
-      log "  ${byo_subnet}: outbound 0.0.0.0/0 via ${byo_egress}"
-    done
+          return
+        fi
+        log "  ${byo_subnet}: outbound 0.0.0.0/0 via ${byo_egress}"
+      done
+    fi
   fi
 
   local bucket_name
@@ -3611,6 +3889,7 @@ YAML
   set_metadata "cluster_name" "${cluster_name}"
   set_metadata "cluster_endpoint" "${cluster_endpoint}"
   set_metadata "karpenter_node_role_arn" "${node_role_arn}"
+  set_metadata "karpenter_node_instance_profile" "$(tofu -chdir="${EKS_DIR}" output -raw karpenter_node_instance_profile_name 2>/dev/null || true)"
   set_metadata "karpenter_queue_name" "${queue_name}"
   set_metadata "ebs_kms_key_arn" "$(tofu -chdir="${EKS_DIR}" output -raw ebs_kms_key_arn 2>/dev/null || true)"
 }
@@ -3736,6 +4015,10 @@ phase_karpenter() {
   release_preload_image karpenter/controller || return
   local karpenter_image_args=() arg
   while IFS= read -r arg; do karpenter_image_args+=("${arg}"); done < <(third_party_image_args karpenter)
+  # Air-gapped: no route to the Pricing API or the IAM API (neither has a VPC endpoint). isolatedVPC turns the price lookups off;
+  # the nodes' instance profile is made by Terraform (eks.nodeInstanceProfile in the node classes).
+  local karpenter_airgap_args=()
+  airgap_on && karpenter_airgap_args=(--set "settings.isolatedVPC=true")
   helm upgrade --install karpenter "${karpenter_chart}" \
     --version "${KARPENTER_VERSION}" \
     --namespace "${KARPENTER_NAMESPACE}" \
@@ -3743,6 +4026,7 @@ phase_karpenter() {
     --set "replicas=${karpenter_replicas}" \
     --set "settings.clusterName=${cluster_name}" \
     --set "settings.interruptionQueue=${queue_name}" \
+    ${karpenter_airgap_args[@]+"${karpenter_airgap_args[@]}"} \
     --set "controller.resources.requests.cpu=1" \
     --set "controller.resources.requests.memory=1Gi" \
     --set "controller.resources.limits.cpu=1" \
@@ -5068,6 +5352,10 @@ phase_straiker_system() {
     if [[ -n "${tf_node_role_arn}" ]]; then
       log "Auto-filling eks.nodeRole from this installer's Terraform outputs."
       cmd+=(--set "eks.nodeRole=${tf_node_role_arn}")
+      # Air-gapped: the node classes name the instance profile Terraform made, so Karpenter never calls IAM.
+      if airgap_on && [[ -n "$(get_metadata "karpenter_node_instance_profile")" ]]; then
+        cmd+=(--set "eks.nodeInstanceProfile=$(get_metadata "karpenter_node_instance_profile")")
+      fi
       # Encrypted node volumes: the Karpenter node classes carry the customer-managed key (the system node group has it from Terraform).
       if [[ "$(get_metadata "encrypt_node_volumes")" == "true" && -n "$(get_metadata "ebs_kms_key_arn")" ]]; then
         cmd+=(--set-string "eks.ebsKmsKeyId=$(get_metadata "ebs_kms_key_arn")")
@@ -13790,16 +14078,29 @@ EOF
   if [[ -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
     STRAIKER_CUSTOMER_KEY="$(get_metadata "straiker_customer_key")"
   fi
-  if [[ -z "${STRAIKER_CUSTOMER_NAME}" || -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
-    cat >&2 <<'EOF'
+  # With --release-dir nothing calls Straiker's artifact broker (the images and models come from the release), so the key is not
+  # needed; only trial-key AI mode (never with --airgapped) still uses it.
+  local key_required=true
+  [[ -n "${RELEASE_DIR}" && "${AI_PROVIDER_MODE}" != "trial-key" ]] && key_required=false
+  if [[ -z "${STRAIKER_CUSTOMER_NAME}" || ( -z "${STRAIKER_CUSTOMER_KEY}" && "${key_required}" == true ) ]]; then
+    if [[ "${key_required}" == true ]]; then
+      cat >&2 <<'EOF'
 
 Straiker provides a per-customer name and API key (contact your Straiker
 rep if you don't have them).
 EOF
+    else
+      echo "" >&2
+      echo "Straiker provides a customer name (contact your Straiker rep). With --release-dir no customer key is needed." >&2
+    fi
     [[ -z "${STRAIKER_CUSTOMER_NAME}" ]] && STRAIKER_CUSTOMER_NAME="$(prompt_line 'Straiker customer name (required): ' || true)"
-    [[ -z "${STRAIKER_CUSTOMER_KEY}" ]] && STRAIKER_CUSTOMER_KEY="$(prompt_line 'Straiker customer key (required): ' || true)"
-    if [[ -z "${STRAIKER_CUSTOMER_NAME}" || -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
-      echo "ERROR: Both a Straiker customer name and key are required (--straiker-customer-name/--straiker-customer-key)." >&2
+    [[ -z "${STRAIKER_CUSTOMER_KEY}" && "${key_required}" == true ]] && STRAIKER_CUSTOMER_KEY="$(prompt_line 'Straiker customer key (required): ' || true)"
+    if [[ -z "${STRAIKER_CUSTOMER_NAME}" || ( -z "${STRAIKER_CUSTOMER_KEY}" && "${key_required}" == true ) ]]; then
+      if [[ "${key_required}" == true ]]; then
+        echo "ERROR: Both a Straiker customer name and key are required (--straiker-customer-name/--straiker-customer-key)." >&2
+      else
+        echo "ERROR: A Straiker customer name is required (--straiker-customer-name)." >&2
+      fi
       exit 1
     fi
   fi
@@ -13997,6 +14298,14 @@ EOF
           log "A trial virtual key is already present in '${SHARED_SECRETS_NAME}' — leaving as-is."
           AI_TRIAL_BIFROST_BASE_URL="$(get_metadata "bifrost_trial_base_url")"
         else
+          if [[ -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
+            STRAIKER_CUSTOMER_KEY="$(prompt_line 'Straiker customer key (required for the trial key): ' || true)"
+            if [[ -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
+              echo "ERROR: --ai-provider-mode trial-key fetches the key from Straiker's broker and needs --straiker-customer-key." >&2
+              exit 1
+            fi
+            set_metadata "straiker_customer_key" "${STRAIKER_CUSTOMER_KEY}"
+          fi
           log "Fetching your Bifrost trial virtual key from the artifact broker..."
           local bifrost_trial_response
           bifrost_trial_response="$(curl -sf -H "Authorization: Bearer ${STRAIKER_CUSTOMER_KEY}" -H "X-Customer-Email: $(straiker_customer_email)" "${ARTIFACT_BROKER_BIFROST_TRIAL_URL}" || true)"
@@ -14255,6 +14564,7 @@ main() {
   check_state_matches_cluster
   restore_tf_prefix
   validate_cluster_name
+  remember_airgap || exit 1 # --airgapped: remembered; the release must carry the OpenTofu bundle; tools present
   capture_install_config
   require_defend_prereqs
   remember_inference_settings || exit 1 # after capture_install_config: it needs the selected products
