@@ -732,7 +732,7 @@ VPC_CIDR=""
 INSTALL_TOFU=false
 # --airgapped (ENG-563): install with NO internet egress, from the release in --release-dir alone. Remembered, fixed for the life of
 # the install. See the "Air-gapped mode" section (airgap_*) for everything it changes.
-AIRGAPPED="${AIRGAPPED:-false}"
+AIRGAPPED=false # only --airgapped (or the remembered install) turns it on, never an exported variable
 # --vpc-endpoints create|existing: who provides the AWS service endpoints of a private-only VPC. Air-gapped installs default to
 # create (a new VPC) or existing (--vpc-id: the customer's VPC already has them; the installer checks).
 VPC_ENDPOINTS="${VPC_ENDPOINTS:-}"
@@ -1090,7 +1090,7 @@ Options:
   --vpc-endpoints create|existing  With --airgapped: create = this installer creates the AWS service endpoints (default with a new VPC);
                                    existing = your VPC already has them (default with --vpc-id): the installer checks, and stops with
                                    the missing list.
-  --charts-from-ecr               Package the charts in charts/, push them to the install's ECR ("<prefix>/charts/<name>", OCI) and
+  --charts-from-ecr                Package the charts in charts/, push them to the install's ECR ("<prefix>/charts/<name>", OCI) and
                                    deploy every release from there (the reference layout; Argo-compatible). Needs the aws-artifacts phase
                                    (it creates the repos). Remembered; if a chart cannot be packaged or pulled, that chart is
                                    used straight from charts/ with a warning.
@@ -1353,7 +1353,7 @@ install_tofu() {
 airgap_on() { [[ "${AIRGAPPED}" == true ]]; }
 
 # AWS services (short names after com.amazonaws.<region>.) the cluster reaches over VPC endpoints. Keep in step with
-# terraform/aws/eks/endpoints.tf (scripts/tests/test_airgap_endpoints.sh checks), plus bedrock-runtime from terraform/aws/edge.
+# terraform/aws/eks/endpoints.tf (scripts/tests/test_airgap.sh checks), plus bedrock-runtime from terraform/aws/edge.
 AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging bedrock-runtime"
 AIRGAP_GATEWAY_ENDPOINTS="s3 dynamodb"
 
@@ -1365,8 +1365,7 @@ airgap_apply_defaults() {
   [[ "${CLOUD_PROVIDER:-aws}" == "aws" ]] || bad="${bad}  - --airgapped is for AWS (EKS) installs.\n"
   [[ -n "${RELEASE_DIR}" ]] || bad="${bad}  - --airgapped needs --release-dir (a release pulled with scripts/straiker-release.sh pull): it is the only source of charts, images and OpenTofu.\n"
   case "$(printf '%s' "${IDENTITY}" | tr '[:upper:]' '[:lower:]')" in
-    "") IDENTITY=keycloak ;;
-    keycloak) ;;
+    "" | keycloak) IDENTITY=keycloak ;;
     *) bad="${bad}  - --identity ${IDENTITY}: Cognito's hosted sign-in pages and federation need the internet. Use --identity keycloak (the default here).\n" ;;
   esac
   case "${DNS_MODE}" in
@@ -1422,7 +1421,6 @@ remember_airgap() {
       echo "ERROR: --airgapped cannot be added to an install whose cluster already exists: its network, API endpoint and node classes would change under it. Install into a new cluster." >&2
       return 1
     fi
-    set_metadata "airgapped" "true"
   fi
   [[ -s "${RELEASE_DIR}/release.json" ]] || { echo "ERROR: --release-dir '${RELEASE_DIR}' has no release.json. Run scripts/straiker-release.sh pull first." >&2; return 1; }
   if [[ ! -s "${RELEASE_DIR}/tofu/manifest.json" ]]; then
@@ -1430,6 +1428,8 @@ remember_airgap() {
     return 1
   fi
   airgap_require_tools || return 1
+  # Written only now: a first run that failed the checks above must not leave the install permanently air-gapped.
+  [[ "${stored}" == true ]] || set_metadata "airgapped" "true"
   airgap_tofu_setup || return 1
 }
 
@@ -1479,6 +1479,9 @@ provider_installation {
   }
 }
 RC
+  if [[ -n "${TF_CLI_CONFIG_FILE:-}" && "${TF_CLI_CONFIG_FILE}" != "${rc}" ]] || [[ -f "${HOME}/.tofurc" || -f "${HOME}/.terraformrc" ]]; then
+    log "Note: this run uses its own OpenTofu CLI config (${rc}); your ~/.tofurc, ~/.terraformrc or TF_CLI_CONFIG_FILE is ignored."
+  fi
   export TF_CLI_CONFIG_FILE="${rc}"
   export CHECKPOINT_DISABLE=1
   export TF_IN_AUTOMATION=1

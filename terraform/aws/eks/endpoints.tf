@@ -38,7 +38,7 @@ data "aws_vpc" "this" {
   id    = local.vpc_id
 }
 
-# Pods and nodes reach the endpoints on 443 from anywhere in the VPC.
+# Pods and nodes reach the endpoints on 443 from anywhere in the VPC, secondary CIDRs (custom pod networking) included.
 resource "aws_security_group" "vpc_endpoints" {
   count = local.create_endpoints ? 1 : 0
 
@@ -52,7 +52,10 @@ resource "aws_security_group" "vpc_endpoints" {
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.this[0].cidr_block]
+    cidr_blocks = distinct(concat(
+      [data.aws_vpc.this[0].cidr_block],
+      [for a in data.aws_vpc.this[0].cidr_block_associations : a.cidr_block if a.state == "associated"],
+    ))
   }
 
   lifecycle {

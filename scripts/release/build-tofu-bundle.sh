@@ -59,6 +59,11 @@ IFS=',' read -r -a plats <<<"${PLATFORMS}"
 for p in "${plats[@]}"; do plat_args+=("-platform=${p}"); done
 
 # ---------------------------------------------------------------- providers, modules, locks per unit
+for d in "${REPO_ROOT}"/terraform/aws/*/; do
+  d="$(basename "${d}")"
+  ls "${REPO_ROOT}/terraform/aws/${d}"/*.tf >/dev/null 2>&1 || continue
+  [[ " ${UNITS} " == *" ${d} "* ]] || echo "WARNING: terraform/aws/${d} is not in UNITS: an air-gapped install of it would fail at init. Add it to UNITS if the installer runs tofu there." >&2
+done
 for u in ${UNITS}; do
   src="${REPO_ROOT}/terraform/aws/${u}"
   [[ -d "${src}" ]] || die "terraform/aws/${u} not found."
