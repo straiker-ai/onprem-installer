@@ -269,3 +269,9 @@ variable "vpc_endpoint_extra_services" {
   type        = list(string)
   default     = []
 }
+
+variable "skip_endpoint_services" {
+  description = "Short service names the VPC already has an endpoint for, so create_vpc_endpoints leaves them out (the installer fills this in a bring-your-own VPC with --vpc-endpoints create). Never lists endpoints this module created."
+  type        = list(string)
+  default     = []
+}

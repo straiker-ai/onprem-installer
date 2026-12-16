@@ -10,6 +10,9 @@ module "eks" {
   # (isolated_vpc) skips the lookup.
   include_oidc_root_ca_thumbprint = !var.isolated_vpc
 
+  # An air-gapped VPC reaches ECR, STS and the other services only through these endpoints, so they must exist before nodes join.
+  depends_on = [aws_vpc_endpoint.interface, aws_vpc_endpoint.gateway]
+
   vpc_id     = local.vpc_id
   subnet_ids = local.private_subnet_ids
 

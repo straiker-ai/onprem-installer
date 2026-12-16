@@ -43,6 +43,11 @@ done
 for c in tofu jq curl unzip tar; do command -v "${c}" >/dev/null 2>&1 || die "'${c}' is required."; done
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
+have_ver="$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' || true)"
+if [[ -n "${have_ver}" && "${have_ver}" != "${TOFU_VERSION}" ]]; then
+  echo "WARNING: this machine's tofu is ${have_ver}, the bundle ships ${TOFU_VERSION}. Modules, mirrors and locks are written by ${have_ver}; use ${TOFU_VERSION} to build for it exactly." >&2
+fi
+
 OUT="$(mkdir -p "${OUT}" && cd "${OUT}" && pwd)"
 rm -rf "${OUT:?}/providers" "${OUT:?}/modules" "${OUT:?}/locks" "${OUT:?}/bin" "${OUT:?}/manifest.json"
 mkdir -p "${OUT}/providers" "${OUT}/modules" "${OUT}/locks" "${OUT}/bin"

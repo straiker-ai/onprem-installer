@@ -175,6 +175,7 @@ pull_tofu() { # the offline OpenTofu bundle (tofu:<ver>), when the release has o
   local tmp; tmp="$(mktemp -d)"
   oras pull "${ref%:*}@${digest}" -o "${tmp}" >/dev/null
   rm -rf "${out}"; mkdir -p "${out}"
+  join_parts "${tmp}"
   tar -xzf "${tmp}"/tofu-offline-*.tar.gz -C "${out}"
   rm -rf "${tmp}"
   touch "$(done_mark "${out}" "${digest}")"

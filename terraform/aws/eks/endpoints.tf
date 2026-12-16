@@ -9,7 +9,7 @@ locals {
   create_endpoints = var.create_vpc_endpoints
 
   # Short service names (com.amazonaws.<region>.<name>).
-  interface_endpoint_services = toset(concat([
+  interface_endpoint_services = setsubtract(toset(concat([
     "ecr.api",
     "ecr.dkr",
     "sts",
@@ -28,9 +28,9 @@ locals {
     "xray",
     "kinesis-streams",
     "tagging",
-  ], var.vpc_endpoint_extra_services))
+  ], var.vpc_endpoint_extra_services)), toset(var.skip_endpoint_services))
 
-  gateway_endpoint_services = toset(["s3", "dynamodb"])
+  gateway_endpoint_services = setsubtract(toset(["s3", "dynamodb"]), toset(var.skip_endpoint_services))
 }
 
 data "aws_vpc" "this" {
@@ -60,29 +60,42 @@ resource "aws_security_group" "vpc_endpoints" {
   }
 }
 
+# The zones each interface service is offered in (an endpoint in a zone the service lacks fails the apply; this also fails early,
+# at plan, when a service does not exist in the region).
+data "aws_vpc_endpoint_service" "interface" {
+  for_each     = local.create_endpoints ? local.interface_endpoint_services : toset([])
+  service      = each.value
+  service_type = "Interface"
+}
+
+data "aws_subnet" "endpoint" {
+  count = local.create_endpoints ? length(local.private_subnet_ids) : 0
+  id    = local.private_subnet_ids[count.index]
+}
+
 resource "aws_vpc_endpoint" "interface" {
   for_each = local.create_endpoints ? local.interface_endpoint_services : toset([])
 
-  vpc_id              = local.vpc_id
-  service_name        = "com.amazonaws.${var.region}.${each.value}"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = local.private_subnet_ids
+  vpc_id            = local.vpc_id
+  service_name      = "com.amazonaws.${var.region}.${each.value}"
+  vpc_endpoint_type = "Interface"
+  # At most one subnet per zone (the first by ID), and only zones the service is offered in.
+  subnet_ids = [
+    for az in sort(distinct([for s in data.aws_subnet.endpoint : s.availability_zone])) :
+    sort([for s in data.aws_subnet.endpoint : s.id if s.availability_zone == az])[0]
+    if contains(data.aws_vpc_endpoint_service.interface[each.value].availability_zones, az)
+  ]
   security_group_ids  = [aws_security_group.vpc_endpoints[0].id]
   private_dns_enabled = true
   tags                = merge(local.common_tags, { Name = "${var.cluster_name}-${each.value}" })
 }
 
-# Gateway endpoints add a route to every route table of the private subnets.
-data "aws_route_tables" "private" {
-  count  = local.create_endpoints ? 1 : 0
-  vpc_id = local.vpc_id
-
-  filter {
-    name   = "association.subnet-id"
-    values = local.private_subnet_ids
-  }
-
-  depends_on = [module.vpc]
+# Gateway endpoints add a route to the route table of every private subnet. aws_route_table with subnet_id returns the explicitly
+# associated table, or the VPC's main one for a subnet with no association (a filter on association.subnet-id would miss those, and
+# S3, so ECR layer pulls, would be unreachable with no error).
+data "aws_route_table" "private" {
+  count     = local.create_endpoints ? length(local.private_subnet_ids) : 0
+  subnet_id = local.private_subnet_ids[count.index]
 }
 
 resource "aws_vpc_endpoint" "gateway" {
@@ -91,6 +104,6 @@ resource "aws_vpc_endpoint" "gateway" {
   vpc_id            = local.vpc_id
   service_name      = "com.amazonaws.${var.region}.${each.value}"
   vpc_endpoint_type = "Gateway"
-  route_table_ids   = data.aws_route_tables.private[0].ids
+  route_table_ids   = distinct(data.aws_route_table.private[*].id)
   tags              = merge(local.common_tags, { Name = "${var.cluster_name}-${each.value}" })
 }

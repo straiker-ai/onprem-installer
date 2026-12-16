@@ -52,6 +52,8 @@ CLOUDTRAIL_MULTI_REGION=""
 KMS_LAYOUT=""
 CHARTS_FROM_ECR=""
 RELEASE_DIR=""
+AIRGAPPED=false
+VPC_ENDPOINTS=""
 ENABLE_OTEL=""
 AURORA_LAYOUT=""
 BIFROST_POSTGRES=""
@@ -121,6 +123,8 @@ Options:
                              api.D certificate is still requested by the installer (it prints the DNS records to add)
   --products LIST            default: ascend,defend
   --ai-provider-mode M       own-keys | bedrock | trial-key (default: bedrock)
+  --airgapped                no internet egress: install from --release-dir alone (see install-straiker.sh --help)
+  --vpc-endpoints M          with --airgapped: create | existing (who provides the AWS service endpoints of the VPC)
   --release-dir DIR          a release downloaded from Distr with scripts/straiker-release.sh pull: images and models are
                              loaded from DIR into your ECR and S3 bucket (no copy from Straiker's registry). Needs oras.
   --saas-auth                sign-in as in SaaS: Cognito Lambda triggers, foundation behind an internal NLB, the gateway on Cognito (PAT exchange via CUSTOM_AUTH)
@@ -217,6 +221,8 @@ while [[ $# -gt 0 ]]; do
     --kms-layout) KMS_LAYOUT="${2:-}"; shift 2 ;;
     --charts-from-ecr) CHARTS_FROM_ECR=true; shift ;;
     --release-dir) RELEASE_DIR="${2:-}"; shift 2 ;;
+    --airgapped) AIRGAPPED=true; shift ;;
+    --vpc-endpoints) VPC_ENDPOINTS="${2:-}"; shift 2 ;;
     --otel) ENABLE_OTEL=true; shift ;;
     --aurora-layout) AURORA_LAYOUT="${2:-}"; shift 2 ;;
     --bifrost-postgres) BIFROST_POSTGRES=true; shift ;;
@@ -546,6 +552,8 @@ run_args=("${base_args[@]}" --install-eks --data-layer --provision-strategy "${P
 [[ -n "${KMS_LAYOUT}" ]] && run_args+=(--kms-layout "${KMS_LAYOUT}")
 [[ "${CHARTS_FROM_ECR}" == true ]] && run_args+=(--charts-from-ecr)
 [[ -n "${RELEASE_DIR}" ]] && run_args+=(--release-dir "${RELEASE_DIR}")
+[[ "${AIRGAPPED}" == true ]] && run_args+=(--airgapped)
+[[ -n "${VPC_ENDPOINTS}" ]] && run_args+=(--vpc-endpoints "${VPC_ENDPOINTS}")
 [[ "${ENABLE_OTEL}" == true ]] && run_args+=(--otel)
 [[ -n "${AURORA_LAYOUT}" ]] && run_args+=(--aurora-layout "${AURORA_LAYOUT}")
 [[ "${BIFROST_POSTGRES}" == true ]] && run_args+=(--bifrost-postgres)

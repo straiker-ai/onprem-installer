@@ -21,13 +21,13 @@ extract() {
   done
 }
 ENV_VARS='AIRGAPPED=true; CLOUD_PROVIDER=aws; RELEASE_DIR=/rel; IDENTITY=""; DNS_MODE=""; EDGE_TYPE=""; AI_PROVIDER_MODE=""; VPC_ID=""; VPC_ENDPOINTS=""
-INSTALL_TOFU=false; BEDROCK_VPC_ENDPOINT=false; CLUSTER_PUBLIC_ACCESS=true; CLUSTER_ENDPOINT_EXPLICIT=false; CLUSTER_API_ALLOWED_CIDRS=""'
+INSTALL_TOFU=false; BEDROCK_VPC_ENDPOINT=false; CLUSTER_PUBLIC_ACCESS=true; CLUSTER_ENDPOINT_EXPLICIT=false; CLUSTER_API_ALLOWED_CIDRS=""; SSO_TYPE=""; SURVEYOR=false'
 
 echo "== 1. endpoint list matches terraform/aws/eks/endpoints.tf"
-tf_list="$(awk '/interface_endpoint_services = toset\(concat\(\[/ {p=1; next} p && /\], var\./ {exit} p {gsub(/[ ",]/, ""); if ($0 != "") print}' "${ROOT}/terraform/aws/eks/endpoints.tf" | sort | tr '\n' ' ')"
+tf_list="$(awk '/interface_endpoint_services = setsubtract\(toset\(concat\(\[/ {p=1; next} p && /\], var\./ {exit} p {gsub(/[ ",]/, ""); if ($0 != "") print}' "${ROOT}/terraform/aws/eks/endpoints.tf" | sort | tr '\n' ' ')"
 sh_list="$(bash -c "$(extract airgap_on); $(sed -n '/^AIRGAP_INTERFACE_ENDPOINTS=/p' "${INSTALLER}"); for s in \${AIRGAP_INTERFACE_ENDPOINTS}; do [ \$s = bedrock-runtime ] || echo \$s; done" | sort | tr '\n' ' ')"
 [[ -n "${tf_list}" && "${tf_list}" == "${sh_list}" ]] && pass "interface endpoints equal (${sh_list% })" || fail "installer: ${sh_list} / terraform: ${tf_list}"
-tf_gw="$(sed -n 's/.*gateway_endpoint_services = toset(\[\(.*\)\]).*/\1/p' "${ROOT}/terraform/aws/eks/endpoints.tf" | tr -d '" ,' | sed 's/s3dynamodb/s3 dynamodb/')"
+tf_gw="$(sed -n 's/.*gateway_endpoint_services = setsubtract(toset(\[\(.*\)\]), .*/\1/p' "${ROOT}/terraform/aws/eks/endpoints.tf" | tr -d '" ,' | sed 's/s3dynamodb/s3 dynamodb/')"
 sh_gw="$(sed -n 's/^AIRGAP_GATEWAY_ENDPOINTS="\(.*\)"/\1/p' "${INSTALLER}")"
 [[ "${tf_gw}" == "${sh_gw}" ]] && pass "gateway endpoints equal (${sh_gw})" || fail "gateway endpoints differ: installer '${sh_gw}' terraform '${tf_gw}'"
 
@@ -36,12 +36,12 @@ run_defaults() { # <assignments> -> prints "rc|IDENTITY|DNS_MODE|AI|VPC_ENDPOINT
   bash -c "${ENV_VARS}; $1; $(extract airgap_on airgap_apply_defaults); airgap_apply_defaults 2>/tmp/airgap-test-err; rc=\$?; echo \"\${rc}|\${IDENTITY}|\${DNS_MODE}|\${AI_PROVIDER_MODE}|\${VPC_ENDPOINTS}|\${CLUSTER_PUBLIC_ACCESS}|\${BEDROCK_VPC_ENDPOINT}|\${CLUSTER_API_ALLOWED_CIDRS}\""
 }
 out="$(run_defaults ':')"
-[[ "${out}" == "0|keycloak|private|bedrock|create|false|true|10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" ]] && pass "defaults for a new VPC" || fail "defaults: ${out}"
+[[ "${out}" == "0|keycloak|private|bedrock|create|false|true|" ]] && pass "defaults for a new VPC" || fail "defaults: ${out}"
 out="$(run_defaults 'VPC_ID=vpc-1')"
 [[ "${out}" == 0\|keycloak\|private\|bedrock\|existing\|* ]] && pass "--vpc-id defaults to existing endpoints" || fail "byo defaults: ${out}"
 out="$(run_defaults 'VPC_ID=vpc-1; VPC_ENDPOINTS=create')"
 [[ "${out}" == 0\|*\|create\|* ]] && pass "--vpc-id --vpc-endpoints create is kept" || fail "byo create: ${out}"
-for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing'; do
+for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'SSO_TYPE=google' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing'; do
   out="$(run_defaults "${bad}")"
   [[ "${out}" == 1\|* ]] && pass "refuses ${bad}" || fail "should refuse ${bad}: ${out}"
 done
@@ -51,15 +51,17 @@ out="$(run_defaults 'AIRGAPPED=false; IDENTITY=cognito')"
 echo "== 3. airgap_seed_tofu_dir"
 T="$(mktemp -d)"; trap 'rm -rf "${T}"' EXIT
 mkdir -p "${T}/rel/tofu/modules/aws-eks" "${T}/rel/tofu/locks" "${T}/work/aws/eks" "${T}/work/aws/data"
-echo '{"Modules":[]}' > "${T}/rel/tofu/modules/aws-eks/modules.json"; echo "vpc" > "${T}/rel/tofu/modules/aws-eks/marker"
+echo '{}' > "${T}/rel/tofu/manifest.json"; echo '{"Modules":[]}' > "${T}/rel/tofu/modules/aws-eks/modules.json"; echo "vpc" > "${T}/rel/tofu/modules/aws-eks/marker"
 echo '# lock' > "${T}/rel/tofu/locks/aws-eks.terraform.lock.hcl"
 seed() { bash -c "RELEASE_DIR='${T}/rel'; TF_WORK_ROOT='${T}/work'; $(extract airgap_tofu_dir airgap_seed_tofu_dir); airgap_seed_tofu_dir '$1'"; }
 seed "${T}/work/aws/eks"
 [[ -f "${T}/work/aws/eks/.terraform/modules/modules.json" && -f "${T}/work/aws/eks/.terraform/modules/marker" && -f "${T}/work/aws/eks/.terraform.lock.hcl" ]] && pass "eks unit seeded (modules + lock)" || fail "eks not seeded"
 seed "${T}/work/aws/data"
 [[ ! -e "${T}/work/aws/data/.terraform" && ! -e "${T}/work/aws/data/.terraform.lock.hcl" ]] && pass "unit without a bundle entry is left alone" || fail "data unit was touched"
-echo "# mine" > "${T}/work/aws/eks/.terraform.lock.hcl"; seed "${T}/work/aws/eks"
-[[ "$(cat "${T}/work/aws/eks/.terraform.lock.hcl")" == "# mine" ]] && pass "an existing lock is not overwritten" || fail "lock overwritten"
+echo '{"v":1}' > "${T}/rel/tofu/manifest.json"; seed "${T}/work/aws/eks"; echo "# mine" > "${T}/work/aws/eks/.terraform.lock.hcl"; seed "${T}/work/aws/eks"
+[[ "$(cat "${T}/work/aws/eks/.terraform.lock.hcl")" == "# mine" ]] && pass "the same bundle is not seeded twice" || fail "lock overwritten by the same bundle"
+echo '{"v":2}' > "${T}/rel/tofu/manifest.json"; echo "stale" > "${T}/work/aws/eks/.terraform/modules/stale"; seed "${T}/work/aws/eks"
+[[ "$(cat "${T}/work/aws/eks/.terraform.lock.hcl")" == "# lock" && ! -e "${T}/work/aws/eks/.terraform/modules/stale" ]] && pass "a new release re-seeds the module cache and lock" || fail "not re-seeded for a new bundle"
 
 echo "== 4. airgap_check_vpc_endpoints"
 check() { # <aws output file> -> message, rc

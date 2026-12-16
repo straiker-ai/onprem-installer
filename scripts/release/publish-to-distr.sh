@@ -338,10 +338,14 @@ push_tofu() {
   local out="${WORK_DIR}/tofu-bundle" tarball="${WORK_DIR}/tofu-offline-${VERSION}.tar.gz"
   log "build offline OpenTofu bundle -> ${out}"
   "${SCRIPT_DIR}/build-tofu-bundle.sh" --output "${out}"
+  rm -f "${tarball}" "${tarball}".part*
   tar -czf "${tarball}" -C "${out}" .
-  log "push  tofu -> $(jq -r '.tofu.dest' "${LIST}")"
-  (cd "${WORK_DIR}" && push_retry "$(jq -r '.tofu.dest' "${LIST}")" --artifact-type application/vnd.straiker.onprem.tofu.v1 \
-    "tofu-offline-${VERSION}.tar.gz:application/vnd.straiker.onprem.tofu.layer.v1.tar+gzip")
+  chunk_file "${tarball}" # above the chunk size the Distr gateway times out finalizing one blob; pull joins the parts again
+  local tf tfiles=()
+  while IFS= read -r tf; do tfiles+=("${tf}:application/vnd.straiker.onprem.tofu.layer.v1.tar+gzip"); done \
+    < <(cd "${WORK_DIR}" && ls "tofu-offline-${VERSION}.tar.gz"* | sort)
+  log "push  tofu -> $(jq -r '.tofu.dest' "${LIST}") (${#tfiles[@]} file(s))"
+  (cd "${WORK_DIR}" && push_retry "$(jq -r '.tofu.dest' "${LIST}")" --artifact-type application/vnd.straiker.onprem.tofu.v1 "${tfiles[@]}")
 }
 
 push_models() {
