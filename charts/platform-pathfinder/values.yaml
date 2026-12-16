@@ -1,0 +1,139 @@
+straiker:
+  readonly:
+    enabled: false
+    configMapName: straiker-readonly-environments
+
+  pathfinder:
+    awsRegion: us-east-1
+    port: 8080
+    logLevel: info
+    environment: production
+    source: 
+      sqs:
+        queueUrl: 
+        workers: 
+        maxMessages: 
+        pollInterval: 
+
+    sink:
+      verdict:
+        s3:
+          bucket: 
+          region: 
+        kds:
+          streamArn: 
+          awsRegion: 
+      turns:
+        publishEnabled: true
+        kds:
+          streamArn: 
+          awsRegion: 
+        incident_kds:
+          streamArn: 
+          awsRegion: 
+
+    openai:
+      apiKey:
+    anthropic:
+      apiKey:
+    gemini:
+      enabled: false
+      projectId: ""
+      locationId: global
+      gcpSATokenAudience: ""
+
+    intentDetection:
+      defaultPromptVersion: ""
+      useCustomPromptHeader: false
+
+    argus:
+      url: 
+      defaultApp:
+        appId: 
+        envId: 
+        straikerId: 
+
+    internalAPI:
+      service: 
+      apiKey: 
+
+    detectMode: foundation
+    takeDirectArgusFlags: true
+
+    z3:
+      baseUrl: http://z3.detection.svc:8080
+
+    ftm:
+      endpoint:
+      model:
+      modelName:
+      # Telescope chunking knobs. packBudgetTokens is the per-chunk pack target;
+      # maxModelLen sets the hard skip ceiling (maxModelLen - maxNewTokens -
+      # inputBuffer) and is kept below the server max_model_len (12000) so an
+      # under-estimated chunk still fits the server instead of 4xx-ing.
+      maxModelLen: 12000
+      maxNewTokens: 96
+      inputBuffer: 64
+      packBudgetTokens: 9000
+      packOverlapSpans: 2
+      maxChunks: 12
+      chunkConcurrency: 0 # 0 => unbounded; vLLM owns the GPU queue
+      maxAdaptiveRounds: 5
+      maxInflight: 32 # process-wide cap on concurrent FT requests (0 => unbounded)
+      apiKey:
+
+    policyAPI:
+      baseUrl: http://api-gateway.public:443/internal/policy
+
+    falcon:
+      baseUrl: http://falcon.backend.svc:9020
+
+    grid:
+      brokers: ""
+      eventsTopic: s6r.events
+      findingsTopic: s6r.findings
+      region: us-east-1
+      transcriptBucket: ""
+
+    posthog:
+      apiKey: ""
+      personalApiKey: ""
+      endpoint: ""
+
+    registry:
+      url: ""
+      s2sToken: ""
+
+    s2s:
+      tokenUrl: http://api-gateway.public:443/auth/token
+
+    extras:
+      agenticAppIds: []
+      useBedrockProvider: false
+
+    annotations: {}
+    labels: {}
+    serviceAccount:
+      create: false
+      name: straiker-pathfinder-sa
+      annotations: {}
+      labels: {}
+      
+    image:
+      pullPolicy: IfNotPresent
+      imagePullSecrets: []
+      registry: ""
+      version: 1.6-local
+    replicas: 1
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+      requests:
+        cpu: 1000m
+        memory: 1Gi
+
+    nodeSelector: {}
+    affinity: {}
+    topologySpreadConstraints: {}
+    tolerations: []

@@ -57,6 +57,7 @@ databases:
   frontend:   { envKey: FRONTEND_DATABASE_CONNECTION_STRING }
   iris:       { envKey: IRIS_DATABASE_CONNECTION_STRING }
   bifrost:    { envKey: BIFROST_DATABASE_CONNECTION_STRING }
+  policy_consumer: { envKey: POLICY_CONSUMER_DATABASE_CONNECTION_STRING }   # controls enforcement (platform-policy-consumer)
 
 # Read-only roles on another service's database (e.g. the ClickHouse sync reads registry's tables).
 # Password lands in dsnSecret as PASSWORD_<role>; SELECT is granted on existing and future tables.
@@ -79,6 +80,10 @@ platform:
   # PLATFORM_INTERNAL_S2S_API_KEY: Secret synced from Secrets Manager (<cluster>/platform/keys) by the installer's
   # ExternalSecret. Empty = generate in-cluster (legacy).
   keysSecret: platform-keys
+  # Optional connect Slack/Teams OAuth: when enabled, platform-secret also carries CONNECT_OAUTH_STATE_SECRET, read from
+  # Secrets Manager <cluster>/platform/connect-oauth (property CONNECT_OAUTH_STATE_SECRET). The installer sets it only when the
+  # customer passes --connect-oauth-state-secret-file. Off: the key is absent and connect's OAuth stays off.
+  connectOauth: { enabled: false }
   # Non-secret ClickHouse connection values for the ExternalSecret-built platform-secret (eso.enabled); the
   # installer fills them from Secret clickhouse-credentials. Empty host = no ClickHouse keys.
   clickhouse: { host: "", ddlHost: "", nativePort: "" }

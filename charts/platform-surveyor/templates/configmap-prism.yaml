@@ -1,0 +1,64 @@
+{{- /* Global platform Bifrost, shared across all services in this cluster —
+     NOT deployed per-release. See kubectl -n bifrost.
+     BIFROST_VIRTUAL_KEY identifies this namespace's traffic to Bifrost's
+     governance (budget/rate-limit/access-control) — sent as the x-bf-vk
+     header by scanners (see straiker-scanner/base/llm.py). Bifrost registers
+     each namespace under the sk-bf-<namespace> key value; not a secret. */}}
+{{- $defaultWorkerEnv := dict "BIFROST_BASE_URL" "http://bifrost-service.bifrost.svc.cluster.local:8080" "BIFROST_VIRTUAL_KEY" (printf "sk-bf-%s" .Release.Namespace) "MCP_AI_BASELINES_ENABLED" "true" }}
+{{- $workerEnv := mergeOverwrite (dict) $defaultWorkerEnv (default (dict) .Values.config.workerEnv) }}
+{{- if .Values.scanCredentials.enabled }}
+{{- $_ := set $workerEnv "SCAN_CREDENTIAL_RESOLVER_URL" (required "scanCredentials.resolverUrl is required" .Values.scanCredentials.resolverUrl) }}
+{{- end }}
+# ConfigMap: prism service config (non-sensitive fields).
+# Mounted at /etc/straiker-prism/prism.yaml inside the prism pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: straiker-prism-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+data:
+  prism.yaml: |
+    http:
+      addr: ":8080"
+    auth:
+      enabled: true
+    worker:
+      namespace: {{ .Values.workerNamespace | default .Release.Namespace | quote }}
+      worker_base_env:
+{{- toYaml $workerEnv | nindent 8 }}
+    blob:
+      url: {{ required "config.blobUrl is required" .Values.config.blobUrl | quote }}
+    redis:
+      addr: {{ required "config.cacheAddr is required" .Values.config.cacheAddr | quote }}
+    pipeline:
+      file: "/etc/straiker/pipeline.yaml"
+      builtin_fingerprint:
+        image: {{ required "config.fingerprint.image is required" .Values.config.fingerprint.image | quote }}
+        timeout_minutes: {{ .Values.config.fingerprint.timeoutMinutes | default 15 }}
+        memory_limit: {{ .Values.config.fingerprint.memoryLimit | default "256Mi" | quote }}
+        cpu_request: {{ .Values.config.fingerprint.cpuRequest | default "100m" | quote }}
+        cpu_limit: {{ .Values.config.fingerprint.cpuLimit | default "500m" | quote }}
+    # ANTHROPIC_API_KEY intentionally NOT injected: LLM-routed scanner stages
+    # go through the shared platform Bifrost gateway (config.scanners.*,
+    # x-bf-vk virtual key), not a real provider key. Infra's prism-scanner-llm-secrets
+    # ExternalSecret no longer syncs anthropic_api_key/openai_api_key for the
+    # same reason — see ~/straiker/infra/platform/straiker-surveyor/deploy/tf/eso.tf.
+    llm_secrets:
+      - env: E2B_API_KEY
+        secret_name: {{ .Values.config.scannerLlmSecretName }}
+        secret_key: e2b_api_key
+    base_secrets:
+      - env: HF_TOKEN
+        secret_name: {{ .Values.config.scannerLlmSecretName }}
+        secret_key: hf_token
+    otel:
+      enabled: {{ .Values.config.otel.enabled }}
+      otlp_endpoint: {{ .Values.config.otel.otlpEndpoint | quote }}
+      prometheus_port: {{ .Values.config.otel.prometheusPort | quote }}
+      sampler: {{ .Values.config.otel.sampler | quote }}
+    {{- if .Values.config.scoutBaseUrl }}
+    sync:
+      scout_base_url: {{ .Values.config.scoutBaseUrl | quote }}
+    {{- end }}

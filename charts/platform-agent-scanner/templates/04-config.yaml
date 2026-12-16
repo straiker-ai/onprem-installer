@@ -1,0 +1,63 @@
+{{- if .Values.straiker.agentscanner.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "straiker.name" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+data:
+  config.yaml: |
+    port: {{ .Values.straiker.agentscanner.port }}
+    log_level: {{ .Values.straiker.agentscanner.logLevel }}
+    environment: {{ .Values.straiker.environment }}
+    worker_count: {{ .Values.straiker.agentscanner.workerCount }}
+
+    sink:
+      sqs:
+        queue_url: "{{ .Values.straiker.agentscanner.sqs.queueUrl }}"
+        region: "{{ .Values.straiker.agentscanner.sqs.region }}"
+      compass:
+        url: "{{ .Values.straiker.agentscanner.sink.compass.url }}"
+      pathfinder:
+        url: "{{ .Values.straiker.agentscanner.sink.pathfinder.url }}"
+      config_scanner:
+        url: "{{ .Values.straiker.agentscanner.sink.configScanner.url }}"
+      platform:
+        url: "{{ .Values.straiker.agentscanner.sink.platform.url }}"
+      cognito:
+        token_url: "{{ .Values.straiker.agentscanner.sink.cognito.tokenUrl }}"
+
+    posthog:
+      endpoint: "{{ .Values.straiker.agentscanner.posthog.endpoint }}"
+
+    m365:
+      redirect_uri: "{{ .Values.straiker.agentscanner.m365.redirectUri }}"
+      dataverse_redirect_uri: "{{ .Values.straiker.agentscanner.m365.dataverseRedirectUri }}"
+      notification_url: "{{ .Values.straiker.agentscanner.m365.notificationUrl }}"
+      lifecycle_url: "{{ .Values.straiker.agentscanner.m365.lifecycleUrl }}"
+
+    internal_api:
+      service: "{{ .Values.straiker.agentscanner.internalAPI.service }}"
+
+    cowork:
+      webhook_url: "{{ .Values.straiker.agentscanner.cowork.webhookUrl }}"
+
+    bedrock:
+      webhook_url: "{{ .Values.straiker.agentscanner.bedrock.webhookUrl }}"
+      straiker_assumer_role_arn: "{{ .Values.straiker.agentscanner.bedrock.straikerAssumerRoleArn }}"
+      iam_cft_template_url: "{{ .Values.straiker.agentscanner.bedrock.iamCftTemplateUrl }}"
+      iam_user_cft_template_url: "{{ .Values.straiker.agentscanner.bedrock.iamUserCftTemplateUrl }}"
+      s3_cft_template_url: "{{ .Values.straiker.agentscanner.bedrock.s3CftTemplateUrl }}"
+
+    log_ingest:
+      straiker_assumer_role_arn: "{{ .Values.straiker.agentscanner.logIngest.straikerAssumerRoleArn }}"
+      s3_cft_template_url: "{{ .Values.straiker.agentscanner.logIngest.s3CftTemplateUrl }}"
+
+    swatchd:
+      s3_region: "{{ .Values.straiker.agentscanner.swatchd.s3Region }}"
+{{- end }}

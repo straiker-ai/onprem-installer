@@ -1,0 +1,72 @@
+{{- $workerNs := .Values.workerNamespace | default .Release.Namespace -}}
+---
+# Role in the worker namespace (same as release namespace when workerNamespace is
+# unset — the default for single-namespace deployments).
+# job-watcher creates subsequent pipeline stage Jobs and watches all worker Jobs.
+# It also reads Pods to inspect container exit codes (for reauth detection).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: straiker-job-watcher-worker
+  namespace: {{ $workerNs }}
+  labels:
+    {{- include "job-watcher.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+
+---
+# RoleBinding: binds the job-watcher ServiceAccount to the Role.
+# When workerNamespace == Release.Namespace this is an ordinary same-namespace
+# binding. When they differ it is a cross-namespace binding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: straiker-job-watcher-worker
+  namespace: {{ $workerNs }}
+  labels:
+    {{- include "job-watcher.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: straiker-job-watcher
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: straiker-job-watcher-worker
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# Role in the release namespace for leader election lease management.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: straiker-job-watcher-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "job-watcher.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+
+---
+# RoleBinding: grants the job-watcher ServiceAccount lease management in its own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: straiker-job-watcher-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "job-watcher.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: straiker-job-watcher
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: straiker-job-watcher-leader-election
+  apiGroup: rbac.authorization.k8s.io

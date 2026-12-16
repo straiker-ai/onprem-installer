@@ -1,0 +1,122 @@
+{{- if .Values.straiker.ingestapi.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "straiker.name" . }}-consumer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+    app.straiker.io/component: ingest-queue-consumer
+spec:
+  replicas: {{ .Values.straiker.ingestapi.consumer.replicas }}
+  selector:
+    matchLabels:
+      {{- include "straiker.selectorLabels" . | nindent 6 }}
+      app.straiker.io/component: ingest-queue-consumer
+  template:
+    metadata:
+      labels:
+        {{- include "straiker.selectorLabels" . | nindent 8 }}
+        app.straiker.io/component: ingest-queue-consumer
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/04-config.yaml") . | sha256sum }}
+        checksum/secrets: {{ include (print $.Template.BasePath "/05-secrets.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "straiker.serviceAccountName" . }}
+
+      # Shutdown budget: consumer drain (10s) + final OTLP buffer flush with
+      # retries + server stop must fit inside this, or buffered spans are lost
+      # to SIGKILL. The default 30s is too tight for a full buffer.
+      terminationGracePeriodSeconds: {{ .Values.straiker.ingestapi.consumer.terminationGracePeriodSeconds }}
+
+      containers:
+      - name: ingest-api
+        image: "{{ .Values.straiker.ingestapi.image.registry }}/{{ .Values.straiker.ingestapi.image.name }}:{{ .Values.straiker.ingestapi.image.version }}"
+        imagePullPolicy: {{ .Values.straiker.ingestapi.image.pullPolicy }}
+
+        envFrom:
+          - secretRef:
+              name: {{ .Values.straiker.ingestapi.existingSecret | default (printf "%s-secrets" (include "straiker.name" .)) }}
+          - secretRef:
+              name: otel-secret
+              optional: true
+
+        env:
+          - name: INGEST_MODE
+            value: "consumer"
+          - name: OTEL_SERVICE_NAME
+            value: "ingest-api-consumer"
+          - name: PGAPPNAME
+            value: "ingest-api-consumer"
+          - name: OTEL_RESOURCE_ATTRIBUTES
+            value: "service.version={{ .Values.straiker.ingestapi.image.version }},deployment.environment={{ .Values.straiker.environment }}"
+
+        volumeMounts:
+          - name: config
+            mountPath: /etc/ingest-api/config.yaml
+            subPath: config.yaml
+            readOnly: true
+          - name: tmp
+            mountPath: /tmp
+
+        ports:
+        - name: http
+          containerPort: {{ .Values.straiker.ingestapi.port }}
+          protocol: TCP
+
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+        resources:
+          {{- toYaml .Values.straiker.ingestapi.consumer.resources | nindent 10 }}
+
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+          readOnlyRootFilesystem: true
+
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "straiker.name" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.straiker.ingestapi.consumer.temp.sizeLimit | quote }}
+
+      {{- with .Values.straiker.ingestapi.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.straiker.ingestapi.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.straiker.ingestapi.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

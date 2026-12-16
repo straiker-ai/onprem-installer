@@ -30,7 +30,10 @@ git -C "${ARGUS_REPO}" archive "${sha}" "${src}" | tar -x -C "${tmp}"
 mkdir -p "${dest}"
 find "${dest}" -mindepth 1 -maxdepth 1 ! -name values-onprem.yaml -exec rm -rf {} +
 cp -R "${tmp}/${src}/." "${dest}/"
-rm -f "${dest}"/values-prod-*.yaml "${dest}"/values-stage.yaml "${dest}/README.md"
+# Every per-environment values file is Straiker's (account IDs, buckets, caches): drop them all (prod, stage and now pt-use1-be and
+# whatever comes next), keeping only our hand-maintained values-onprem.yaml.
+find "${dest}" -maxdepth 1 -name 'values-*.yaml' ! -name values-onprem.yaml -delete
+rm -f "${dest}/README.md"
 rm -rf "${tmp}"
 
 python3 - "${dest}" "${sha}" <<'PY'

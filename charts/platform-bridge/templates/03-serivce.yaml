@@ -1,0 +1,69 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "straiker.name" . }}-envoy-public
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+  {{- if .Values.straiker.bridge.service.annotations }}
+  annotations:
+    {{- toYaml .Values.straiker.bridge.service.annotations | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    app.straiker.io/app: straiker-bridge-envoy
+    {{- include "straiker.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      protocol: TCP
+      port: 443
+      targetPort: 443
+  {{- if .Values.straiker.bridge.service.createLoadBalancer }}
+  type: LoadBalancer
+  {{- else }}
+  type: ClusterIP
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "straiker.name" . }}-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+    app.straiker.io/service: bridge
+spec:
+  selector:
+    app.straiker.io/app: straiker-bridge
+    {{- include "straiker.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc
+      protocol: TCP
+      port: 50051
+      targetPort: 50051
+    - name: health
+      protocol: TCP
+      port: 8080
+      targetPort: 8080
+  type: ClusterIP
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "straiker.name" . }}-envoy-admin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+    app.straiker.io/service: envoy-admin
+spec:
+  type: ClusterIP
+  ports:
+  - name: admin
+    port: 9901
+    targetPort: 9901
+    protocol: TCP
+  selector:
+    app.straiker.io/app: straiker-bridge-envoy
+    {{- include "straiker.selectorLabels" . | nindent 4 }}

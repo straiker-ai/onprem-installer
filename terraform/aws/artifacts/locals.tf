@@ -47,5 +47,20 @@ locals {
     "straiker/portico",
     "straiker/connect",
     "straiker/connect-migrations",
+    "straiker/policy-consumer",
+    "straiker/policy-consumer-migrations",
+    # Pathfinder suite, surveyor and the Skywalker bridge (--pathfinder / --surveyor); envoy fronts the bridge.
+    "envoyproxy/envoy",
+    "straiker/pathfinder",
+    "straiker/3p-ingest-api",
+    "straiker/3p-agent-scanner",
+    "straiker/agent-scanner-migrations",
+    "straiker/bridge",
+    "straiker/prism",
+    "straiker/job-watcher",
+    "straiker/fingerprint",
+    "straiker/llm-model-scanner",
+    "straiker/mcp-scanner",
+    "straiker/skill-scanner",
   ]
 }

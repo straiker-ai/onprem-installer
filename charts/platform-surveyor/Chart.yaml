@@ -1,0 +1,12 @@
+apiVersion: v2
+name: platform-surveyor
+description: >
+  Single release for the surveyor control plane — prism (API + dispatcher)
+  and job-watcher (K8s Job lifecycle watcher). Merged from two separate
+  charts so they can share one pipeline ConfigMap natively (Helm's own
+  checksum-annotation restart trigger now covers both, cross-release
+  workarounds no longer needed) and deploy/roll back together.
+type: application
+version: "2026.12.0"
+appVersion: "onprem-v2026.12.0"
+# vendored from straiker-ai/surveyor @ 2c899ab by scripts/sync-surveyor-chart.sh

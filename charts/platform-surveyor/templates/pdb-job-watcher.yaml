@@ -1,0 +1,14 @@
+{{- if .Values.jobWatcher.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: job-watcher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "job-watcher.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.jobWatcher.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "job-watcher.selectorLabels" . | nindent 6 }}
+{{- end }}

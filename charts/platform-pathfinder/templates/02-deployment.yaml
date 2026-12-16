@@ -1,0 +1,154 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.straiker.io/app: straiker-pathfinder
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+  {{- if .Values.straiker.pathfinder.annotations }}
+    {{- toYaml .Values.straiker.pathfinder.annotations | nindent 4 }}
+  {{- end }}
+  name: {{ include "straiker.name" . }}-deployment
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.straiker.pathfinder.replicas }}
+  selector:
+    matchLabels:
+      app.straiker.io/app: straiker-pathfinder
+      {{- include "straiker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/04-config.yaml") . | sha256sum }}
+        checksum/secrets: {{ include (print $.Template.BasePath "/05-secrets.yaml") . | sha256sum }}
+      labels:
+        app.straiker.io/app: straiker-pathfinder
+        {{- include "straiker.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.straiker.pathfinder.serviceAccount.name }}
+      {{- if .Values.straiker.pathfinder.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.straiker.pathfinder.image.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: {{ include "straiker.name" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        {{- if .Values.straiker.readonly.enabled }}
+        - name: readonly-environments
+          configMap:
+            name: {{ .Values.straiker.readonly.configMapName }}
+        {{- end }}
+        {{- if .Values.straiker.pathfinder.gemini.enabled }}
+        - name: gcp-creds
+          configMap:
+            name: federated-creds
+            items:
+              - key: gcp_creds.json
+                path: gcp_creds.json
+        - name: token
+          projected:
+            sources:
+            - serviceAccountToken:
+                audience: {{ .Values.straiker.pathfinder.gemini.gcpSATokenAudience }}
+                expirationSeconds: 3600
+                path: token
+        {{- end }}
+      containers:
+        - name: pathfinder
+          ports:
+            - containerPort: {{ .Values.straiker.pathfinder.port }}
+              protocol: TCP
+          image: {{ .Values.straiker.pathfinder.image.registry }}/pathfinder:{{ .Values.straiker.pathfinder.image.version }}
+          imagePullPolicy: {{ .Values.straiker.pathfinder.image.pullPolicy }}
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: "pathfinder"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.version={{ .Values.straiker.pathfinder.image.version }},deployment.environment={{ .Values.straiker.pathfinder.environment }}"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: AWS_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "straiker.name" . }}-config
+                  key: AWS_REGION
+            {{- if .Values.straiker.pathfinder.gemini.enabled }}
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: /etc/pathfinder/gcp_creds.json
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.straiker.pathfinder.existingSecret | default (printf "%s-secrets" (include "straiker.name" .)) }}
+            - secretRef:
+                name: otel-secret
+                optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /etc/pathfinder
+            - name: config
+              mountPath: /etc/pathfinder/config.yaml
+              subPath: config.yaml
+            {{- if .Values.straiker.readonly.enabled }}
+            - name: readonly-environments
+              mountPath: /etc/straiker/config
+              readOnly: true
+            {{- end }}
+            {{- if .Values.straiker.pathfinder.gemini.enabled }}
+            - name: gcp-creds
+              mountPath: /etc/pathfinder/gcp_creds.json
+              subPath: gcp_creds.json
+            - name: token
+              mountPath: /var/run/service-account
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.straiker.pathfinder.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: {{ .Values.straiker.pathfinder.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: {{ .Values.straiker.pathfinder.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+      {{- with .Values.straiker.pathfinder.nodeSelector }}
+      nodeSelector:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.pathfinder.affinity }}
+      affinity:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.pathfinder.topologySpreadConstraints }}
+      topologySpreadConstraints:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.pathfinder.tolerations }}
+      tolerations:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0

@@ -1,0 +1,21 @@
+# On-prem overlay for platform-agent-scanner (hand-maintained; scripts/sync-3p-charts.sh never touches it).
+# Passed by 'install-straiker.sh' (phase platform-services, needs --pathfinder) together with --set for the per-install values:
+# image registry/version, the SQS ingest queue and region, gateway/registry/console URLs and existingSecret. The Postgres schema
+# is created by the agent-scanner-migrations image (a Job the installer runs before this chart); the chart's own River migration
+# runs as a hook.
+# Excluded on purpose (not deployed on-prem): compass and config-scanner; their URLs stay empty.
+straiker:
+  environment: onprem
+  agentscanner:
+    enabled: true
+    # Not used on-prem: the Straiker-side AWS role the SaaS scanner assumes to read a customer's Bedrock / log-ingest data (the scanner only
+    # requires the value to be set). Inert placeholder account.
+    bedrock: { straikerAssumerRoleArn: "arn:aws:iam::000000000000:role/not-configured-onprem" }
+    logIngest: { straikerAssumerRoleArn: "arn:aws:iam::000000000000:role/not-configured-onprem" }
+    serviceAccount: { create: true, name: straiker-3p-scanner-sa }   # bound to the Pod Identity role of terraform/aws/data (3p-scanner)
+    sink:
+      compass: { url: "" }
+      configScanner: { url: "" }
+    posthog: { apiKey: "", personalApiKey: "", endpoint: "" }
+    worker:
+      replicas: 1

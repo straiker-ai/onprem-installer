@@ -34,7 +34,8 @@ straiker:
     # both database DSNs (CONNECT_DATABASE_CONNECTION_STRING /
     # NOTIFY_DATABASE_CONNECTION_STRING), the bus creds (NOTIFY_BUS_BROKERS /
     # NOTIFY_BUS_SASL_USERNAME / _PASSWORD), the OAuth secrets
-    # (CONNECT_OAUTH_STATE_SECRET / CONNECT_OAUTH_SLACK_CLIENT_SECRET) and the
+    # (CONNECT_OAUTH_STATE_SECRET / CONNECT_OAUTH_SLACK_CLIENT_SECRET /
+    # CONNECT_OAUTH_TEAMS_CLIENT_SECRET) and the
     # platform-wide PLATFORM_INTERNAL_S2S_API_KEY (shared across services).
     # Provider credentials are NOT stored here: they live in the secret store
     # (AWS Secrets Manager), keyed by the opaque secret_ref handle kept in Postgres.
@@ -96,6 +97,35 @@ straiker:
       # Console integrations page used after a provider callback.
       returnURL: ""
       slackClientID: ""
+      teamsClientID: ""
+
+    teams:
+      # Teams app manifest id. For organization-uploaded development apps,
+      # Connect resolves the tenant-generated catalog id through Graph.
+      appManifestID: ""
+      # Azure Bot home Entra tenant when Microsoft App Type is SingleTenant.
+      # Leave empty for a MultiTenant Azure Bot.
+      botTenantID: ""
+      # Regional Bot Framework service URL used only when a resync reconstructs a
+      # stuck installation's conversation reference. Empty falls back to the code
+      # default (https://smba.trafficmanager.net/amer/). Set the region matching
+      # the tenant (e.g. .../emea/, .../apac/) when known.
+      botServiceURL: ""
+
+    # Durable deletion-command bus (CONNECT_BUS_*). Cloud
+    # deployments map the existing NOTIFY_BUS broker/credential secret keys into
+    # this namespace; topics and consumer ownership remain separate.
+    bus:
+      tls: true
+      sasl:
+        mechanism: aws_msk_iam
+        region: us-east-1
+
+    topics:
+      deletion: connect.deletion.requested
+      consumerGroup: connect.provider-events
+      partitions: 3
+      retentionSeconds: 2592000
 
     # SES email delivery (CONNECT_EMAIL_*). connect owns the SES connector, the
     # sys_email system channel, and all delivery. Non-secret; AWS credentials
@@ -137,6 +167,12 @@ straiker:
         secretName: otel-secret
         requireSecret: false
         serviceNameBase: connect
+      # Prometheus /metrics endpoint (OTEL_PROMETHEUS_PORT) carrying the same
+      # instruments as OTLP, annotated so the cluster's grafana-k8s-monitoring
+      # Alloy scrapes it into Grafana Cloud. Off: no port, no annotations.
+      prometheus:
+        enabled: true
+        port: 9464
 
     service:
       annotations: {}

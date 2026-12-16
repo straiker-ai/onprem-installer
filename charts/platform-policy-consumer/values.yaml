@@ -1,0 +1,64 @@
+straiker:
+  policyconsumer:
+    port: 8080
+    logLevel: info
+    environment: development
+    replicas: 2
+
+    # Emergency stop. false records enforce rules as observed and runs no step.
+    execute: true
+
+    # In-cluster S2S addresses. registry serves actions:execute and
+    # enrichment:lookup; connect's notify-api serves notify:send.
+    registryURL: "http://registry.platform.svc.cluster.local:80"
+    notifyURL: "http://connect-notify.platform.svc.cluster.local:80"
+
+    serviceAccount:
+      name: platform-sa
+
+    image:
+      registry: 108782090038.dkr.ecr.us-east-1.amazonaws.com/straiker
+      name: policy-consumer
+      version: latest
+      pullPolicy: IfNotPresent
+      imagePullSecrets: []
+
+    # Shared per-env Secret (ESO-synced) consumed via envFrom. Holds
+    # POLICY_CONSUMER_DATABASE_CONNECTION_STRING, POLICY_CONSUMER_BUS_BROKERS (+ SASL
+    # credentials when not IAM) and PLATFORM_INTERNAL_S2S_API_KEY.
+    secretName: platform-secret
+
+    migrations:
+      enabled: true
+      image:
+        registry: 108782090038.dkr.ecr.us-east-1.amazonaws.com/straiker
+        name: policy-consumer-migrations
+        version: latest
+        pullPolicy: IfNotPresent
+      backoffLimit: 3
+      activeDeadlineSeconds: 300
+
+    bus:
+      tls: true
+      sasl:
+        mechanism: aws_msk_iam
+        region: us-east-1
+
+    observability:
+      otel:
+        enabled: true
+        secretName: otel-secret
+        requireSecret: false
+
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    annotations: {}

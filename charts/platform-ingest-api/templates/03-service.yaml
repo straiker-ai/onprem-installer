@@ -1,0 +1,20 @@
+{{- if .Values.straiker.ingestapi.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "straiker.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+    app.straiker.io/component: ingest-webhook
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "straiker.selectorLabels" . | nindent 4 }}
+    app.straiker.io/component: ingest-webhook
+  ports:
+    - name: http
+      port: {{ .Values.straiker.ingestapi.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

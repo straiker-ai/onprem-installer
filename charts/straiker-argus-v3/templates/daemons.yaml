@@ -71,6 +71,61 @@ spec:
       {{- include "argus-v3.placement" . | nindent 6 }}
 {{- include "argus-v3.daemonPdb" (dict "root" $ "app" "argus-v3-agent-config") }}
 {{- end }}
+{{- $directives := .Values.argus.directives | default dict }}
+{{- if and $directives.enabled $directives.bootstrapServers $directives.topic }}
+---
+# Directives consumer: `policy.directives` (compacted) into Redis block keys the
+# API reads after the kill switch. Rendered only with enabled, brokers AND topic.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argus-v3-directives
+  labels:
+    app: argus-v3-directives
+    app.kubernetes.io/part-of: argus-v3
+spec:
+  replicas: {{ $directives.replicaCount | default 1 }}
+  selector:
+    matchLabels:
+      app: argus-v3-directives
+  template:
+    metadata:
+      labels:
+        app: argus-v3-directives
+      annotations:
+        {{- include "argus-v3.metricsAnnotations" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: directives-consumer
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command: ["python", "-m", "argus.daemons.directives_consumer"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: "256Mi"
+          limits:
+            memory: "256Mi"
+        env:
+        {{- include "argus-v3.baseEnv" . | nindent 8 }}
+        - name: SYS__DIRECTIVES__ENABLED
+          value: "{{ $directives.enabled }}"
+        - name: SYS__DIRECTIVES__BOOTSTRAP_SERVERS
+          value: {{ $directives.bootstrapServers | quote }}
+        - name: SYS__DIRECTIVES__TOPIC
+          value: {{ $directives.topic | quote }}
+        - name: SYS__DIRECTIVES__GROUP_ID
+          value: {{ $directives.groupId | quote }}
+        - name: SYS__DIRECTIVES__AUTO_OFFSET_RESET
+          value: {{ $directives.autoOffsetReset | quote }}
+        - name: SYS__DIRECTIVES__SASL_MECHANISM
+          value: {{ $directives.saslMechanism | quote }}
+        - name: SYS__DIRECTIVES__REGION
+          value: {{ $directives.region | quote }}
+      {{- include "argus-v3.placement" . | nindent 6 }}
+{{- end }}
 {{- if and .Values.argus.compactor.enabled .Values.argus.compactor.bootstrapServers .Values.argus.compactor.bucket }}
 ---
 # Transcript compactor. Its own Deployment because it is the only stateful part

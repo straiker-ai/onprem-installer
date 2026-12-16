@@ -1,0 +1,141 @@
+straiker:
+  environment: development
+  agentscanner:
+    enabled: true
+    # Worker configuration (applies to worker pods)
+    workerCount: 10
+    port: 8080
+    logLevel: info
+
+    # Database configuration
+    database:
+      url: ""  # Override with secret or external DB
+      maxOpenConns: 25
+      maxIdleConns: 5
+    
+    sqs:
+      queueUrl: ""
+      region: ""
+
+    # Sink configuration (destinations for discovered data)
+    sink:
+      compass:
+        url: "http://api-gateway.public:443/internal/compass/v1"  # Override with secret
+      pathfinder:
+        url: "http://api-gateway.public:443/internal/detection"  # Override with secret
+      configScanner:
+        url: http://api-gateway.public:443/internal/config-scanner
+      cognito:
+        tokenUrl: http://api-gateway.public:443/auth/token
+        clientId: ""  # Override with secret
+        clientSecret: ""  # Override with secret
+      platform:
+        url: "http://registry.platform:80"
+        s2sToken: ""
+
+    posthog:
+      apiKey: ""
+      personalApiKey: ""
+      endpoint: ""
+    
+    m365:
+      clientId: "PLACEHOLDER"
+      clientSecret: ""
+      redirectUri: "PLACEHOLDER"
+      dataverseRedirectUri: "PLACEHOLDER"
+      notificationUrl: ""
+      lifecycleUrl: ""
+
+    internalAPI:
+      service: ""
+      apiKey: ""
+
+    cowork:
+      webhookUrl: ""
+
+    bedrock:
+      webhookUrl: ""
+      straikerAssumerRoleArn: ""
+      iamCftTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-iam.yaml"
+      iamUserCftTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-iam-user.yaml"
+      s3CftTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-s3events.yaml"
+
+    logIngest:
+      straikerAssumerRoleArn: ""
+      s3CftTemplateUrl: "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-log-ingest-s3-reader.yaml"
+
+    # Swatchd desktop agent configuration
+    swatchd:
+      s3Region: "us-east-1"
+
+    # Service account
+    serviceAccount:
+      create: false
+      name: straiker-3p-scanner-sa
+      annotations: {}
+
+
+    # Image
+    image:
+      registry: ""
+      name: 3p-agent-scanner
+      version: latest
+      pullPolicy: IfNotPresent
+      imagePullSecrets: []
+
+    # Scheduler deployment (leader-elected)
+    scheduler:
+      # One. Not leader-elected: every replica runs the scan scheduler (River dedupes
+      # its inserts) and the M365 maintenance loop, and serves the API, whose OAuth
+      # state is held in the pod's memory - a callback reaching another replica fails.
+      replicas: 1
+      resources:
+        limits:
+          cpu: 500m
+          memory: 512Mi
+        requests:
+          cpu: 250m
+          memory: 256Mi
+
+    # Worker deployment (horizontally scalable)
+    worker:
+      replicas: 2
+      resources:
+        limits:
+          cpu: 1000m
+          memory: 1Gi
+        requests:
+          cpu: 500m
+          memory: 512Mi
+      # Spread the workers across zones (off by default). minDomains: with eligible
+      # nodes in one zone only, the next replica waits for a node in another instead
+      # of joining the first. matchLabelKeys: a rollout spreads the new ReplicaSet's
+      # pods among themselves rather than counting them with the old ones.
+      # (The scheduler isn't spread: it runs one replica - no leader election; its
+      # M365 OAuth state and maintenance loop are per pod.)
+      topologySpread:
+        enabled: false
+        maxSkew: 1
+        minDomains: 2
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        matchLabelKeys:
+          - pod-template-hash
+      hpa:
+        enabled: false
+        minReplicas: 3
+        maxReplicas: 10
+        targetCPUUtilizationPercentage: 70
+        targetMemoryUtilizationPercentage: 70
+
+    # Pod configuration
+    affinity: {}
+    tolerations: []
+    nameOverride: ""
+    fullnameOverride: ""
+
+    # Migration job configuration
+    migration:
+      enabled: false
+      changelogPath: "db.changelog-master.xml"
+      context: "dev"

@@ -4,6 +4,6 @@ dependencies:
   version: 0.1.3
 - name: straiker-frontend
   repository: ""
-  version: 0.2.6
-digest: sha256:eb0a04336328f46ae155f22b8682a7040d1abec7e05d8ef45d8bab8f47bcf65c
-generated: "2026-11-17T19:54:36.294748-08:00"
+  version: 0.2.8
+digest: sha256:c1cd67d2d94a450833cb8e15eb00ad14c768b1c1314954105ab45891b143f8be
+generated: "2026-12-07T15:53:38.450209-08:00"

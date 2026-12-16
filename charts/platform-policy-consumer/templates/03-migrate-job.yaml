@@ -1,0 +1,49 @@
+{{- $c := .Values.straiker.policyconsumer }}
+{{- if $c.migrations.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "straiker.name" . }}-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.straiker.io/app: policy-consumer
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+    # Schema first: run before every install/upgrade; keep failed Jobs for debugging.
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ $c.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ $c.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.straiker.io/app: policy-consumer
+        {{- include "straiker.selectorLabels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ $c.serviceAccount.name }}
+      {{- if $c.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range $c.image.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: "{{ $c.migrations.image.registry }}/{{ $c.migrations.image.name }}:{{ $c.migrations.image.version }}"
+          imagePullPolicy: {{ $c.migrations.image.pullPolicy }}
+          args: ["update"]
+          envFrom:
+            - secretRef:
+                name: {{ $c.secretName }}
+      {{- with $c.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

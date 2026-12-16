@@ -1,0 +1,13 @@
+# On-prem overlay for platform-policy-consumer (hand-maintained; scripts/sync-platform-charts.sh never touches it).
+# Passed by 'install-straiker.sh' phase 'platform-services' together with --set for the per-install values:
+# image.registry/version, bus region, registryURL/notifyURL (namespace-specific).
+# Reads platform-secret / platform-sa created by chart straiker-data (POLICY_CONSUMER_DATABASE_CONNECTION_STRING,
+# POLICY_CONSUMER_BUS_BROKERS, PLATFORM_INTERNAL_S2S_API_KEY).
+straiker:
+  policyconsumer:
+    environment: onprem
+    observability:
+      otel: { enabled: false }
+    serviceAccount: { name: platform-sa }
+    replicas: 1
+    bus: { tls: true, sasl: { mechanism: aws_msk_iam } }   # region set by the installer

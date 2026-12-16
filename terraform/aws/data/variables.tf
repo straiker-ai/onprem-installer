@@ -246,6 +246,66 @@ variable "cognito_pools" {
   default = { main = {} }
 }
 
+variable "cognito_triggers" {
+  description = <<-EOT
+    Cognito Lambda triggers, as SaaS (see cognito_triggers.tf): pre-authentication, pre-sign-up, pre-token-generation and the three
+    CUSTOM_AUTH triggers behind the PAT exchange, on the "main" pool. null (default) or no lambda_code = no triggers.
+      lambda_code                    the S3 object holding foundation's environment-api lambda.zip (the installer uploads it)
+      platform_authz                 foundation's internal URL (http://<internal load balancer>) and the enabled/timeout settings
+      pat_exchange_assertion_secret  Secrets Manager name or ARN of a PLAIN-STRING secret, shared with the api-gateway
+      platform_internal_s2s_secret   the same for foundation's resolve endpoint key
+      operator_domains               email domains whose users may hold the operator role
+      dynamodb_table                 key of var.dynamodb_tables the triggers read (user records)
+  EOT
+  type = object({
+    lambda_code = optional(object({
+      bucket = string
+      key    = string
+    }))
+    runtime = optional(string, "nodejs22.x")
+    platform_authz = optional(object({
+      internal_base_url = string
+      enabled           = optional(string, "")
+      timeout_ms        = optional(string, "")
+    }))
+    pat_exchange_assertion_secret = optional(string)
+    platform_internal_s2s_secret  = optional(string)
+    operator_domains              = optional(string, "")
+    dynamodb_table                = optional(string, "environment")
+    log_retention_days            = optional(number, 30)
+  })
+  default = null
+}
+
+variable "cognito_trigger_network" {
+  description = <<-EOT
+    Network for the Cognito triggers that call foundation (cognito_triggers.tf): a security group for the Lambdas (egress only) and one
+    for foundation's internal load balancer that admits only the Lambdas on port 80. Create it with the data tier, before foundation
+    is installed, so the load balancer can use its security group; the triggers themselves come later (cognito_triggers). The Lambdas
+    run in var.private_subnet_ids, which need a NAT route (they still call DynamoDB, Cognito and Secrets Manager).
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "cognito_resource_servers" {
+  description = "OAuth resource servers on the \"main\" pool, keyed by identifier, with their scopes (name => description); see cognito_s2s.tf. SaaS: compass, detection_v2, findings, policy."
+  type = map(object({
+    name   = string
+    scopes = map(string)
+  }))
+  default = {}
+}
+
+variable "cognito_s2s_clients" {
+  description = "Client-credentials app clients on the \"main\" pool, keyed by stable name: the <identifier>/<scope> scopes they may request. Secret in Secrets Manager \"<cluster>/cognito/s2s/<key>\"."
+  type = map(object({
+    scopes                        = list(string)
+    access_token_validity_minutes = optional(number, 60)
+  }))
+  default = {}
+}
+
 variable "cognito_identity_providers" {
   description = <<-EOT
     The customer's identity provider, federated into the "main" Cognito pool (key = Cognito provider name).
@@ -497,8 +557,8 @@ variable "s3_buckets" {
 
 variable "dynamodb_tables" {
   description = <<-EOT
-    DynamoDB tables, keyed by stable name (table "<cluster>-<key>"): pk/sk + the apiKey-index GSI the
-    api-gateway queries. Default: the gateway's environment table. null deletion_protection = by provision_strategy.
+    DynamoDB tables, keyed by stable name (table "<cluster>-<key>"), all with the SaaS table's pk/sk and GSIs (dynamodb.tf).
+    Default: the environment table (console, Cognito triggers and api-gateway). null deletion_protection = by provision_strategy.
   EOT
   type = map(object({
     deletion_protection = optional(bool)
@@ -511,13 +571,43 @@ variable "dynamodb_tables" {
 
 variable "saas_frontend" {
   description = <<-EOT
-    Backends of the SaaS frontend for new AWS-hosted customers: the full environment + guardrail DynamoDB tables
-    (SaaS schema and GSIs) and the Kinesis audit stream. null (default) = none. null deletion_protection = by
-    provision_strategy. Login triggers, the OpenSearch proxy Lambda, uploads and audit delivery come in later slices.
+    Backends of the console (the SaaS frontend is the only frontend): the guardrail DynamoDB table and the Kinesis audit stream
+    (the environment table is var.dynamodb_tables.environment). Always created. null deletion_protection = by provision_strategy.
   EOT
   type = object({
     deletion_protection   = optional(bool)
     audit_retention_hours = optional(number, 24)
+  })
+  default = {}
+}
+
+# ---------------------------------------------------------------- Pathfinder
+
+variable "pathfinder" {
+  description = <<-EOT
+    AWS backends of the pathfinder suite (pathfinder, 3rd-party ingest-api and agent-scanner), as SaaS runs them: SQS queues
+    (pathfinder's work queue, ingest-api's FIFO queue), Kinesis streams (turns, turns-flagged, detection-events) and S3
+    buckets (kb-artifacts, skywalker, cosmos). null (default) = none. Access: pod_identities.<key>.pathfinder_data.
+  EOT
+  type = object({
+    stream_retention_hours  = optional(number, 24)
+    queue_retention_seconds = optional(number, 345600)
+    cosmos_transitions      = optional(bool, true) # cosmos: STANDARD_IA after 30 days, GLACIER after 90 (as SaaS)
+  })
+  default = null
+}
+
+# ---------------------------------------------------------------- Surveyor
+
+variable "surveyor" {
+  description = <<-EOT
+    AWS backend of surveyor (prism, job-watcher, scanner jobs): the blob bucket for scan intake, job manifests and
+    scanner outputs. null (default) = none. Access: pod_identities.<key>.surveyor_data. cors_origins: console origins
+    allowed to PUT uploads through presigned URLs (empty = no CORS rule).
+  EOT
+  type = object({
+    blob_retention_days = optional(number, 90)
+    cors_origins        = optional(list(string), [])
   })
   default = null
 }
@@ -537,6 +627,10 @@ variable "pod_identities" {
       secret_prefixes_read   Secrets Manager name prefixes this role may read (get/describe)
       dynamodb_query         keys of dynamodb_tables whose apiKey-index this role may query
       saas_frontend_data     read/write the SaaS environment + guardrail tables (and their indexes) and put audit records
+      artifacts_read         read the console download artifacts bucket (coding-agent hook packages and manifests)
+      surveyor_data          read/write the surveyor blob bucket (var.surveyor)
+      pathfinder_data        use the pathfinder queues, streams and buckets (var.pathfinder) and invoke Bedrock models (as SaaS's pathfinder role)
+      bridge_data            Skywalker Bridge: put assembled traces under trace-pathfinder/sdk/ in the skywalker bucket and send to the pathfinder queue (needs var.pathfinder)
       cognito_admin          manage users in the Cognito user pools (console invites, SSO providers, role changes)
       ses_send               allow ses:SendEmail/SendRawEmail on identities in this account (connect email)
       bedrock_invoke         Bedrock model / inference-profile / project ARNs this role may bedrock:InvokeModel on (argus-v3 context review)
@@ -557,6 +651,10 @@ variable "pod_identities" {
     secret_prefixes_read = optional(list(string), [])
     dynamodb_query       = optional(list(string), [])
     saas_frontend_data   = optional(bool, false)
+    artifacts_read       = optional(bool, false)
+    pathfinder_data      = optional(bool, false)
+    surveyor_data        = optional(bool, false)
+    bridge_data          = optional(bool, false)
     bedrock_invoke       = optional(list(string), [])
     ses_send             = optional(bool, false)
     cognito_admin        = optional(bool, false)

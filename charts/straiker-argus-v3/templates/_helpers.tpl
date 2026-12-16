@@ -54,7 +54,7 @@ k8s.grafana.com/metrics.portNumber: "{{ .Values.argus.metrics.port }}"
   templates all four overlays before it builds anything, so this fails in seconds
   instead of at the end of a ten minute --atomic timeout.
 */ -}}
-{{- $envs := list "local" "dev" "staging" "production" -}}
+{{- $envs := list "local" "dev" "staging" "performance" "production" -}}
 {{- if not (has .Values.env $envs) -}}
 {{- fail (printf "env is %q, which is not a DeploymentEnv value (%s). SYS__ENV is validated at import, so every pod would CrashLoop -- note it is `staging` and `production`, not the `stage` and `prod` the v1 charts use." .Values.env (join "|" $envs)) -}}
 {{- end -}}

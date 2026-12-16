@@ -1,0 +1,19 @@
+{{- $c := .Values.straiker.policyconsumer }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "straiker.name" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+data:
+  POLICY_CONSUMER_PORT: {{ $c.port | int | quote }}
+  POLICY_CONSUMER_LOG_LEVEL: {{ $c.logLevel | quote }}
+  POLICY_CONSUMER_ENVIRONMENT: {{ $c.environment | quote }}
+  POLICY_CONSUMER_EXECUTE: {{ $c.execute | quote }}
+  POLICY_CONSUMER_REGISTRY_URL: {{ $c.registryURL | quote }}
+  POLICY_CONSUMER_NOTIFY_URL: {{ $c.notifyURL | quote }}
+  # Bus auth (non-secret). Brokers and SASL credentials come from the platform-secret.
+  POLICY_CONSUMER_BUS_TLS: {{ $c.bus.tls | default false | quote }}
+  POLICY_CONSUMER_BUS_SASL_MECHANISM: {{ $c.bus.sasl.mechanism | default "" | quote }}
+  POLICY_CONSUMER_BUS_SASL_REGION: {{ $c.bus.sasl.region | default "" | quote }}

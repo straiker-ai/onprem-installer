@@ -39,7 +39,9 @@ resource "aws_cognito_user_pool" "this" {
       for_each = var.cognito_invite_url != "" ? [1] : []
       content {
         email_subject = "Welcome to Straiker!"
-        email_message = "<p>You have been invited to Straiker.</p><p>Open <a href=\"${var.cognito_invite_url}\">${var.cognito_invite_url}</a> and sign in. If you sign in with a password, your username is {username} and your temporary password is {####}; you will be asked to choose a new one. If your company uses single sign-on, choose that option instead.</p>"
+        # The password sits alone in its own <code> block: nothing follows it on the line, so selecting it cannot
+        # pick up trailing punctuation. Sign in with the email address; {username} is only an internal id.
+        email_message = "<p>You have been invited to Straiker.</p><p>Open <a href=\"${var.cognito_invite_url}\">${var.cognito_invite_url}</a> and choose Sign in with email. Use your email address and this temporary password; you will be asked to choose a new one:</p><p><code>{####}</code></p><p>If your company uses single sign-on, choose that option instead. (Internal id: {username})</p>"
         sms_message   = "Your Straiker username is {username} and your temporary password is {####}. ${var.cognito_invite_url}"
       }
     }
@@ -80,6 +82,19 @@ resource "aws_cognito_user_pool" "this" {
     for_each = each.key == "main" && local.cognito_ses ? [] : [1]
     content {
       email_sending_account = "COGNITO_DEFAULT"
+    }
+  }
+
+  # The SaaS triggers (cognito_triggers.tf): claims, user resolution and the PAT exchange. Main pool only.
+  dynamic "lambda_config" {
+    for_each = each.key == "main" && local.triggers_on ? [1] : []
+    content {
+      pre_authentication             = aws_lambda_function.cognito_trigger["pre-authentication"].arn
+      pre_sign_up                    = aws_lambda_function.cognito_trigger["pre-sign-up"].arn
+      pre_token_generation           = aws_lambda_function.cognito_trigger["pre-token-generation"].arn
+      define_auth_challenge          = aws_lambda_function.cognito_trigger["define-auth-challenge"].arn
+      create_auth_challenge          = aws_lambda_function.cognito_trigger["create-auth-challenge"].arn
+      verify_auth_challenge_response = aws_lambda_function.cognito_trigger["verify-auth-challenge"].arn
     }
   }
 

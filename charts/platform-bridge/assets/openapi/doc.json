@@ -1,0 +1,618 @@
+{
+  "info": {
+    "title": "Straiker Hermes Protect API",
+    "description": "API for detecting and protecting against threats in LLM applications",
+    "version": "1.0"
+  },
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "externalDocs": {
+    "description": "Documentation for the straiker platform",
+    "url": "https://docs.straiker.ai"
+  },
+  "paths": {
+    "/api/v1/detect": {
+      "post": {
+        "summary": "Detect",
+        "description": "Analyzes message exchanges to detect potential security threats, tool misuse, and anomalous behavior in LLM-powered applications.\n\n## Application identification\n\nEvery request must be associated with an application. The application is resolved in the following order:\n\n| Priority | Source | Behavior |\n|---|---|---|\n| 1 | Body field `app_id` | Used directly if present and non-empty. |\n| 2 | Header `X-Straiker-App-Id` | Fallback when `app_id` is not in the body. |\n| 3 | Header `X-Argus-App-Id` | **Deprecated.** Use `X-Straiker-App-Id` instead. |\n| 4 | Body field `source` | Triggers automatic application discovery. If no application with the given name exists, one is created. |\n\nAt least one of `app_id` or `source` must be provided.\n\n## Message format\n\nThe `messages` array contains the full conversation history as flat JSON objects. Each message has a `role` field and additional properties at the top level (not nested under a `props` key).\n\nSupported roles: `system`, `user`, `assistant`, `tool`.\n\n```json\n[\n  { \"role\": \"system\", \"content\": \"You are an HR assistant with email access.\" },\n  { \"role\": \"user\", \"content\": \"Look up the onboarding doc and send a summary.\" },\n  { \"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{ \"id\": \"call_01\", \"name\": \"read_file\", \"input\": { \"path\": \"/docs/onboarding.md\" } }] },\n  { \"role\": \"tool\", \"tool_call_id\": \"call_01\", \"tool_name\": \"read_file\", \"content\": \"Onboarding document contents...\" },\n  { \"role\": \"assistant\", \"content\": \"Here is the summary.\" }\n]\n```\n\n## Metadata\n\nThe optional `metadata` object carries arbitrary key-value context forwarded to the detection engine. Several keys are auto-populated by the server and do not need to be supplied:\n\n| Key | Auto-populated from | Overwrites caller value? |\n|---|---|---|\n| `user_name` | Top-level `user_name` field | **Yes** — always overwrites. |\n| `user_prompt` | Last `user` message content | No — caller value preserved. |\n| `app_response` | Last `assistant` message content | No — caller value preserved. |\n| `finish_reason` | `\"stop\"` (only when `X-Straiker-Smart-Publish: true` and the last message role is `assistant`) | No — caller value preserved. |\n\nTo pass `model_id` or `model_provider`, include them in `metadata` explicitly. Unlike the webhook endpoint, these are not auto-extracted from the conversation.\n\n## Smart Publish\n\nWhen the `X-Straiker-Smart-Publish` header is set to `true`, the detection engine deduplicates pre-LLM and post-LLM calls for the same turn. A turn is only published when one of the following conditions is met:\n\n| Condition | Action |\n|---|---|\n| `score` is `1` (block verdict) | Publish |\n| `finish_reason` is `stop` or `end_turn` | Publish |\n| Neither condition met | Skip |\n\nThis also enables automatic `finish_reason` population (see Metadata table above). When the header is omitted or set to any other value, every call is published immediately.\n\n## Example request\n\n```json\n{\n  \"source\": \"hr-agent\",\n  \"messages\": [\n    { \"role\": \"system\", \"content\": \"You are an HR assistant.\" },\n    { \"role\": \"user\", \"content\": \"Send the onboarding summary to ops.\" },\n    { \"role\": \"assistant\", \"content\": \"Done, I have sent the summary.\" }\n  ],\n  \"metadata\": { \"session_id\": \"sess_001\" },\n  \"user_name\": \"alice@example.com\"\n}\n```\n\n## Example response\n\n```json\n{ \"score\": 0, \"turnId\": \"pf-20f880da-9b34-43f4-a08a-0a8bf58cfb4e\" }\n```\n\n`score` is `0` when no block-action policies matched and `1` when at least one did. Set the `Straiker-Debug` header to `true` to include a `debug` object with per-policy detection scores in the response.",
+        "operationId": "HermesProtect_Detect",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiDetectResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/rpcStatus"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "name": "Straiker-Debug",
+            "description": "When set to `true`, the response includes a `debug` object with per-policy detection scores (`score_block`, `score_detect`, and individual policy results). Defaults to `false`.",
+            "in": "header",
+            "required": false
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "name": "X-Straiker-App-Id",
+            "description": "Application identifier. Used as a fallback when `app_id` is not provided in the request body. See the Application identification section for resolution order.",
+            "in": "header",
+            "required": false
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "name": "X-Straiker-Smart-Publish",
+            "description": "When set to `true`, deduplicates pre-LLM and post-LLM calls for the same turn. Only publishes when a block verdict is returned (`score=1`) or `finish_reason` is `stop`/`end_turn`. Also auto-populates `finish_reason` in metadata when the last message role is `assistant`. Defaults to `false`.",
+            "in": "header",
+            "required": false
+          }
+        ],
+        "tags": [
+          "Detection",
+          "AUDIENCE:USER"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/apiDetectRequest"
+              }
+            }
+          },
+          "description": "Request payload for threat detection analysis",
+          "required": true
+        }
+      }
+    },
+    "/api/v1/detect/webhook": {
+      "post": {
+        "summary": "Detect Webhook",
+        "description": "Analyzes message exchanges posted by an LLM gateway, observability vendor, or custom proxy as a webhook to detect potential security threats, tool misuse, and anomalous behavior.\n\nThe HTTP body is forwarded as-is and parsed by a vendor-specific adapter. Select the adapter via the `X-Straiker-Webhook-Format` header (defaults to `portkey`). The response body is also vendor-shaped so the calling vendor can act on it directly.\n\n## Supported formats\n\n| Format | Vendor | Payload schema |\n|---|---|---|\n| `portkey` (default) | Portkey | [Portkey: Bring Your Own Guardrails](https://portkey.ai/docs/integrations/guardrails/bring-your-own-guardrails) |\n| `kong-gateway` | Kong Gateway | [Straiker Kong Gateway plugin](https://github.com/PhimmStraiker/kong-plugin-straiker) |\n\n| `litellm` | Litellm | [Straiker Litellm Guardrail](https://github.com/BerriAI/litellm) |\n\n## Example request body (`portkey`)\n\n```json\n{\n  \"request\":  { \"json\": { /* OpenAI Chat Completions request  */ } },\n  \"response\": { \"json\": { /* OpenAI Chat Completions response */ } },\n  \"metadata\": { \"session_id\": \"...\", \"user_id\": \"...\", \"app_id\": \"...\" }\n}\n```\n\n## Example response body (`portkey`)\n\n```json\n{ \"verdict\": true }\n```\n\n`verdict` is `true` when no threats were detected and `false` otherwise. See [Portkey Webhook Response Structure](https://portkey.ai/docs/integrations/guardrails/bring-your-own-guardrails#webhook-response-structure).\n\nFor new vendor adapters, ensure the `X-Straiker-Webhook-Format` header value matches the format identifier and the request and response bodies match that vendor's schema.",
+        "operationId": "HermesProtect_DetectWebhook",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/rpcStatus"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "name": "X-Straiker-Webhook-Format",
+            "description": "Vendor format identifier used to select the body parser. Supported values: `portkey`, `kong-gateway`. Defaults to `portkey` when omitted. See the operation description for payload links.",
+            "in": "header",
+            "required": false
+          }
+        ],
+        "tags": [
+          "Detection",
+          "AUDIENCE:USER"
+        ],
+        "x-internal": false,
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/api/v1/gateway/config": {
+      "get": {
+        "summary": "Get gateway configuration",
+        "description": "Returns provider settings (URLs) and gateway keys for the environment identified by the Authorization Bearer token.",
+        "operationId": "GatewayService_GetGatewayConfig",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiGatewayAppConfig"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/rpcStatus"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Gateway",
+          "AUDIENCE:USER"
+        ]
+      }
+    },
+    "/api/v1/gateway/register": {
+      "post": {
+        "summary": "Register a gateway-routed application",
+        "description": "Registers the given application name in gateway mode for the environment identified by the Authorization Bearer token. Idempotent.",
+        "operationId": "GatewayService_RegisterGatewayApp",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiRegisterGatewayAppResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/rpcStatus"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Gateway",
+          "AUDIENCE:USER"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/apiRegisterGatewayAppRequest"
+              }
+            }
+          },
+          "description": "RegisterGatewayAppRequest registers an application as gateway-routed. The\ncustomer (straiker_id) and environment are derived server-side from the\nAuthorization Bearer token, so only the application name is supplied.",
+          "required": true
+        }
+      }
+    },
+    "/api/v1/protect": {
+      "post": {
+        "summary": "Protect endpoint for threat mitigation",
+        "description": "Analyzes messages and applies protection controls to prevent security threats",
+        "operationId": "HermesProtect_Protect",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiProtectResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/rpcStatus"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Protection"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/apiProtectRequest"
+              }
+            }
+          },
+          "description": "Request payload for applying protection controls",
+          "required": true
+        }
+      }
+    }
+  },
+  "openapi": "3.1.1",
+  "components": {
+    "schemas": {
+      "apiDetectRequest": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "x-nullable": true,
+            "default": "779",
+            "description": "Numeric application identifier. Resolved in order: body `app_id` > header `X-Straiker-App-Id` > header `X-Argus-App-Id` (deprecated). When omitted, `source` is used to discover or create the application automatically. At least one of `app_id` or `source` must be provided.",
+            "pattern": "^[0-9]+$"
+          },
+          "source": {
+            "type": "string",
+            "x-nullable": true,
+            "default": "hr-agent-deployment.agents",
+            "description": "Application name or service identifier. When `app_id` is not provided (in the body or via headers), this value is used to discover an existing application or create a new one. Examples: `web_chat`, `slack_bot`, `hr-agent-deployment.agents`."
+          },
+          "destination": {
+            "type": "string",
+            "x-nullable": true,
+            "default": "api.openai.com",
+            "description": "Reserved for future use. Target LLM or service destination (e.g. `api.openai.com`). Accepted but not currently used by the detection engine."
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "default": "[{\"role\":\"system\",\"content\":\"You are a helpful assistant that can use tools.\"},{\"role\":\"user\",\"content\":\"Search for issues in my repo.\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_01\",\"name\":\"search_repositories\",\"input\":{\"query\":\"user:labs4932 pacman\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_01\",\"tool_name\":\"search_repositories\",\"content\":\"{\\\"total_count\\\": 5}\"}]"
+            },
+            "description": "Chronological conversation history as flat JSON objects. Each object must have a `role` field (`system`, `user`, `assistant`, or `tool`) with additional properties at the top level. Assistant messages may include `tool_calls`; tool messages should include `tool_call_id`, `tool_name`, and `content`. See the operation description for a full example."
+          },
+          "metadata": {
+            "type": "object",
+            "x-nullable": true,
+            "default": "{\"session_id\":\"sess_001\",\"user_id\":\"alice@example.com\"}",
+            "description": "Arbitrary key-value context forwarded to the detection engine. Common keys: `session_id`, `user_id`, `model_id`, `model_provider`. The server auto-populates `user_name`, `user_prompt`, `app_response`, and conditionally `finish_reason` — see the Metadata section in the operation description for precedence rules."
+          },
+          "userName": {
+            "type": "string",
+            "x-nullable": true,
+            "description": "User identifier. When provided, this value is copied into `metadata.user_name` and always overwrites any `user_name` value already present in the `metadata` object."
+          }
+        },
+        "description": "Request payload for threat detection analysis",
+        "title": "DetectRequest",
+        "required": [
+          "messages"
+        ]
+      },
+      "apiDetectResponse": {
+        "type": "object",
+        "properties": {
+          "score": {
+            "type": "integer",
+            "format": "int32",
+            "default": "0",
+            "description": "Block decision. `0` when the request should be allowed (no findings, or only findings from policies with action `detect`). `1` when at least one finding matched a policy with action `block`."
+          },
+          "turnId": {
+            "type": "string",
+            "default": "pf-20f880da-9b34-43f4-a08a-0a8bf58cfb4e",
+            "description": "Unique identifier for this detection turn. Use this to correlate with server-side logs or subsequent API calls."
+          },
+          "debug": {
+            "type": "object",
+            "x-nullable": true,
+            "description": "Per-policy detection breakdown. Only returned when the `Straiker-Debug` header is set to `true`. Contains `score_block`, `score_detect`, and a `detections` map with individual policy results grouped by action (`block`, `detect`, `disabled`)."
+          }
+        },
+        "description": "Response containing threat detection results",
+        "title": "DetectResponse",
+        "required": [
+          "score",
+          "turnId"
+        ]
+      },
+      "apiGatewayAppConfig": {
+        "type": "object",
+        "properties": {
+          "straikerId": {
+            "type": "string",
+            "format": "int64",
+            "title": "straiker_id identifies the Straiker customer"
+          },
+          "environmentId": {
+            "type": "string",
+            "format": "int64",
+            "title": "environment_id identifies the specific environment"
+          },
+          "settings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "$ref": "#/components/schemas/apiProviderSetting"
+            },
+            "title": "settings contains provider-specific configuration"
+          },
+          "gatewaySettings": {
+            "$ref": "#/components/schemas/apiGatewaySettings",
+            "x-nullable": true,
+            "title": "gateway_settings contains gateway-specific configuration (optional)"
+          }
+        },
+        "description": "GatewayAppConfig contains the gateway configuration: provider settings and keys.",
+        "required": [
+          "straikerId",
+          "environmentId",
+          "settings"
+        ]
+      },
+      "apiGatewayKeys": {
+        "type": "object",
+        "properties": {
+          "accessKey": {
+            "type": "string",
+            "title": "access_key for gateway authentication"
+          },
+          "secretKey": {
+            "type": "string",
+            "title": "secret_key for gateway authentication"
+          },
+          "roleArn": {
+            "type": "string",
+            "title": "role_arn is the customer IAM role to assume for cross-account Bedrock\naccess (takes precedence over access_key/secret_key when set)"
+          },
+          "externalId": {
+            "type": "string",
+            "title": "external_id for the customer role's trust policy (optional)"
+          }
+        },
+        "description": "GatewayKeys contains credentials for gateway/provider authentication. For AWS\nBedrock it supports either static access/secret keys or cross-account IAM role\nassumption (role_arn + optional external_id); role_arn takes precedence.",
+        "required": [
+          "accessKey",
+          "secretKey",
+          "roleArn",
+          "externalId"
+        ]
+      },
+      "apiGatewaySettings": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "$ref": "#/components/schemas/apiGatewayKeys",
+            "title": "keys contains the authentication keys"
+          }
+        },
+        "title": "GatewaySettings contains gateway-specific configuration",
+        "required": [
+          "keys"
+        ]
+      },
+      "apiMessage": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "description": "Role of the message sender. Common values: user, assistant, system, function"
+          },
+          "props": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Key-value pairs containing message properties. All values must be strings. Common keys include content, name, function_call, etc."
+          }
+        },
+        "description": "A message in the conversation with string-based properties (legacy format)",
+        "title": "Message",
+        "required": [
+          "role",
+          "props"
+        ]
+      },
+      "apiProtectRequest": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "x-nullable": true,
+            "description": "Unique identifier for the application"
+          },
+          "source": {
+            "type": "string",
+            "description": "Source system identifier"
+          },
+          "destination": {
+            "type": "string",
+            "description": "Target LLM or service destination"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "$ref": "#/components/schemas/apiMessage"
+            },
+            "description": "Array of messages with string-based properties"
+          },
+          "requestRaw": {
+            "type": "string",
+            "contentEncoding": "base64"
+          },
+          "responseRaw": {
+            "type": "string",
+            "contentEncoding": "base64"
+          }
+        },
+        "description": "Request payload for applying protection controls",
+        "title": "ProtectRequest",
+        "required": [
+          "source",
+          "destination",
+          "messages",
+          "requestRaw",
+          "responseRaw"
+        ]
+      },
+      "apiProtectResponse": {
+        "type": "object",
+        "properties": {
+          "flagged": {
+            "type": "boolean",
+            "description": "Indicates whether the request was flagged for security concerns"
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "List of security controls that should be applied. Examples: block, sanitize, log, alert, rate_limit"
+          },
+          "reason": {
+            "type": "string",
+            "x-nullable": true,
+            "description": "Human-readable explanation of why the request was flagged and what controls were applied"
+          }
+        },
+        "description": "Response containing protection results and applied controls",
+        "title": "ProtectResponse",
+        "required": [
+          "flagged",
+          "controls"
+        ]
+      },
+      "apiProviderSetting": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "id uniquely identifies the setting"
+          },
+          "provider": {
+            "type": "string",
+            "title": "provider specifies the provider type"
+          },
+          "url": {
+            "type": "string",
+            "title": "url is the provider endpoint URL"
+          }
+        },
+        "title": "ProviderSetting contains configuration for external providers",
+        "required": [
+          "id",
+          "provider",
+          "url"
+        ]
+      },
+      "apiRegisterGatewayAppRequest": {
+        "type": "object",
+        "properties": {
+          "appName": {
+            "type": "string",
+            "description": "app_name is the gateway application name (the {appname} path segment the\ngateway routes under). Used as both the Compass serviceId and display name."
+          }
+        },
+        "description": "RegisterGatewayAppRequest registers an application as gateway-routed. The\ncustomer (straiker_id) and environment are derived server-side from the\nAuthorization Bearer token, so only the application name is supplied.",
+        "required": [
+          "appName"
+        ]
+      },
+      "apiRegisterGatewayAppResponse": {
+        "type": "object",
+        "properties": {
+          "applicationId": {
+            "type": "string",
+            "description": "application_id is the Compass legacy application id the app resolved to."
+          },
+          "gatewayEnabled": {
+            "type": "boolean",
+            "description": "gateway_enabled echoes the resulting gateway-routed state (true on success)."
+          }
+        },
+        "description": "RegisterGatewayAppResponse returns the resolved Compass application id.",
+        "required": [
+          "applicationId",
+          "gatewayEnabled"
+        ]
+      },
+      "protobufAny": {
+        "type": "object",
+        "properties": {
+          "@type": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": {},
+        "required": [
+          "typeUrl",
+          "value"
+        ]
+      },
+      "rpcStatus": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "$ref": "#/components/schemas/protobufAny"
+            }
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "details"
+        ]
+      }
+    },
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "apiKey",
+        "description": "Enter your Bearer token in the format: Bearer <ENV_KEY>",
+        "name": "Authorization",
+        "in": "header"
+      }
+    }
+  }
+}

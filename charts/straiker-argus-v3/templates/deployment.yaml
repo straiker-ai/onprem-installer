@@ -145,6 +145,9 @@ spec:
           value: {{ .Values.argus.grid.topicEvents | quote }}
         - name: SYS__GRID__TOPIC_FINDINGS
           value: {{ .Values.argus.grid.topicFindings | quote }}
+        # `policy.turns`, for the platform's policy-consumer. Empty keeps it off.
+        - name: SYS__GRID__TOPIC_TURNS
+          value: {{ .Values.argus.grid.topicTurns | default "" | quote }}
         - name: SYS__GRID__SASL_MECHANISM
           value: {{ .Values.argus.grid.saslMechanism | quote }}
         - name: SYS__GRID__REGION

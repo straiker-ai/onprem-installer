@@ -1,0 +1,180 @@
+{
+  "detect_api_version": "v3",
+  "agents": [
+    {
+      "slug": "claude_code",
+      "label": "Claude Code",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "51389e04703b6ea4645a8e103208e7c2e3ddc964db2f21b0a14894098ff16476",
+          "size": 24351,
+          "key": "coding_agents/v3/claude_code/mac/v0.1.16.zip",
+          "filename": "straiker-claude-code-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "e4976cafc290f01143f68d2c5237173c73079cb79f48cfd89f783d82e2182bd0",
+          "size": 24826,
+          "key": "coding_agents/v3/claude_code/windows/v0.1.16.zip",
+          "filename": "straiker-claude-code-windows-v0.1.16-v3.zip"
+        }
+      ]
+    },
+    {
+      "slug": "codex",
+      "label": "Codex",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "960e2accc26e08773aa8e0dc5b0d79793bf4980d91c1548df00cb1e0806e9484",
+          "size": 30589,
+          "key": "coding_agents/v3/codex/mac/v0.1.16.zip",
+          "filename": "straiker-codex-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "6134e863472a765049371904afbb653e60c5f0f3ea737625fa81e011205a527d",
+          "size": 27680,
+          "key": "coding_agents/v3/codex/windows/v0.1.16.zip",
+          "filename": "straiker-codex-windows-v0.1.16-v3.zip"
+        }
+      ]
+    },
+    {
+      "slug": "cursor",
+      "label": "Cursor",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "31c65e5ddb41852eb5171b6d6b616f45565ff03db88a937a3df57aea559425b6",
+          "size": 26566,
+          "key": "coding_agents/v3/cursor/mac/v0.1.16.zip",
+          "filename": "straiker-cursor-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "705ec5969f9597150927738a45991947781571e19073d753dc31215987f6e65a",
+          "size": 25750,
+          "key": "coding_agents/v3/cursor/windows/v0.1.16.zip",
+          "filename": "straiker-cursor-windows-v0.1.16-v3.zip"
+        }
+      ]
+    },
+    {
+      "slug": "devin",
+      "label": "Devin",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "083485093a5cb00bf67fc73dcc0a2654278862b9bbb9d8afdff31f401784e0f2",
+          "size": 10186,
+          "key": "coding_agents/v3/devin/mac/v0.1.16.zip",
+          "filename": "straiker-devin-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "3d048c52f1d280b7ef1b1891d309d7fc0fb88b2573b5bff45293bb18635d4fc7",
+          "size": 13425,
+          "key": "coding_agents/v3/devin/windows/v0.1.16.zip",
+          "filename": "straiker-devin-windows-v0.1.16-v3.zip"
+        }
+      ]
+    },
+    {
+      "slug": "github_copilot",
+      "label": "GitHub Copilot",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "2836bba8b38a889398490769ab6660d2a43fdb327fd22ef17426565134c9fdcb",
+          "size": 39815,
+          "key": "coding_agents/v3/github_copilot/mac/v0.1.16.zip",
+          "filename": "straiker-github-copilot-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "6d06bee29cbd5f23f4e10e8768728bb55c7b102f31683b0195a17da2a7847988",
+          "size": 32697,
+          "key": "coding_agents/v3/github_copilot/windows/v0.1.16.zip",
+          "filename": "straiker-github-copilot-windows-v0.1.16-v3.zip"
+        }
+      ]
+    },
+    {
+      "slug": "opencode",
+      "label": "OpenCode",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "9d0bc8e6d4e0d6c7b763fcfe890c8901a0ab6e809939d76063eda6f54acad802",
+          "size": 81618,
+          "key": "coding_agents/v3/opencode/mac/v0.1.16.zip",
+          "filename": "straiker-opencode-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "0e323bd4ef3ca582a53bc7e6776cf0d162f0ec1e33ed146eeeca5c701ea77c29",
+          "size": 53001,
+          "key": "coding_agents/v3/opencode/windows/v0.1.16.zip",
+          "filename": "straiker-opencode-windows-v0.1.16-v3.zip"
+        }
+      ]
+    },
+    {
+      "slug": "windsurf",
+      "label": "Cascade (Legacy)",
+      "platforms": [
+        {
+          "slug": "mac",
+          "label": "Mac",
+          "version": "v0.1.16",
+          "sha256": "00126acdb8ae9832bb7f7b4c1058ba647bc307a113ba12e4b76ba488bd7614b0",
+          "size": 23753,
+          "key": "coding_agents/v3/windsurf/mac/v0.1.16.zip",
+          "filename": "straiker-windsurf-mac-v0.1.16-v3.zip"
+        },
+        {
+          "slug": "windows",
+          "label": "Windows",
+          "version": "v0.1.16",
+          "sha256": "064c0470a4e8621dee242bd5e6c4e689210cfe75e6533f8ad679865debba107d",
+          "size": 20969,
+          "key": "coding_agents/v3/windsurf/windows/v0.1.16.zip",
+          "filename": "straiker-windsurf-windows-v0.1.16-v3.zip"
+        }
+      ]
+    }
+  ],
+  "composite": {
+    "version": "v0.1.16",
+    "sha256": "239698070fd26ca271be2ed34567c459b58e591f7c52171fe58f0771aa3a1fb8",
+    "size": 440400,
+    "key": "coding_agents/v3/composite/v0.1.16.zip",
+    "filename": "straiker-coding-tools-composite-v0.1.16-v3.zip"
+  }
+}

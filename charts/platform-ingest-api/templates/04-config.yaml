@@ -1,0 +1,95 @@
+{{- if .Values.straiker.ingestapi.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "straiker.name" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    port: {{ .Values.straiker.ingestapi.port }}
+    log_level: {{ .Values.straiker.ingestapi.logLevel }}
+    environment: {{ .Values.straiker.environment }}
+    check_webhook_signature: {{ .Values.straiker.ingestapi.checkWebhookSignature }}
+
+    sqs:
+      queue_url: "{{ .Values.straiker.ingestapi.sqs.queueUrl }}"
+      region: "{{ .Values.straiker.ingestapi.sqs.region }}"
+      visibility_timeout: "{{ .Values.straiker.ingestapi.sqs.visibilityTimeout }}"
+      workers: {{ .Values.straiker.ingestapi.sqs.workers }}
+
+    otlp:
+      endpoint: "{{ .Values.straiker.ingestapi.otlp.endpoint }}"
+      platform_internal_enabled: {{ .Values.straiker.ingestapi.otlp.platformInternalEnabled | default false }}
+
+    compass:
+      url: "{{ .Values.straiker.ingestapi.compass.url }}"
+
+    cognito:
+      token_url: "{{ .Values.straiker.ingestapi.cognito.tokenUrl }}"
+
+    internal_api:
+      service: "{{ .Values.straiker.ingestapi.internalApi.service }}"
+
+    z3:
+      url: "{{ .Values.straiker.ingestapi.z3.url }}"
+      timeout: {{ .Values.straiker.ingestapi.z3.timeout }}
+      scope: "{{ .Values.straiker.ingestapi.z3.scope }}"
+
+    falcon:
+      url: "{{ .Values.straiker.ingestapi.falcon.url }}"
+      timeout: {{ .Values.straiker.ingestapi.falcon.timeout }}
+      scope: "{{ .Values.straiker.ingestapi.falcon.scope }}"
+
+    policy_api:
+      url: "{{ .Values.straiker.ingestapi.policyApi.url }}"
+      scope: "{{ .Values.straiker.ingestapi.policyApi.scope }}"
+
+    m365:
+      enabled: {{ .Values.straiker.ingestapi.m365.enabled }}
+
+    agent_scanner:
+      url: "{{ .Values.straiker.ingestapi.agentScanner.url }}"
+      scope: "{{ .Values.straiker.ingestapi.agentScanner.scope }}"
+
+    swatchd:
+      enabled: {{ .Values.straiker.ingestapi.swatchd.enabled }}
+      s3_bucket: "{{ .Values.straiker.ingestapi.swatchd.s3Bucket }}"
+      s3_region: "{{ .Values.straiker.ingestapi.swatchd.s3Region }}"
+      max_decompressed_bytes: {{ .Values.straiker.ingestapi.swatchd.maxDecompressedBytes | int64 }}
+
+    sentry:
+      enabled: {{ .Values.straiker.ingestapi.sentry.enabled }}
+      s3_bucket: "{{ .Values.straiker.ingestapi.sentry.s3Bucket }}"
+      s3_region: "{{ .Values.straiker.ingestapi.sentry.s3Region }}"
+      max_upload_bytes: {{ .Values.straiker.ingestapi.sentry.maxUploadBytes | int64 }}
+      registry_url: "{{ .Values.straiker.ingestapi.sentry.registryUrl }}"
+      events:
+        enabled: {{ .Values.straiker.ingestapi.sentry.events.enabled }}
+        brokers: "{{ .Values.straiker.ingestapi.sentry.events.brokers }}"
+        topic: "{{ .Values.straiker.ingestapi.sentry.events.topic }}"
+        region: "{{ .Values.straiker.ingestapi.sentry.events.region }}"
+        timeout_seconds: {{ .Values.straiker.ingestapi.sentry.events.timeoutSeconds }}
+        batch_size: {{ .Values.straiker.ingestapi.sentry.events.batchSize }}
+
+    s3_dump:
+      enabled: {{ .Values.straiker.ingestapi.s3Dump.enabled }}
+      bucket: "{{ .Values.straiker.ingestapi.s3Dump.bucket }}"
+      region: "{{ .Values.straiker.ingestapi.s3Dump.region }}"
+      prefix: "{{ .Values.straiker.ingestapi.s3Dump.prefix }}"
+
+    bedrock:
+      straiker_assumer_role_arn: "{{ .Values.straiker.ingestapi.bedrock.straikerAssumerRoleArn }}"
+
+    log_ingest:
+      max_object_bytes: {{ .Values.straiker.ingestapi.logIngest.maxObjectBytes | int64 }}
+
+    argus:
+      url: "{{ .Values.straiker.ingestapi.argus.url | default "" }}"
+
+    posthog:
+      api_key: ""
+      personal_api_key: ""
+      endpoint: "{{ .Values.straiker.ingestapi.posthog.endpoint | default "" }}"
+{{- end }}

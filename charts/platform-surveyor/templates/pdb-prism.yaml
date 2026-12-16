@@ -1,0 +1,14 @@
+{{- if .Values.prism.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: prism
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "prism.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.prism.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "prism.selectorLabels" . | nindent 6 }}
+{{- end }}

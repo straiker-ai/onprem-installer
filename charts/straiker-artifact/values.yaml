@@ -92,54 +92,98 @@ imageMirror:
       tag: v0.2.2
       destRepository: straiker/kev-lw-server
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/frontend
-      tag: onprem-v2026.11.8-rc8
+      tag: onprem-v2026.12.0-saas-dynamo4
       destRepository: straiker/frontend
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/frontend-migrate
-      tag: onprem-v2026.11.8-rc8
+      tag: onprem-v2026.12.0
       destRepository: straiker/frontend-migrate
     # Argus v3 engine (feature/argus-v3 head), the only Argus engine on-prem (v1 was removed).
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/argus
-      tag: v3-42f20012839da1ebf91d9b9603b3892381029e1c
+      tag: v3-5abf1e0736bf23f04905998dcf423bfe2ae6eace
       destRepository: straiker/argus
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/iris
-      tag: onprem-v2026.11.18
+      tag: onprem-v2026.12.0
       destRepository: straiker/iris
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/api-gateway
-      tag: v2.3.13-rc3
+      tag: v2026.12.0
       destRepository: straiker/api-gateway
+    # Pathfinder suite, surveyor and the Skywalker bridge (--pathfinder / --surveyor). ingest-api and agent-scanner keep their chart image
+    # names (3p-*), so they are renamed on the way in.
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/pathfinder
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/pathfinder
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/ingest-api
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/3p-ingest-api
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/agent-scanner
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/3p-agent-scanner
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/agent-scanner-migrations
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/agent-scanner-migrations
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/prism
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/prism
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/job-watcher
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/job-watcher
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/fingerprint
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/fingerprint
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/mcp-scanner
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/mcp-scanner
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/llm-model-scanner
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/llm-model-scanner
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/skill-scanner
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/skill-scanner
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/bridge
+      tag: "onprem-v2026.12.0"
+      destRepository: straiker/bridge
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/envoyproxy/envoy
+      tag: "v1.39.1"
+      destRepository: envoyproxy/envoy
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/foundation
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/foundation
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/foundation-migrations
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/foundation-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/registry
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/registry
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/registry-migrations
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/registry-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/databridge
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/databridge
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/databridge-migrations
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/databridge-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/grid
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/grid
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/grid-migrations
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/grid-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/portico
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/portico
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/connect
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/connect
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/connect-migrations
-      tag: v2026.11.17.4
+      tag: v2026.12.0
       destRepository: straiker/connect-migrations
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/policy-consumer
+      tag: v2026.12.2
+      destRepository: straiker/policy-consumer
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/straiker/policy-consumer-migrations
+      tag: v2026.12.2
+      destRepository: straiker/policy-consumer-migrations
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/clickhouse/clickhouse-server
       tag: "25.8"
       destRepository: clickhouse/clickhouse-server

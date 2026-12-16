@@ -74,6 +74,8 @@ data:
   REGISTRY_DIRECTORY_REFRESH_HOURS: {{ .Values.straiker.registry.directory.refreshHours | default 24 | quote }}
   REGISTRY_OPENSHELL_SWEEP_HOURS: {{ .Values.straiker.registry.openshell.sweepHours | quote }}
   REGISTRY_DATABRICKS_SWEEP_HOURS: {{ .Values.straiker.registry.databricks.sweepHours | quote }}
+  REGISTRY_SNOWFLAKE_SWEEP_HOURS: {{ .Values.straiker.registry.snowflake.sweepHours | quote }}
+  REGISTRY_DEFENDER_SWEEP_HOURS: {{ .Values.straiker.registry.defender.sweepHours | quote }}
   REGISTRY_SCAN_URL: {{ .Values.straiker.registry.scan.url | quote }}
   REGISTRY_SCAN_TIMEOUT_MS: {{ .Values.straiker.registry.scan.timeoutMs | quote }}
   REGISTRY_SCAN_ORCHESTRATOR_ENABLED: {{ .Values.straiker.registry.scan.orchestratorEnabled | quote }}
@@ -85,6 +87,15 @@ data:
   # Opposite zero-sense to MAX_IN_FLIGHT above: 0 here means NO per-tenant limit, with the
   # fleet cap still the backstop on spend.
   REGISTRY_SCAN_MAX_PER_TENANT_IN_FLIGHT: {{ .Values.straiker.registry.scan.maxPerTenantInFlight | quote }}
+  # Server-side queue for uploaded scans: accepted into the staging bucket and released to
+  # the engine as capacity frees, instead of refused at the per-tenant cap. Off unless the
+  # bucket exists (infra: create_scan_uploads_bucket) and platform-sa can use it.
+  REGISTRY_SCAN_UPLOAD_QUEUE_ENABLED: {{ .Values.straiker.registry.scan.uploadQueue.enabled | quote }}
+  REGISTRY_SCAN_UPLOAD_QUEUE_BUCKET: {{ .Values.straiker.registry.scan.uploadQueue.bucket | quote }}
+  REGISTRY_SCAN_UPLOAD_QUEUE_REGION: {{ .Values.straiker.registry.scan.uploadQueue.region | quote }}
+  REGISTRY_SCAN_UPLOAD_QUEUE_MAX_QUEUED_PER_TENANT: {{ .Values.straiker.registry.scan.uploadQueue.maxQueuedPerTenant | quote }}
+  REGISTRY_SCAN_UPLOAD_QUEUE_STAGED_TTL_HOURS: {{ .Values.straiker.registry.scan.uploadQueue.stagedTtlHours | quote }}
+  REGISTRY_SCAN_UPLOAD_QUEUE_DRAIN_ONLY: {{ .Values.straiker.registry.scan.uploadQueue.drainOnly | default false | quote }}
   # Event bus (agent-config producer): non-secret transport/auth knobs. The
   # broker list (REGISTRY_BUS_BROKERS) and any SCRAM creds come from platform-secret;
   # empty brokers disables the producer. TLS + aws_msk_iam target MSK; the zero
@@ -93,6 +104,8 @@ data:
   REGISTRY_BUS_SASL_MECHANISM: {{ .Values.straiker.registry.bus.sasl.mechanism | default "" | quote }}
   REGISTRY_BUS_SASL_REGION: {{ .Values.straiker.registry.bus.sasl.region | default "" | quote }}
   REGISTRY_TOPICS_AGENT_CONFIG: {{ .Values.straiker.registry.topics.agentConfig | quote }}
+  REGISTRY_TOPICS_POLICY_RULES: {{ .Values.straiker.registry.topics.policyRules | default "" | quote }}
+  REGISTRY_TOPICS_POLICY_DIRECTIVES: {{ .Values.straiker.registry.topics.policyDirectives | default "" | quote }}
   REGISTRY_M365_REDIRECT_URI: {{ .Values.straiker.registry.m365.redirectUri | default "" | quote }}
   REGISTRY_M365_DATAVERSE_REDIRECT_URI: {{ .Values.straiker.registry.m365.dataverseRedirectUri | default "" | quote }}
   REGISTRY_M365_NOTIFICATION_URL: {{ .Values.straiker.registry.m365.notificationUrl | default "" | quote }}
@@ -102,6 +115,11 @@ data:
   REGISTRY_M365_MAINTENANCE_INTERVAL_SECONDS: {{ .Values.straiker.registry.m365.maintenanceIntervalSeconds | default 10800 | quote }}
   REGISTRY_AWS_ONBOARD_ASSUMER_ROLE_ARN: {{ .Values.straiker.registry.awsOnboard.assumerRoleArn | default "" | quote }}
   REGISTRY_AWS_ONBOARD_BEDROCK_IAM_ROLE_TEMPLATE_URL: {{ .Values.straiker.registry.awsOnboard.bedrockIamRoleTemplateUrl | default "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-iam.yaml" | quote }}
+  REGISTRY_AWS_ONBOARD_TEMPLATES_BUCKET: {{ .Values.straiker.registry.awsOnboard.templatesBucket | default "" | quote }}
+  REGISTRY_AWS_ONBOARD_TEMPLATES_REGION: {{ .Values.straiker.registry.awsOnboard.templatesRegion | default "" | quote }}
+  REGISTRY_AWS_ONBOARD_TEMPLATES_RELEASE: {{ .Values.straiker.registry.awsOnboard.templatesRelease | default "" | quote }}
+  REGISTRY_AWS_ONBOARD_BEDROCK_ASCEND_ROLE_TEMPLATE_URL: {{ .Values.straiker.registry.awsOnboard.bedrockAscendRoleTemplateUrl | default "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-ascend.yaml" | quote }}
+  REGISTRY_AWS_ONBOARD_BEDROCK_DEFEND_ROLE_TEMPLATE_URL: {{ .Values.straiker.registry.awsOnboard.bedrockDefendRoleTemplateUrl | default "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-defend.yaml" | quote }}
   REGISTRY_AWS_ONBOARD_BEDROCK_IAM_USER_TEMPLATE_URL: {{ .Values.straiker.registry.awsOnboard.bedrockIamUserTemplateUrl | default "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-bedrock-iam-user.yaml" | quote }}
   REGISTRY_AWS_ONBOARD_LOG_INGEST_TEMPLATE_URL: {{ .Values.straiker.registry.awsOnboard.logIngestTemplateUrl | default "https://straiker-pac-dev.s3.us-east-1.amazonaws.com/cft/straiker-log-ingest-s3-reader.yaml" | quote }}
   REGISTRY_ENCRYPTION_BUCKET: {{ .Values.straiker.registry.encryption.bucket | default "" | quote }}

@@ -2,6 +2,10 @@
 {{- $c := .Values.straiker.connect }}
 {{- $otel := $c.observability.otel }}
 {{- $otelEnabled := $otel.enabled | default true }}
+{{- $prom := $c.observability.prometheus | default dict }}
+{{- if $prom.enabled }}
+{{- $_ := required "straiker.connect.observability.prometheus.port is required when prometheus.enabled is true" $prom.port }}
+{{- end }}
 {{- $connectURL := $c.notify.connectURL | default (printf "http://%s-connect" (include "straiker.name" $top)) }}
 {{- range $role, $cfg := $c.roles }}
 {{- if $cfg.enabled }}
@@ -32,6 +36,13 @@ spec:
         app.straiker.io/app: connect
         app.straiker.io/role: {{ $role }}
         {{- include "straiker.labels" $top | nindent 8 }}
+      {{- if $prom.enabled }}
+      annotations:
+        # Discovered by the cluster's grafana-k8s-monitoring Alloy.
+        k8s.grafana.com/scrape: "true"
+        k8s.grafana.com/metrics.portNumber: {{ $prom.port | quote }}
+        k8s.grafana.com/metrics.path: "/metrics"
+      {{- end }}
     spec:
       serviceAccountName: {{ $c.serviceAccount.name }}
       {{- if $c.image.imagePullSecrets }}
@@ -46,6 +57,11 @@ spec:
             - name: http
               containerPort: {{ $c.port }}
               protocol: TCP
+            {{- if $prom.enabled }}
+            - name: metrics
+              containerPort: {{ $prom.port }}
+              protocol: TCP
+            {{- end }}
           image: "{{ $c.image.registry }}/{{ $c.image.name }}:{{ $c.image.version }}"
           imagePullPolicy: {{ $c.image.pullPolicy }}
           livenessProbe:
@@ -72,7 +88,8 @@ spec:
             # secrets. Holds CONNECT_DATABASE_CONNECTION_STRING,
             # NOTIFY_DATABASE_CONNECTION_STRING, PLATFORM_INTERNAL_S2S_API_KEY,
             # NOTIFY_BUS_BROKERS / _SASL_USERNAME / _SASL_PASSWORD, and
-            # CONNECT_OAUTH_STATE_SECRET / _SLACK_CLIENT_SECRET.
+            # CONNECT_OAUTH_STATE_SECRET / _SLACK_CLIENT_SECRET /
+            # _TEAMS_CLIENT_SECRET.
             # Provider credentials live in the secret store (AWS Secrets Manager),
             # not the platform-secret; connect accesses it via the pod IAM role.
             - secretRef:
@@ -87,12 +104,38 @@ spec:
           env:
             - name: CONNECT_ROLE
               value: {{ $role | quote }}
+            {{- if or (eq $role "connect") (eq $role "all") }}
+            # Connect uses the same shared Kafka cluster as Notify but owns
+            # separate topics and a separate consumer group.
+            - name: CONNECT_BUS_BROKERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $c.secretName }}
+                  key: NOTIFY_BUS_BROKERS
+                  optional: true
+            - name: CONNECT_BUS_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $c.secretName }}
+                  key: NOTIFY_BUS_SASL_USERNAME
+                  optional: true
+            - name: CONNECT_BUS_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $c.secretName }}
+                  key: NOTIFY_BUS_SASL_PASSWORD
+                  optional: true
+            {{- end }}
             {{- if or (eq $role "notify-api") (eq $role "notify-worker") }}
             # notify runs as its own deployment: reach connect's connection broker
             # over HTTP (the in-cluster connect Service). Left unset for role=all /
             # connect, where notify uses the in-process broker.
             - name: NOTIFY_CONNECT_URL
               value: {{ $connectURL | quote }}
+            {{- end }}
+            {{- if $prom.enabled }}
+            - name: OTEL_PROMETHEUS_PORT
+              value: {{ $prom.port | quote }}
             {{- end }}
             - name: OTEL_SERVICE_NAME
               value: "{{ $otel.serviceNameBase | default (include "straiker.name" $top) }}-{{ $role }}"

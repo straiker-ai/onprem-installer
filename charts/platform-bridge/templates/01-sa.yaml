@@ -1,0 +1,13 @@
+{{- if .Values.straiker.bridge.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.straiker.bridge.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+  {{- if .Values.straiker.bridge.serviceAccount.annotations }}
+    {{- toYaml .Values.straiker.bridge.serviceAccount.annotations | nindent 4 }}
+  {{- end }}
+{{- end }}

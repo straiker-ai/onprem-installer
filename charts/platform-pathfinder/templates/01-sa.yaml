@@ -1,0 +1,16 @@
+{{- if .Values.straiker.pathfinder.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.straiker.pathfinder.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "straiker.labels" . | nindent 4 }}
+  annotations:
+  {{- if .Values.straiker.pathfinder.annotations }}
+    {{- toYaml .Values.straiker.pathfinder.annotations | nindent 4 }}
+  {{- end }}
+  {{- if .Values.straiker.pathfinder.serviceAccount.annotations }}
+    {{- toYaml .Values.straiker.pathfinder.serviceAccount.annotations | nindent 4 }}
+  {{- end }}
+{{- end }}

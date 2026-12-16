@@ -1,0 +1,112 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.straiker.io/app: straiker-bridge
+    {{- include "straiker.labels" . | nindent 4 }}
+  {{- if .Values.straiker.bridge.annotations }}
+  annotations:
+    {{- toYaml .Values.straiker.bridge.annotations | nindent 4 }}
+  {{- end }}
+  name: {{ include "straiker.name" . }}-deployment
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.straiker.bridge.replicas }}
+  selector:
+    matchLabels:
+      app.straiker.io/app: straiker-bridge
+      {{- include "straiker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/04-config.yaml") . | sha256sum }}
+      labels:
+        app.straiker.io/app: straiker-bridge
+        {{- include "straiker.labels" . | nindent 8 }}
+
+    spec:
+      serviceAccountName: {{ .Values.straiker.bridge.serviceAccount.name }}
+      {{- if .Values.straiker.bridge.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.straiker.bridge.image.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: {{ include "straiker.name" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        {{- if .Values.straiker.readonly.enabled }}
+        - name: readonly-environments
+          configMap:
+            name: {{ .Values.straiker.readonly.configMapName }}
+        {{- end }}
+      containers:
+        - name: bridge
+          ports:
+            - containerPort: 50051
+              protocol: TCP
+            - containerPort: 8080
+              protocol: TCP
+          image: {{ .Values.straiker.bridge.image.registry }}/bridge:{{ .Values.straiker.bridge.image.version }}
+          imagePullPolicy: {{ .Values.straiker.bridge.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.name={{ include "straiker.name" . }},service.version={{ .Values.straiker.bridge.image.version }}"
+            - name: OTEL_SERVICE_NAME
+              value: {{ include "straiker.name" . }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "straiker.name" . }}-config
+            - secretRef:
+                name: {{ .Values.straiker.bridge.existingSecret | default (printf "%s-secrets" (include "straiker.name" .)) }}
+            - secretRef:
+                name: otel-secret
+                optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /etc/bridge
+            - name: config
+              mountPath: /etc/bridge/config.yaml
+              subPath: config.yaml
+            {{- if .Values.straiker.readonly.enabled }}
+            - name: readonly-environments
+              mountPath: /etc/straiker/config
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.straiker.bridge.resources | nindent 12 }}
+      {{- with .Values.straiker.bridge.nodeSelector }}
+      nodeSelector:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.bridge.affinity }}
+      affinity:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.bridge.topologySpreadConstraints }}
+      topologySpreadConstraints:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.straiker.bridge.tolerations }}
+      tolerations:
+      {{- toYaml . | nindent 8 }}
+      {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0

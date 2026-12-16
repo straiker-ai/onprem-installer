@@ -1,0 +1,142 @@
+# Chart schema/defaults + local-dev values. Real environments use
+# values-{dev,stage,prod,prod-apne2}.yaml on top of this file.
+
+prism:
+  replicaCount: 1
+  image:
+    # Full ECR repository URI without tag
+    repository: ""
+    tag: latest
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8080
+  resources: {}
+  # Recommended production values:
+  # requests: {cpu: 100m, memory: 128Mi}
+  # limits: {memory: 256Mi}
+  hpa:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: false
+    minAvailable: 1
+
+jobWatcher:
+  replicaCount: 1 # >=2 for HA; leader election ensures only one processes events
+  image:
+    repository: ""
+    tag: latest
+    pullPolicy: IfNotPresent
+  # How long K8s keeps completed/failed scanner Jobs before garbage collecting them.
+  # Raise in dev/staging so researchers have more time to inspect logs.
+  workerJobTTLSeconds: 300
+  resources: {}
+  # Recommended production values:
+  # requests: {cpu: 50m, memory: 64Mi}
+  # limits: {memory: 128Mi}
+  pdb:
+    enabled: false
+    minAvailable: 1
+
+# Namespace where worker K8s Jobs are created.
+# Leave empty (default) to use the same namespace as the release — suitable for
+# on-prem and simple single-namespace deployments. Set explicitly (e.g.
+# straiker-workers) only when you want job pods isolated in their own namespace.
+workerNamespace: ""
+
+# Disabled until both Registry and Prism support reference-only acquisition.
+# Provision the same dedicated >=32-byte key in Registry and this existing Secret.
+# Never put that key in workerEnv or scannerLlmSecretName.
+scanCredentials:
+  enabled: false
+  # Infrastructure owns cluster-scoped RBAC in shared environments. Set true
+  # only for a standalone install whose Helm identity can manage these objects.
+  manageTokenReviewRbac: false
+  authSecretName: ""
+  authSecretKey: SCAN_CREDENTIAL_AUTH_KEY
+  resolverUrl: "" # HTTPS Registry /internal/scan-credentials/resolve
+
+# Private MCP servers scanned through a Straiker relay; the target's suffix picks
+# the path. Prism checks each scan pod with TokenReview (as for scanCredentials).
+# - .tun.straiker.ai (Ascend tunnel): iris (leaseUrl) grants the lease after checking
+#   the pod with Prism (/internal/tunnel/authorize, authenticated with the dedicated
+#   key in authSecretName, served only when that Secret exists).
+# - .brk.straiker.ai (Straiker Broker): Prism (brokerLeaseUrl, /internal/tunnel/lease)
+#   mints the lease through the broker's S2S route API with the platform S2S key,
+#   served only when the s2sSecretName Secret exists.
+# Each path is off while its lease URL is empty.
+tunnelScans:
+  enabled: false
+  leaseUrl: "" # iris internal lease endpoint, given to tunnel scan pods
+  authSecretName: ""
+  authSecretKey: TUNNEL_AUTH_KEY
+  brokerLeaseUrl: "" # Prism's lease endpoint, given to tunnel scan pods
+  brokerUrl: http://broker.platform.svc.cluster.local
+  s2sSecretName: prism-platform-s2s # External Secrets, owned by infra
+  s2sSecretKey: PLATFORM_INTERNAL_S2S_API_KEY
+
+# Secret configuration.
+# Production default: create=false — Terraform provisions prism-postgres-dsn.
+# Local dev: set create=true and supply postgresDsn directly.
+secret:
+  create: false
+  postgresDsn: ""
+
+# Shared across both Deployments — every real env sets these identically today.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# Zone spread for each Deployment (prism, job-watcher), each on its own pods. Off by
+# default (one replica each). minDomains: with eligible nodes in one zone only, the
+# second replica waits for a node in another instead of joining the first.
+# matchLabelKeys: a rollout spreads the new ReplicaSet's pods among themselves.
+topologySpread:
+  enabled: false
+  maxSkew: 1
+  minDomains: 2
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: DoNotSchedule
+  matchLabelKeys:
+    - pod-template-hash
+podAnnotations: {}
+podSecurityContext: {}
+securityContext: {}
+
+# Service configuration — rendered into the pipeline/prism/job-watcher ConfigMaps.
+config:
+  blobUrl: ""             # e.g. s3://dev-straiker-blob-<account> (from tofu output blob_bucket_url)
+  cacheAddr: ""           # e.g. valkey-primary.abc123.use1.cache.amazonaws.com:6379
+  workerEnv: {}           # plain env vars injected into all scanner worker Jobs; set MCP_AI_BASELINES_ENABLED=false to disable URL baseline AI
+  fingerprint:
+    image: ""             # e.g. <account>.dkr.ecr.<region>.amazonaws.com/surveyor/straiker-prism/fingerprint:v1
+    timeoutMinutes: 15
+    memoryLimit: "256Mi"
+    cpuRequest: "100m"
+    cpuLimit: "500m"
+  scannerLlmSecretName: prism-scanner-llm-secrets
+  scoutBaseUrl: ""
+  recoveryIntervalSeconds: 300
+  otel:
+    enabled: false
+    otlpEndpoint: "http://otel-collector:4318"
+    prometheusPort: ":8082"
+    sampler: "parentbased"
+  # Scanner images rendered into the pipeline ConfigMap (templates/configmap-pipeline.yaml).
+  # Set at deploy time by .github/workflows/CD.yml (--set), same tag as every
+  # other image in this release — not set per-environment in values-<env>.yaml.
+  scanners:
+    mcpScan:
+      image: ""
+      timeoutMinutes: 30
+      requiresLlm: true
+    modelScan:
+      image: ""
+      timeoutMinutes: 15
+      requiresLlm: false
+    skillScan:
+      image: ""
+      timeoutMinutes: 15
+      requiresLlm: true
