@@ -94,11 +94,11 @@ resource "aws_vpc_endpoint" "interface" {
   tags                = merge(local.common_tags, { Name = "${var.cluster_name}-${each.value}" })
 }
 
-# Gateway endpoints add a route to the route table of every private subnet. A subnet with no explicit association uses the VPC's main
+# Gateway endpoints add a route to the route table of every private subnet. (BYO VPCs only; see gateway_route_table_ids.) A subnet with no explicit association uses the VPC's main
 # route table, which the association.subnet-id filter does not return: look the main table up as well, and use it when any subnet
 # has no explicit one (otherwise S3, so ECR layer pulls, would be unreachable with no error).
 data "aws_route_tables" "explicit" {
-  count  = local.create_endpoints ? length(local.private_subnet_ids) : 0
+  count  = local.create_endpoints && !local.create_vpc ? length(local.private_subnet_ids) : 0
   vpc_id = local.vpc_id
   filter {
     name   = "association.subnet-id"
@@ -107,7 +107,7 @@ data "aws_route_tables" "explicit" {
 }
 
 data "aws_route_tables" "main" {
-  count  = local.create_endpoints ? 1 : 0
+  count  = local.create_endpoints && !local.create_vpc ? 1 : 0
   vpc_id = local.vpc_id
   filter {
     name   = "association.main"
@@ -117,7 +117,9 @@ data "aws_route_tables" "main" {
 
 locals {
   explicit_route_tables = [for d in data.aws_route_tables.explicit : d.ids]
-  gateway_route_table_ids = distinct(concat(
+  # A VPC this module creates: its own private route tables, by reference. A lookup by subnet would run in the same apply as the
+  # subnets' route table associations, with nothing making it wait, and could return the main table only.
+  gateway_route_table_ids = local.create_vpc ? module.vpc[0].private_route_table_ids : distinct(concat(
     flatten(local.explicit_route_tables),
     anytrue([for ids in local.explicit_route_tables : length(ids) == 0]) ? flatten(data.aws_route_tables.main[*].ids) : [],
   ))
@@ -134,7 +136,8 @@ resource "aws_vpc_endpoint" "gateway" {
 }
 
 # An air-gapped VPC reaches ECR, STS and the other services only through these endpoints, so they must exist before nodes join. The
-# system node group's subnets come through this gate. (A module-wide depends_on would defer every data source in the EKS module to
+# system node group's subnets come through this gate (its `input`, which is known at plan time: an unknown value would replace the
+# node group of a cluster that existed before the gate did). (A module-wide depends_on would defer every data source in the EKS module to
 # apply time and replace the cluster-admin access entry whenever an endpoint changes.)
 resource "terraform_data" "endpoints_ready" {
   count      = local.create_endpoints ? 1 : 0

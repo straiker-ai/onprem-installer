@@ -20,7 +20,7 @@ extract() {
     awk -v n="${name}" '$0 ~ "^"n"\\(\\) \\{" {p=1} p {print} p && /^}/ {exit}' "${INSTALLER}"
   done
 }
-ENV_VARS='AIRGAPPED=true; CLOUD_PROVIDER=aws; RELEASE_DIR=/rel; IDENTITY=""; DNS_MODE=""; EDGE_TYPE=""; AI_PROVIDER_MODE=""; VPC_ID=""; VPC_ENDPOINTS=""
+ENV_VARS='AIRGAPPED=true; CLOUD_PROVIDER=aws; RELEASE_DIR=/rel; IDENTITY=""; DNS_MODE=""; EDGE_TYPE=""; AI_PROVIDER_MODE=""; VPC_ID=""; VPC_ENDPOINTS=""; VPC_ENDPOINTS_EXPLICIT=false
 INSTALL_TOFU=false; BEDROCK_VPC_ENDPOINT=false; CLUSTER_PUBLIC_ACCESS=true; CLUSTER_ENDPOINT_EXPLICIT=false; CLUSTER_API_ALLOWED_CIDRS=""; SSO_TYPE=""; SURVEYOR=false; ALB_PROVISION_BASTION=""'
 
 echo "== 1. endpoint list matches terraform/aws/eks/endpoints.tf"
@@ -36,12 +36,14 @@ run_defaults() { # <assignments> -> prints "rc|IDENTITY|DNS_MODE|AI|VPC_ENDPOINT
   bash -c "${ENV_VARS}; $1; $(extract airgap_on airgap_apply_defaults); airgap_apply_defaults 2>/tmp/airgap-test-err; rc=\$?; echo \"\${rc}|\${IDENTITY}|\${DNS_MODE}|\${AI_PROVIDER_MODE}|\${VPC_ENDPOINTS}|\${CLUSTER_PUBLIC_ACCESS}|\${BEDROCK_VPC_ENDPOINT}|\${CLUSTER_API_ALLOWED_CIDRS}\""
 }
 out="$(run_defaults ':')"
-[[ "${out}" == "0|keycloak|private|bedrock|create|false|true|" ]] && pass "defaults for a new VPC" || fail "defaults: ${out}"
+[[ "${out}" == "0|keycloak|private|bedrock||false|true|" ]] && pass "defaults for a new VPC (endpoints are created: the mode is decided later)" || fail "defaults: ${out}"
 out="$(run_defaults 'VPC_ID=vpc-1')"
 [[ "${out}" == 0\|keycloak\|private\|bedrock\|existing\|* ]] && pass "--vpc-id defaults to existing endpoints" || fail "byo defaults: ${out}"
+out="$(run_defaults 'VPC_ID=vpc-1; VPC_ENDPOINTS=none; VPC_ENDPOINTS_EXPLICIT=true')"
+[[ "${out}" == 0\|*\|none\|false\|false\|* ]] && pass "--vpc-endpoints none is kept and creates no bedrock endpoint either" || fail "none: ${out}"
 out="$(run_defaults 'VPC_ID=vpc-1; VPC_ENDPOINTS=create')"
 [[ "${out}" == 0\|*\|create\|* ]] && pass "--vpc-id --vpc-endpoints create is kept" || fail "byo create: ${out}"
-for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'SSO_TYPE=google' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing' 'ALB_PROVISION_BASTION=true'; do
+for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'SSO_TYPE=google' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing; VPC_ENDPOINTS_EXPLICIT=true' 'VPC_ENDPOINTS=none; VPC_ENDPOINTS_EXPLICIT=true' 'ALB_PROVISION_BASTION=true'; do
   out="$(run_defaults "${bad}")"
   [[ "${out}" == 1\|* ]] && pass "refuses ${bad}" || fail "should refuse ${bad}: ${out}"
 done
@@ -113,19 +115,21 @@ else
 fi
 
 echo "== 7. endpoint mode and the existing-endpoint list"
-mode() { # <stored> <cluster done: yes|no> <VPC_ID> <explicit flag value or ""> -> mode printed, then what is stored
+mode() { # <stored> <cluster applied: yes|no> <VPC_ID> <explicit flag value or ""> -> the mode. The phase is "in_progress" while it runs.
   bash -c "
     store='$1'; VPC_ID='$3'; VPC_ENDPOINTS='$4'; VPC_ENDPOINTS_EXPLICIT=false; [ -n '$4' ] && VPC_ENDPOINTS_EXPLICIT=true
-    get_metadata() { printf '%s' \"\${store}\"; }
-    set_metadata() { store=\$2; }
-    get_phase_status() { [ '$2' = yes ] && echo done || echo not_started; }
-    $(extract airgap_endpoints_mode)
+    get_metadata() { case \$1 in eks_applied) [ '$2' = yes ] && echo true;; *) printf '%s' \"\${store}\";; esac; }
+    set_metadata() { [ \$1 = vpc_endpoints_mode ] && store=\$2; return 0; }
+    get_phase_status() { echo in_progress; }
+    $(extract eks_cluster_exists airgap_endpoints_mode)
     m=\$(airgap_endpoints_mode 2>/dev/null); echo \"\${m}\"" 
 }
 [[ "$(mode '' no '' '')" == create ]] && pass "new VPC: create" || fail "new VPC mode"
 [[ "$(mode '' no vpc-1 '')" == existing ]] && pass "BYO VPC: existing by default" || fail "byo default"
 [[ "$(mode existing no vpc-1 create)" == create ]] && pass "before the cluster exists, --vpc-endpoints create replaces a stored 'existing'" || fail "stuck on existing"
 [[ "$(mode existing yes vpc-1 create)" == existing ]] && pass "once the cluster exists the stored mode wins" || fail "mode flipped after the cluster"
+[[ "$(mode create yes vpc-1 existing)" == create ]] && pass "an explicit flag cannot flip the mode of a running cluster (phase in_progress)" || fail "flipped"
+[[ "$(mode existing no vpc-1 none)" == none ]] && pass "--vpc-endpoints none is accepted before the cluster exists" || fail "none mode"
 [[ "$(mode create no '' '')" == create ]] && pass "a re-run without --vpc-id keeps the stored mode" || fail "re-run flipped the mode"
 
 ex() { # <aws behaviour: ok|fail> -> output, rc

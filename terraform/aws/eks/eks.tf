@@ -93,7 +93,7 @@ module "eks" {
     system = {
       instance_types = var.system_node_instance_types
       ami_type       = var.system_node_ami_type
-      subnet_ids     = local.create_endpoints ? tolist(terraform_data.endpoints_ready[0].output) : local.system_node_subnet_ids
+      subnet_ids     = local.create_endpoints ? tolist(terraform_data.endpoints_ready[0].input) : local.system_node_subnet_ids
       min_size       = local.system_node_sizing.min_size
       max_size       = local.system_node_sizing.max_size
       desired_size   = local.system_node_sizing.desired_size
