@@ -721,7 +721,7 @@ PRODUCTS_OPT=""
 declare -a VALUES_FILES=()
 # edge-infra and alb-controller run before the application charts: foundation's internal NLB (--saas-auth) and the bridge receiver's load
 # balancer are made by the AWS Load Balancer Controller, and the release's --wait would time out (or the phase block) without it.
-declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
+declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "aws-artifacts" "karpenter" "k8s-preflight" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
 declare -a RUN_PHASES=()
 
 CURRENT_PHASE=""
@@ -1572,9 +1572,14 @@ Installer phases:
                              four name servers and the NS record to add in the PARENT zone (manual), then waits, before any
                              cost, until `dig +short NS <domain>` returns them. Never destroyed by the teardown.
   2) eks-cluster          - (optional, requires --install-eks) provision the EKS cluster + Karpenter IAM via Terraform.
+  2b) aws-artifacts       - create the ECR image mirror + models S3 bucket + hauler IAM role
+                             (EKS Pod Identity). Always runs; needs a cluster to already exist
+                             (ours via eks-cluster, or the customer's own via --cluster-name).
+                             Runs before karpenter so --release-dir can put Karpenter's image in ECR first.
   3) karpenter            - (optional, requires --install-eks) install the Karpenter controller itself
-                             (its OCI chart) using the IAM/SQS/pod-identity Terraform already set up.
-                             The straiker-system chart's NodePools need this CRD installed first.
+                             (its chart, from --release-dir when given) using the IAM/SQS/pod-identity
+                             Terraform already set up. The straiker-system chart's NodePools need this CRD
+                             installed first.
   4) k8s-preflight        - Always runs. Confirms the cluster is actually usable before going
                              further: kubectl reachable, a StorageClass opensearch's/postgres's PVCs can use
                              exists (prefers a real default, falls back to the lone StorageClass
@@ -1584,9 +1589,6 @@ Installer phases:
                              customer's own Karpenter has its CRDs installed and a healthy
                              controller. Catches these here, rather than straiker-system
                              hanging for its full --wait timeout or failing late and unclearly.
-  5) aws-artifacts        - create the ECR image mirror + models S3 bucket + hauler IAM role
-                             (EKS Pod Identity). Always runs; needs a cluster to already exist
-                             (ours via eks-cluster, or the customer's own via --cluster-name).
   5b) aws-data            - (AWS data tier) provision Aurora PostgreSQL, ElastiCache
                              Serverless Redis, MSK Serverless, EFS, KMS and Secrets Manager via
                              terraform/aws/data, in the cluster's private subnets. Endpoints are
@@ -3617,6 +3619,7 @@ phase_karpenter() {
 
   local karpenter_chart
   karpenter_chart="$(third_party_chart karpenter "${KARPENTER_VERSION}" karpenter "oci://public.ecr.aws/karpenter/karpenter")" || return
+  release_preload_image karpenter/controller || return
   local karpenter_image_args=() arg
   while IFS= read -r arg; do karpenter_image_args+=("${arg}"); done < <(third_party_image_args karpenter)
   helm upgrade --install karpenter "${karpenter_chart}" \
@@ -4506,6 +4509,66 @@ check_artifact_job() {
 # Replaces the in-cluster mirror/model-sync Jobs (no Straiker registry, bucket or broker token involved). Images go to
 # "<registry>/<prefix>/<repo>:<tag>" exactly where those Jobs would put them; models to s3://<bucket>/models/<name>/.
 # Idempotent: an image already in ECR with the release's digest is skipped; aws s3 sync only uploads what differs.
+# release_push_images <ecr_registry_prefixed> [repo...]: copy the release's images into ECR (all of them, or only the named
+# repositories), skipping any already there with the same digest. On failure: mark_phase_blocked and return 1.
+release_push_images() {
+  local ecr_registry_prefixed=$1
+  shift
+  local manifest="${RELEASE_DIR}/release.json" ecr_host="${ecr_registry_prefixed%%/*}"
+  if ! aws ecr get-login-password --region "${AWS_REGION}" | oras login "${ecr_host}" -u AWS --password-stdin >/dev/null 2>&1; then
+    mark_phase_blocked "Could not log in to ECR ${ecr_host} with oras. Check AWS credentials for region ${AWS_REGION}."
+    return 1
+  fi
+
+  local repo tag digest got n=0 total
+  total="$(python3 -c '
+import json,sys
+want = set(sys.argv[2:])
+print(sum(1 for i in json.load(open(sys.argv[1]))["images"] if not want or i["repo"] in want))' "${manifest}" "$@")"
+  while IFS=$'\t' read -r repo tag digest; do
+    n=$((n + 1))
+    [[ -d "${RELEASE_DIR}/images/${repo}/${tag}" ]] || { mark_phase_blocked "Image ${repo}:${tag} is missing from ${RELEASE_DIR}/images. Re-run scripts/straiker-release.sh pull."; return 1; }
+    got="$(oras manifest fetch --descriptor "${ecr_registry_prefixed}/${repo}:${tag}" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("digest",""))' 2>/dev/null || true)"
+    if [[ "${got}" == "${digest}" ]]; then
+      log "  [${n}/${total}] ${repo}:${tag} already in ECR."
+      continue
+    fi
+    log "  [${n}/${total}] ${repo}:${tag} -> ECR"
+    if ! oras cp --from-oci-layout "${RELEASE_DIR}/images/${repo}/${tag}:${tag}" "${ecr_registry_prefixed}/${repo}:${tag}" >/dev/null; then
+      mark_phase_blocked "Could not push ${repo}:${tag} to ${ecr_registry_prefixed}. Does the ECR repository '${TF_PREFIX}/${repo}' exist (terraform/aws/artifacts image_names)?"
+      return 1
+    fi
+  done < <(python3 -c '
+import json,sys
+want = set(sys.argv[2:])
+for i in json.load(open(sys.argv[1]))["images"]:
+    if not want or i["repo"] in want:
+        print("\t".join([i["repo"], i["tag"], i["digest"]]))' "${manifest}" "$@")
+}
+
+# --release-dir: Karpenter and External Secrets install before phase artifacts-sync loads the release into ECR, so their
+# phases push their own image from the release first (third_party_image_args then points the chart at it). Without
+# --release-dir, or a release without that image, nothing happens and the chart pulls its public image.
+release_preload_image() {
+  local repo=$1 registry
+  [[ -n "${RELEASE_DIR}" && "${CLOUD_PROVIDER}" != "gke" ]] || return 0
+  [[ -s "${RELEASE_DIR}/release.json" ]] || { mark_phase_blocked "--release-dir '${RELEASE_DIR}' has no release.json. Run scripts/straiker-release.sh pull first."; return 1; }
+  registry="$(get_metadata "ecr_registry")"
+  if [[ -z "${registry}" ]]; then
+    log "WARNING: no ECR registry in install state yet (phase aws-artifacts); ${repo} comes from its public registry."
+    return 0
+  fi
+  if ! python3 -c 'import json,sys; sys.exit(0 if any(i["repo"] == sys.argv[2] for i in json.load(open(sys.argv[1]))["images"]) else 1)' \
+      "${RELEASE_DIR}/release.json" "${repo}"; then
+    log "WARNING: the release in ${RELEASE_DIR} has no ${repo} image; it comes from its public registry."
+    return 0
+  fi
+  require_command oras
+  log "Loading ${repo} from the release into ECR before its chart is installed."
+  release_push_images "$(docker_registry_with_prefix "${registry}")" "${repo}"
+}
+
 release_load_artifacts() {
   local ecr_registry_prefixed=$1 models_bucket=$2 manifest="${RELEASE_DIR}/release.json"
   require_command aws
@@ -4537,33 +4600,10 @@ PY
   ensure_k8s_ready_for_charts || return 1
   kubectl create namespace "${INFRA_NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-  local ecr_host="${ecr_registry_prefixed%%/*}"
-  if ! aws ecr get-login-password --region "${AWS_REGION}" | oras login "${ecr_host}" -u AWS --password-stdin >/dev/null 2>&1; then
-    mark_phase_blocked "Could not log in to ECR ${ecr_host} with oras. Check AWS credentials for region ${AWS_REGION}."
-    return 1
-  fi
-
-  local repo tag digest got n=0 total
+  local total
   total="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["images"]))' "${manifest}")"
   log "Loading ${total} images from ${RELEASE_DIR}/images into ${ecr_registry_prefixed}..."
-  while IFS=$'\t' read -r repo tag digest; do
-    n=$((n + 1))
-    [[ -d "${RELEASE_DIR}/images/${repo}/${tag}" ]] || { mark_phase_blocked "Image ${repo}:${tag} is missing from ${RELEASE_DIR}/images. Re-run scripts/straiker-release.sh pull."; return 1; }
-    got="$(oras manifest fetch --descriptor "${ecr_registry_prefixed}/${repo}:${tag}" 2>/dev/null \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("digest",""))' 2>/dev/null || true)"
-    if [[ "${got}" == "${digest}" ]]; then
-      log "  [${n}/${total}] ${repo}:${tag} already in ECR."
-      continue
-    fi
-    log "  [${n}/${total}] ${repo}:${tag} -> ECR"
-    if ! oras cp --from-oci-layout "${RELEASE_DIR}/images/${repo}/${tag}:${tag}" "${ecr_registry_prefixed}/${repo}:${tag}" >/dev/null; then
-      mark_phase_blocked "Could not push ${repo}:${tag} to ${ecr_registry_prefixed}. Does the ECR repository '${TF_PREFIX}/${repo}' exist (terraform/aws/artifacts image_names)?"
-      return 1
-    fi
-  done < <(python3 -c '
-import json,sys
-for i in json.load(open(sys.argv[1]))["images"]:
-    print("\t".join([i["repo"], i["tag"], i["digest"]]))' "${manifest}")
+  release_push_images "${ecr_registry_prefixed}" || return 1
 
   local models=() m
   while IFS= read -r m; do [[ -n "${m}" ]] && models+=("${m}"); done < <(inference_models_for_products)
@@ -6658,6 +6698,7 @@ phase_external_secrets() {
       --set-string "${eso_scope}[0].effect=NoSchedule"
     )
   done
+  release_preload_image external-secrets/external-secrets || return
   local eso_image_args=() arg
   while IFS= read -r arg; do eso_image_args+=("${arg}"); done < <(third_party_image_args external-secrets)
   helm upgrade --install "${ESO_RELEASE}" "${eso_chart}" \
