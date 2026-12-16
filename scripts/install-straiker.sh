@@ -1354,7 +1354,7 @@ airgap_on() { [[ "${AIRGAPPED}" == true ]]; }
 
 # AWS services (short names after com.amazonaws.<region>.) the cluster reaches over VPC endpoints. Keep in step with
 # terraform/aws/eks/endpoints.tf (scripts/tests/test_airgap_endpoints.sh checks), plus bedrock-runtime from terraform/aws/edge.
-AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams bedrock-runtime"
+AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging bedrock-runtime"
 AIRGAP_GATEWAY_ENDPOINTS="s3 dynamodb"
 
 # Applies what --airgapped implies, once the flags are parsed (and again for a remembered install). Idempotent. A flag that
@@ -1374,6 +1374,7 @@ airgap_apply_defaults() {
     private) ;;
     *) bad="${bad}  - --dns-mode ${DNS_MODE}: public DNS and public certificates need the internet. Use --dns-mode private (the default here) with --custom-domain and your own --alb-certificate-arn.\n" ;;
   esac
+  [[ "${SURVEYOR:-false}" != "true" ]] || bad="${bad}  - --surveyor: its scanners use an E2B cloud sandbox and Hugging Face, which need the internet.\n"
   [[ "${EDGE_TYPE}" != "tailscale" ]] || bad="${bad}  - --edge-type tailscale needs Tailscale's control plane. Use the default internal ALB (--dns-mode private).\n"
   case "${AI_PROVIDER_MODE}" in
     "") AI_PROVIDER_MODE=bedrock ;;
@@ -1477,6 +1478,8 @@ RC
   export TF_CLI_CONFIG_FILE="${rc}"
   export CHECKPOINT_DISABLE=1
   export TF_IN_AUTOMATION=1
+  # A service this machine cannot reach should fail in seconds, not after the CLI's default five attempts of 60 s each.
+  export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-3}"
   log "OpenTofu runs offline: providers from ${bundle}/providers, modules from ${bundle}/modules."
 }
 
@@ -1503,6 +1506,46 @@ airgap_seed_tofu_dir() {
   fi
   if [[ ! -f "${dir}/.terraform.lock.hcl" && -f "${bundle}/locks/${unit}.terraform.lock.hcl" ]]; then
     cp "${bundle}/locks/${unit}.terraform.lock.hcl" "${dir}/.terraform.lock.hcl"
+  fi
+}
+
+# Air-gapped private DNS: Route 53 has no VPC endpoint, so the ExternalDNS pod cannot write records. From this machine (which reaches
+# Route 53 for Terraform anyway), UPSERT one CNAME per console host to the internal ALB in the private zone; a host that has its own
+# load balancer (the bridge receiver, a LoadBalancer Service annotated external-dns.alpha.kubernetes.io/hostname) points there.
+# $1 zone id, $2 ALB hostname, $3 hosts (newline separated). Never fails the install: the DNS check after it reports what is left.
+airgap_write_private_dns_records() {
+  local zone=$1 alb=$2 hosts=$3 host target svc_map changes="" n=0
+  if [[ -z "${zone}" || -z "${alb}" ]]; then
+    log "Cannot write the DNS records yet (zone '${zone:-none}', load balancer '${alb:-not ready}'): re-run --check-dns once the ALB has an address."
+    return 0
+  fi
+  svc_map="$(kubectl get svc -A -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin)["items"]
+except Exception:
+    sys.exit(0)
+for i in items:
+    ann = (i["metadata"].get("annotations") or {}).get("external-dns.alpha.kubernetes.io/hostname", "")
+    lb = ((i.get("status") or {}).get("loadBalancer") or {}).get("ingress") or [{}]
+    h = lb[0].get("hostname", "")
+    for name in ann.split(","):
+        if name.strip() and h:
+            print(name.strip() + " " + h)
+' 2>/dev/null || true)"
+  for host in ${hosts}; do
+    target="$(awk -v h="${host}" '$1 == h {print $2; exit}' <<<"${svc_map}")"
+    target="${target:-${alb}}"
+    changes="${changes}${changes:+,}{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"${host}.\",\"Type\":\"CNAME\",\"TTL\":60,\"ResourceRecords\":[{\"Value\":\"${target}\"}]}}"
+    n=$((n + 1))
+  done
+  [[ "${n}" -gt 0 ]] || return 0
+  if aws route53 change-resource-record-sets --hosted-zone-id "${zone}" \
+      --change-batch "{\"Comment\":\"straiker ${CLUSTER_NAME} (air-gapped installer)\",\"Changes\":[${changes}]}" >/dev/null 2>&1; then
+    log "Wrote ${n} DNS record(s) into private zone ${zone} (CNAME to the internal load balancer)."
+  else
+    log "WARNING: could not write the DNS records into private zone ${zone} (route53:ChangeResourceRecordSets, and the zone must be in this account). Add these CNAMEs yourself:"
+    for host in ${hosts}; do log "  ${host}  CNAME  ${alb}"; done
   fi
 }
 
@@ -4975,11 +5018,13 @@ release_preload_image() {
   [[ -s "${RELEASE_DIR}/release.json" ]] || { mark_phase_blocked "--release-dir '${RELEASE_DIR}' has no release.json. Run scripts/straiker-release.sh pull first."; return 1; }
   registry="$(get_metadata "ecr_registry")"
   if [[ -z "${registry}" ]]; then
+    if airgap_on; then mark_phase_blocked "No ECR registry in the install state yet (phase aws-artifacts), so ${repo} cannot be loaded; an air-gapped install has no public registry to fall back to."; return 1; fi
     log "WARNING: no ECR registry in install state yet (phase aws-artifacts); ${repo} comes from its public registry."
     return 0
   fi
   if ! python3 -c 'import json,sys; sys.exit(0 if any(i["repo"] == sys.argv[2] for i in json.load(open(sys.argv[1]))["images"]) else 1)' \
       "${RELEASE_DIR}/release.json" "${repo}"; then
+    if airgap_on; then mark_phase_blocked "The release in ${RELEASE_DIR} has no ${repo} image, and an air-gapped install has no public registry to fall back to. Use a release built from the same installer version."; return 1; fi
     log "WARNING: the release in ${RELEASE_DIR} has no ${repo} image; it comes from its public registry."
     return 0
   fi
@@ -8378,6 +8423,13 @@ ecr_mirror_repo() {
   local repo=$1 tag=$2 registry
   [[ "${CLOUD_PROVIDER}" == "gke" ]] && return 0
   registry="$(get_metadata "ecr_registry")"
+  if airgap_on; then
+    # No public registry to fall back to: always this install's ECR. An image that is not there fails the pull by name, at once,
+    # instead of the chart quietly keeping a public image that waits out the Helm timeout.
+    if [[ -z "${registry}" ]]; then echo "ERROR: no ECR registry in the install state (phase aws-artifacts has not run), so ${repo} has no image source." >&2; return 1; fi
+    printf '%s' "$(docker_registry_with_prefix "${registry}")/${repo}"
+    return 0
+  fi
   [[ -n "${registry}" ]] || return 0
   aws ecr describe-images --repository-name "${TF_PREFIX}/${repo}" --image-ids "imageTag=${tag}" --region "${AWS_REGION}" \
     >/dev/null 2>&1 || return 0
@@ -8422,6 +8474,10 @@ third_party_chart() {
     log "Using ${name} ${version} from the release (${tgz})."
     printf '%s' "${tgz}"
     return 0
+  fi
+  if airgap_on; then
+    echo "ERROR: ${tgz} is not in the release, and an air-gapped install cannot reach ${repo_url}. Pull a complete release (scripts/straiker-release.sh pull)." >&2
+    return 1
   fi
   [[ -z "${RELEASE_DIR}" ]] || log "WARNING: ${tgz} is not in the release; using ${repo_url} (needs internet)."
   if [[ "${repo_url}" == oci://* ]]; then
@@ -8594,7 +8650,7 @@ elif "config" in m:
           mi_url="$(aws ecr get-download-url-for-layer --region "${AWS_REGION}" --repository-name "${TF_PREFIX}/${mi_repo}" \
             --layer-digest "${mi_digest}" --query downloadUrl --output text 2>/dev/null || true)"
           mi_arch=""
-          [[ -n "${mi_url}" && "${mi_url}" != "None" ]] && mi_arch="$(curl -fsS "${mi_url}" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("architecture",""))' 2>/dev/null || true)"
+          [[ -n "${mi_url}" && "${mi_url}" != "None" ]] && mi_arch="$(curl -fsS --max-time 60 "${mi_url}" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("architecture",""))' 2>/dev/null || true)"
           if [[ "${mi_arch}" == "unknown" ]]; then
             # An attestation/artifact manifest rather than a runnable image: say so, but do not fail verification over an image that may
             # not be deployed.
@@ -12054,11 +12110,21 @@ phase_alb_controller() {
   # out ("context deadline exceeded"). Same reason as the external-secrets phase.
   local alb_image_args=() arg
   while IFS= read -r arg; do alb_image_args+=("${arg}"); done < <(third_party_image_args aws-load-balancer-controller)
+  # Air-gapped: Shield and WAF have no VPC endpoint, so the controller must not call them (the WAF is attached by Terraform, not by
+  # the controller). Region and VPC are given so it does not ask the EC2 metadata or the API for them.
+  local alb_airgap_args=()
+  if airgap_on; then
+    alb_airgap_args=(--set "enableShield=false" --set "enableWaf=false" --set "enableWafv2=false" --set "region=${AWS_REGION}")
+    local alb_vpc
+    alb_vpc="$(aws eks describe-cluster --name "${cluster_name}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+    [[ -z "${alb_vpc}" || "${alb_vpc}" == None ]] || alb_airgap_args+=(--set "vpcId=${alb_vpc}")
+  fi
   helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${alb_chart}" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
     --create-namespace \
     --set "clusterName=${cluster_name}" \
+    ${alb_airgap_args[@]+"${alb_airgap_args[@]}"} \
     --set "serviceAccount.create=true" \
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
     --set-string "tolerations[0].key=CriticalAddonsOnly" \
@@ -12086,6 +12152,14 @@ phase_external_dns() {
   if [[ "${private_dns}" != "true" && ( "${EDGE_TYPE}" != "xalb" || "$(get_metadata "xalb_route53_automation")" != "true" ) ]]; then
     log "Skipping ExternalDNS — only needed for edge type 'xalb' with Route53 automation enabled, or --dns-mode private with a zone in this account."
     set_phase_status "${CURRENT_PHASE}" "skipped" "Not applicable for this edge type/Route53 choice."
+    return
+  fi
+
+  if airgap_on; then
+    # Route 53 has no VPC endpoint: the ExternalDNS pod could not reach it. This installer writes the records itself, from this
+    # machine, in the final DNS check (airgap_write_private_dns_records).
+    log "Skipping ExternalDNS (air-gapped: Route 53 is not reachable from the cluster); the installer writes the DNS records itself."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "Air-gapped: records are written by the installer."
     return
   fi
 
@@ -13074,7 +13148,11 @@ private_dns_report() {
   log "Private DNS (--dns-mode private): internal load balancer ${alb_host:-<not ready yet: kubectl get ingress -n ${INFRA_NAMESPACE}>}"
   case "${zmode}" in
     create | existing)
-      log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
+      if airgap_on; then
+        airgap_write_private_dns_records "${zid}" "${alb_host}" "${hosts}"
+      else
+        log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
+      fi
       ;;
     *)
       private_dns_handover "${alb_host}" "${vpc}" "${hosts}"

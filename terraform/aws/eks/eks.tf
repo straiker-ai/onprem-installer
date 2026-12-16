@@ -5,6 +5,11 @@ module "eks" {
   cluster_name    = var.cluster_name
   cluster_version = var.cluster_version
 
+  # The module reads the OIDC issuer's TLS thumbprint by connecting from the machine running tofu to oidc.eks.<region>.amazonaws.com,
+  # a public host without a VPC endpoint. IAM trusts the root CAs of EKS's issuer without a thumbprint, so an air-gapped install
+  # (isolated_vpc) skips the lookup.
+  include_oidc_root_ca_thumbprint = !var.isolated_vpc
+
   vpc_id     = local.vpc_id
   subnet_ids = local.private_subnet_ids
 

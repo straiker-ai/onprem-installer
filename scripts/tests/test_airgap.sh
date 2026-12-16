@@ -41,7 +41,7 @@ out="$(run_defaults 'VPC_ID=vpc-1')"
 [[ "${out}" == 0\|keycloak\|private\|bedrock\|existing\|* ]] && pass "--vpc-id defaults to existing endpoints" || fail "byo defaults: ${out}"
 out="$(run_defaults 'VPC_ID=vpc-1; VPC_ENDPOINTS=create')"
 [[ "${out}" == 0\|*\|create\|* ]] && pass "--vpc-id --vpc-endpoints create is kept" || fail "byo create: ${out}"
-for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing'; do
+for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing'; do
   out="$(run_defaults "${bad}")"
   [[ "${out}" == 1\|* ]] && pass "refuses ${bad}" || fail "should refuse ${bad}: ${out}"
 done
@@ -65,7 +65,7 @@ echo "== 4. airgap_check_vpc_endpoints"
 check() { # <aws output file> -> message, rc
   bash -c "AWS_REGION=eu-central-1; $(sed -n '/^AIRGAP_INTERFACE_ENDPOINTS=/p;/^AIRGAP_GATEWAY_ENDPOINTS=/p' "${INSTALLER}"); aws() { cat '$1'; }; $(extract airgap_check_vpc_endpoints); airgap_check_vpc_endpoints vpc-1; echo rc=\$?"
 }
-{ for s in ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams; do printf 'com.amazonaws.eu-central-1.%s\tInterface\tTrue\n' "${s}"; done
+{ for s in ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging; do printf 'com.amazonaws.eu-central-1.%s\tInterface\tTrue\n' "${s}"; done
   printf 'com.amazonaws.eu-central-1.s3\tGateway\tFalse\ncom.amazonaws.eu-central-1.dynamodb\tGateway\tFalse\n'; } > "${T}/all.txt"
 out="$(check "${T}/all.txt")"; [[ "${out}" == "rc=0" ]] && pass "complete VPC passes" || fail "complete VPC: ${out}"
 grep -v 'secretsmanager\|dynamodb' "${T}/all.txt" > "${T}/some.txt"; sed -i.bak 's/\tTrue$/\tTrue/' "${T}/some.txt"

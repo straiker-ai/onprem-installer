@@ -45,6 +45,15 @@ scope_tf_work_dirs() {
 export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-${TF_BASE_ROOT}/plugin-cache}"
 mkdir -p "${TF_PLUGIN_CACHE_DIR}"
 
+# An --airgapped install (install-straiker.sh) has no registry or GitHub to reach: `tofu init` without -upgrade (which re-resolves every
+# provider and module online), with the provider mirror config the installer wrote. INIT_UPGRADE is empty then.
+INIT_UPGRADE="-upgrade"
+if [[ -f "${STATE_FILE}" ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("install", {}).get("metadata", {}).get("airgapped") == "true" else 1)' "${STATE_FILE}" 2>/dev/null; then
+  INIT_UPGRADE=""
+  [[ ! -f "${TF_BASE_ROOT}/airgap.tofurc" ]] || export TF_CLI_CONFIG_FILE="${TF_BASE_ROOT}/airgap.tofurc"
+  export CHECKPOINT_DISABLE=1 AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-3}"
+fi
+
 NUKE_EKS_PATH="${INSTALLER_BUNDLE_HOME}/scripts/nuke-eks.sh"
 
 DEFAULT_NAMESPACE="straiker"
@@ -1059,7 +1068,7 @@ phase_edge_infra_destroy() {
   tf_state_guard "${bucket_name}" || return 0
 
   write_edge_infra_backend_config "${bucket_name}"
-  tofu -chdir="${EDGE_INFRA_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  tofu -chdir="${EDGE_INFRA_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${EDGE_INFRA_DIR}" destroy -auto-approve -input=false \
     -var="region=${AWS_REGION}" \
     -var="prefix=${TF_PREFIX}" \
@@ -1093,7 +1102,7 @@ phase_observability_destroy() {
   state_bucket_present "${bucket_name}" || return 0
   tf_state_guard "${bucket_name}" || return 0
   write_observability_backend_config "${bucket_name}"
-  tofu -chdir="${OBSERVABILITY_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  tofu -chdir="${OBSERVABILITY_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${OBSERVABILITY_DIR}" destroy -auto-approve -input=false \
     -var="region=${AWS_REGION}" \
     -var="cluster_name=${CLUSTER_NAME}"
@@ -1218,7 +1227,7 @@ phase_data_destroy() {
   tf_state_guard "${bucket_name}" || return 0
 
   write_data_backend_config "${bucket_name}"
-  tofu -chdir="${DATA_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  tofu -chdir="${DATA_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   if [[ -z "$(tofu -chdir="${DATA_DIR}" state list 2>/dev/null)" ]]; then
     log "The data layer's state is empty: nothing to destroy."
     purge_scheduled_secrets
@@ -1327,7 +1336,7 @@ phase_artifacts_destroy() {
   state_bucket_present "${bucket_name}" || return 0
   tf_state_guard "${bucket_name}" || return 0
   write_artifacts_backend_config "${bucket_name}"
-  tofu -chdir="${ARTIFACTS_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  tofu -chdir="${ARTIFACTS_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   if [[ -z "$(tofu -chdir="${ARTIFACTS_DIR}" state list 2>/dev/null)" ]]; then
     log "The artifacts state is empty: nothing to destroy."
     return
@@ -1395,7 +1404,7 @@ phase_eks_cluster_destroy() {
   terminate_karpenter_nodes
   wait_for_cluster_load_balancers_gone
   cleanup_dns_and_certificates
-  tofu -chdir="${EKS_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  tofu -chdir="${EKS_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${EKS_DIR}" destroy -auto-approve -input=false
   verify_cluster_gone
   cleanup_kubeconfig
@@ -1431,7 +1440,7 @@ phase_eks_cluster_destroy_gke() {
   confirm_destruction "${CLUSTER_NAME}" || return
 
   terminate_karpenter_nodes_gke
-  tofu -chdir="${GKE_DIR}" init -upgrade -input=false -migrate-state -force-copy
+  tofu -chdir="${GKE_DIR}" init ${INIT_UPGRADE} -input=false -migrate-state -force-copy
   tofu -chdir="${GKE_DIR}" destroy -auto-approve -input=false \
     -var="region=${GCP_REGION}" -var="project_id=${GCP_PROJECT_OPT}" -var="cluster_name=${CLUSTER_NAME}"
   verify_cluster_gone_gke

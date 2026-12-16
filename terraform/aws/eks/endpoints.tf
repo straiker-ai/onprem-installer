@@ -27,6 +27,7 @@ locals {
     "elasticfilesystem",
     "xray",
     "kinesis-streams",
+    "tagging",
   ], var.vpc_endpoint_extra_services))
 
   gateway_endpoint_services = toset(["s3", "dynamodb"])
