@@ -28,6 +28,7 @@ locals {
     "xray",
     "kinesis-streams",
     "tagging",
+    "bedrock",
   ], var.vpc_endpoint_extra_services)), toset(var.skip_endpoint_services))
 
   gateway_endpoint_services = setsubtract(toset(["s3", "dynamodb"]), toset(var.skip_endpoint_services))
@@ -93,12 +94,33 @@ resource "aws_vpc_endpoint" "interface" {
   tags                = merge(local.common_tags, { Name = "${var.cluster_name}-${each.value}" })
 }
 
-# Gateway endpoints add a route to the route table of every private subnet. aws_route_table with subnet_id returns the explicitly
-# associated table, or the VPC's main one for a subnet with no association (a filter on association.subnet-id would miss those, and
-# S3, so ECR layer pulls, would be unreachable with no error).
-data "aws_route_table" "private" {
-  count     = local.create_endpoints ? length(local.private_subnet_ids) : 0
-  subnet_id = local.private_subnet_ids[count.index]
+# Gateway endpoints add a route to the route table of every private subnet. A subnet with no explicit association uses the VPC's main
+# route table, which the association.subnet-id filter does not return: look the main table up as well, and use it when any subnet
+# has no explicit one (otherwise S3, so ECR layer pulls, would be unreachable with no error).
+data "aws_route_tables" "explicit" {
+  count  = local.create_endpoints ? length(local.private_subnet_ids) : 0
+  vpc_id = local.vpc_id
+  filter {
+    name   = "association.subnet-id"
+    values = [local.private_subnet_ids[count.index]]
+  }
+}
+
+data "aws_route_tables" "main" {
+  count  = local.create_endpoints ? 1 : 0
+  vpc_id = local.vpc_id
+  filter {
+    name   = "association.main"
+    values = ["true"]
+  }
+}
+
+locals {
+  explicit_route_tables = [for d in data.aws_route_tables.explicit : d.ids]
+  gateway_route_table_ids = distinct(concat(
+    flatten(local.explicit_route_tables),
+    anytrue([for ids in local.explicit_route_tables : length(ids) == 0]) ? flatten(data.aws_route_tables.main[*].ids) : [],
+  ))
 }
 
 resource "aws_vpc_endpoint" "gateway" {
@@ -107,6 +129,15 @@ resource "aws_vpc_endpoint" "gateway" {
   vpc_id            = local.vpc_id
   service_name      = "com.amazonaws.${var.region}.${each.value}"
   vpc_endpoint_type = "Gateway"
-  route_table_ids   = distinct(data.aws_route_table.private[*].id)
+  route_table_ids   = local.gateway_route_table_ids
   tags              = merge(local.common_tags, { Name = "${var.cluster_name}-${each.value}" })
+}
+
+# An air-gapped VPC reaches ECR, STS and the other services only through these endpoints, so they must exist before nodes join. The
+# system node group's subnets come through this gate. (A module-wide depends_on would defer every data source in the EKS module to
+# apply time and replace the cluster-admin access entry whenever an endpoint changes.)
+resource "terraform_data" "endpoints_ready" {
+  count      = local.create_endpoints ? 1 : 0
+  input      = local.system_node_subnet_ids
+  depends_on = [aws_vpc_endpoint.interface, aws_vpc_endpoint.gateway]
 }

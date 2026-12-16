@@ -735,7 +735,8 @@ INSTALL_TOFU=false
 AIRGAPPED=false # only --airgapped (or the remembered install) turns it on, never an exported variable
 # --vpc-endpoints create|existing: who provides the AWS service endpoints of a private-only VPC. Air-gapped installs default to
 # create (a new VPC) or existing (--vpc-id: the customer's VPC already has them; the installer checks).
-VPC_ENDPOINTS="${VPC_ENDPOINTS:-}"
+VPC_ENDPOINTS=""
+VPC_ENDPOINTS_EXPLICIT=false
 AUTO_YES=false
 PLAN_ONLY=false
 STATUS_ONLY=false
@@ -1354,7 +1355,7 @@ airgap_on() { [[ "${AIRGAPPED}" == true ]]; }
 
 # AWS services (short names after com.amazonaws.<region>.) the cluster reaches over VPC endpoints. Keep in step with
 # terraform/aws/eks/endpoints.tf (scripts/tests/test_airgap.sh checks), plus bedrock-runtime from terraform/aws/edge.
-AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging bedrock-runtime"
+AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging bedrock bedrock-runtime"
 AIRGAP_GATEWAY_ENDPOINTS="s3 dynamodb"
 
 # Applies what --airgapped implies, once the flags are parsed (and again for a remembered install). Idempotent. A flag that
@@ -1364,6 +1365,9 @@ airgap_apply_defaults() {
   local bad=""
   [[ "${CLOUD_PROVIDER:-aws}" == "aws" ]] || bad="${bad}  - --airgapped is for AWS (EKS) installs.\n"
   [[ -n "${RELEASE_DIR}" ]] || bad="${bad}  - --airgapped needs --release-dir (a release pulled with scripts/straiker-release.sh pull): it is the only source of charts, images and OpenTofu.\n"
+  # tofu runs with -chdir, so the provider mirror path in its CLI config must not be relative.
+  if [[ -n "${RELEASE_DIR}" && -d "${RELEASE_DIR}" ]]; then RELEASE_DIR="$(cd "${RELEASE_DIR}" && pwd)"; fi
+  [[ -z "${ALB_PROVISION_BASTION}" || "${ALB_PROVISION_BASTION}" != true ]] || bad="${bad}  - --alb-provision-bastion: Session Manager needs the ssm, ssmmessages and ec2messages endpoints (the last two are not created here). Reach the cluster from a host that already has network access to the VPC.\n"
   case "$(printf '%s' "${IDENTITY}" | tr '[:upper:]' '[:lower:]')" in
     "" | keycloak) IDENTITY=keycloak ;;
     *) bad="${bad}  - --identity ${IDENTITY}: Cognito's hosted sign-in pages and federation need the internet. Use --identity keycloak (the default here).\n" ;;
@@ -1414,6 +1418,10 @@ remember_airgap() {
     log "This install is air-gapped (remembered); applying --airgapped."
   fi
   airgap_on || return 0
+  if [[ -z "${RELEASE_DIR}" ]]; then
+    RELEASE_DIR="$(get_metadata "release_dir")"
+    [[ -z "${RELEASE_DIR}" ]] || log "Using the release folder of this install: ${RELEASE_DIR}"
+  fi
   airgap_apply_defaults || return 1
   if [[ "${stored}" != true ]]; then
     # An install that already has its network cannot be switched: the VPC would have to be replaced.
@@ -1430,6 +1438,8 @@ remember_airgap() {
   airgap_require_tools || return 1
   # Written only now: a first run that failed the checks above must not leave the install permanently air-gapped.
   [[ "${stored}" == true ]] || set_metadata "airgapped" "true"
+  # Remembered (absolute) so teardown, which has no --release-dir, can find the OpenTofu bundle again.
+  [[ "$(get_metadata "release_dir")" == "${RELEASE_DIR}" ]] || set_metadata "release_dir" "${RELEASE_DIR}"
   airgap_tofu_setup || return 1
 }
 
@@ -1437,7 +1447,7 @@ remember_airgap() {
 # carries it).
 airgap_require_tools() {
   local missing="" c
-  for c in aws kubectl helm oras python3 curl; do
+  for c in aws kubectl helm oras python3 curl openssl htpasswd; do
     command -v "${c}" >/dev/null 2>&1 || missing="${missing} ${c}"
   done
   if [[ -n "${missing}" ]]; then
@@ -1467,9 +1477,10 @@ airgap_os_arch() {
 airgap_tofu_setup() {
   local bundle rc
   bundle="$(airgap_tofu_dir)"
-  mkdir -p "${TF_BASE_ROOT}"
-  rc="${TF_BASE_ROOT}/airgap.tofurc"
-  cat > "${rc}" <<RC
+  mkdir -p "${HOME}/.straiker"
+  chmod 700 "${HOME}/.straiker" 2>/dev/null || true
+  rc="${HOME}/.straiker/airgap.tofurc"
+  (umask 077; cat > "${rc}" <<RC
 provider_installation {
   filesystem_mirror {
     path = "${bundle}/providers"
@@ -1479,17 +1490,22 @@ provider_installation {
   }
 }
 RC
+  )
   if [[ -n "${TF_CLI_CONFIG_FILE:-}" && "${TF_CLI_CONFIG_FILE}" != "${rc}" ]] || [[ -f "${HOME}/.tofurc" || -f "${HOME}/.terraformrc" ]]; then
     log "Note: this run uses its own OpenTofu CLI config (${rc}); your ~/.tofurc, ~/.terraformrc or TF_CLI_CONFIG_FILE is ignored."
   fi
   export TF_CLI_CONFIG_FILE="${rc}"
   export CHECKPOINT_DISABLE=1
   export TF_IN_AUTOMATION=1
-  # A service this machine cannot reach should fail in seconds, not after the CLI's default five attempts of 60 s each.
-  export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-3}"
-  # The locks come from the mirror (zh: hashes of the zips); the shared plugin cache would otherwise refuse a provider it holds under a
-  # different hash form.
-  export TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
+  # No shared plugin cache: the providers come from the local mirror, and a cache in a world-writable /tmp would let another user
+  # plant a provider that runs with this machine's AWS credentials.
+  unset TF_PLUGIN_CACHE_DIR TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE
+  # The tofu the bundle carries wrote the locks and module caches: use it ahead of any other on the PATH.
+  local bundled_bin bundled_dir
+  if bundled_bin="$(airgap_bundled_tofu)"; then
+    bundled_dir="$(dirname "${bundled_bin}")"
+    export PATH="${bundled_dir}:${PATH}"
+  fi
   log "OpenTofu runs offline: providers from ${bundle}/providers, modules from ${bundle}/modules."
 }
 
@@ -1529,6 +1545,25 @@ airgap_seed_tofu_dir() {
 # Air-gapped private DNS: Route 53 has no VPC endpoint, so the ExternalDNS pod cannot write records. From this machine (which reaches
 # Route 53 for Terraform anyway), UPSERT one CNAME per console host to the internal ALB in the private zone; a host that has its own
 # load balancer (the bridge receiver, a LoadBalancer Service annotated external-dns.alpha.kubernetes.io/hostname) points there.
+# The edge Web ACL is normally attached by the ALB controller (its wafv2-acl-arn annotation), which needs the WAFv2 API: not reachable
+# from the cluster here. The installer attaches it from this machine instead (idempotent). $1: the ALB's DNS name.
+airgap_associate_waf() {
+  local alb=$1 acl lb_arn
+  acl="$(get_metadata "waf_web_acl_arn")"
+  [[ -n "${acl}" && -n "${alb}" ]] || return 0
+  lb_arn="$(aws elbv2 describe-load-balancers --region "${AWS_REGION}" \
+    --query "LoadBalancers[?DNSName=='${alb}'].LoadBalancerArn | [0]" --output text 2>/dev/null || true)"
+  if [[ -z "${lb_arn}" || "${lb_arn}" == None ]]; then
+    log "WARNING: could not find the load balancer ${alb}, so the AWS WAF Web ACL is NOT attached to it. Re-run --check-dns."
+    return 0
+  fi
+  if aws wafv2 associate-web-acl --region "${AWS_REGION}" --web-acl-arn "${acl}" --resource-arn "${lb_arn}" >/dev/null 2>&1; then
+    log "AWS WAF Web ACL attached to the edge load balancer."
+  else
+    log "WARNING: could not attach the AWS WAF Web ACL ${acl} to ${lb_arn} (wafv2:AssociateWebACL; this machine needs the WAFv2 API). The per-host source allowlists are NOT enforced until it is attached: aws wafv2 associate-web-acl --web-acl-arn ${acl} --resource-arn ${lb_arn} --region ${AWS_REGION}"
+  fi
+}
+
 # $1 zone id, $2 ALB hostname, $3 hosts (newline separated). Never fails the install: the DNS check after it reports what is left.
 airgap_write_private_dns_records() {
   local zone=$1 alb=$2 hosts=$3 host target svc_map changes="" n=0
@@ -1545,13 +1580,17 @@ except Exception:
 for i in items:
     ann = (i["metadata"].get("annotations") or {}).get("external-dns.alpha.kubernetes.io/hostname", "")
     lb = ((i.get("status") or {}).get("loadBalancer") or {}).get("ingress") or [{}]
-    h = lb[0].get("hostname", "")
+    h = lb[0].get("hostname", "") or "PENDING"
     for name in ann.split(","):
-        if name.strip() and h:
+        if name.strip():
             print(name.strip() + " " + h)
 ' 2>/dev/null || true)"
   for host in ${hosts}; do
     target="$(awk -v h="${host}" '$1 == h {print $2; exit}' <<<"${svc_map}")"
+    if [[ "${target}" == PENDING ]]; then
+      log "  ${host}: its own load balancer has no address yet: skipped (re-run --check-dns)."
+      continue
+    fi
     target="${target:-${alb}}"
     changes="${changes}${changes:+,}{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"${host}.\",\"Type\":\"CNAME\",\"TTL\":60,\"ResourceRecords\":[{\"Value\":\"${target}\"}]}}"
     n=$((n + 1))
@@ -1568,31 +1607,45 @@ for i in items:
 
 # Who provides the endpoints of a bring-your-own VPC: create | existing. Decided on the first run and remembered (a re-run without
 # the flag, or before --vpc-id is restored, must not flip it: that would destroy or duplicate the endpoints).
+# Until the cluster exists an explicit --vpc-endpoints replaces what was stored (the preflight's own advice is "re-run with --vpc-endpoints
+# create"); afterwards the stored value wins, because switching would destroy or duplicate the endpoints.
 airgap_endpoints_mode() {
-  local m
-  m="$(get_metadata "vpc_endpoints_mode")"
+  local m stored cluster_done=false
+  stored="$(get_metadata "vpc_endpoints_mode")"
+  [[ "$(get_phase_status eks-cluster 2>/dev/null || echo not_started)" == "done" ]] && cluster_done=true
+  m="${stored}"
+  if [[ "${cluster_done}" == true ]]; then
+    if [[ "${VPC_ENDPOINTS_EXPLICIT}" == true && -n "${stored}" && "${VPC_ENDPOINTS}" != "${stored}" ]]; then
+      echo "NOTE: --vpc-endpoints ${VPC_ENDPOINTS} is ignored: this install's cluster was made with '${stored}' and the endpoints cannot change mode." >&2
+    fi
+  elif [[ -n "${VPC_ID}" && "${VPC_ENDPOINTS_EXPLICIT}" == true ]]; then
+    m="${VPC_ENDPOINTS}"
+  fi
   if [[ -z "${m}" ]]; then
     if [[ -z "${VPC_ID}" ]]; then m=create; else m="${VPC_ENDPOINTS:-existing}"; fi
-    set_metadata "vpc_endpoints_mode" "${m}"
   fi
+  [[ "${m}" == "${stored}" ]] || set_metadata "vpc_endpoints_mode" "${m}"
   printf '%s' "${m}"
 }
 
 # Short service names of the interface/gateway endpoints this VPC has that this install did not create, as a Terraform list.
 airgap_existing_endpoint_services() {
-  aws ec2 describe-vpc-endpoints --region "${AWS_REGION}" --filters "Name=vpc-id,Values=$1" --output json 2>/dev/null \
+  # Fails (prints nothing) when the list cannot be read: guessing "none" would make the apply create endpoints that already exist.
+  # Only endpoints that work count as present: available, and for an interface endpoint with private DNS on.
+  aws ec2 describe-vpc-endpoints --region "${AWS_REGION}" --filters "Name=vpc-id,Values=$1" --output json \
     | python3 -c '
 import json, sys
 cluster, prefix = sys.argv[1], "com.amazonaws." + sys.argv[2] + "."
-try:
-    eps = json.load(sys.stdin)["VpcEndpoints"]
-except Exception:
-    eps = []
+eps = json.load(sys.stdin)["VpcEndpoints"]
+def works(e):
+    if e.get("State") not in ("available", "pending", "pendingAcceptance"):
+        return False
+    return e.get("VpcEndpointType") != "Interface" or bool(e.get("PrivateDnsEnabled"))
 names = sorted({e["ServiceName"][len(prefix):] for e in eps
-                if e["ServiceName"].startswith(prefix) and e.get("State") not in ("deleted", "deleting")
+                if e["ServiceName"].startswith(prefix) and works(e)
                 and not any(t["Key"] == "project" and t["Value"] == cluster for t in e.get("Tags", []))})
 print("[" + ", ".join(json.dumps(n) for n in names) + "]")
-' "${CLUSTER_NAME}" "${AWS_REGION}" || echo "[]"
+' "${CLUSTER_NAME}" "${AWS_REGION}"
 }
 
 # --vpc-id with --airgapped: the VPC must already have an endpoint (private DNS on) for every service in AIRGAP_*_ENDPOINTS, or
@@ -2500,6 +2553,7 @@ parse_args() {
         ;;
       --vpc-endpoints)
         VPC_ENDPOINTS=${2:-}
+        VPC_ENDPOINTS_EXPLICIT=true
         if [[ "${VPC_ENDPOINTS}" != "create" && "${VPC_ENDPOINTS}" != "existing" ]]; then
           echo "ERROR: --vpc-endpoints must be 'create' or 'existing', got '${VPC_ENDPOINTS}'." >&2
           exit 2
@@ -3416,7 +3470,12 @@ emit_eks_endpoint_tfvars() {
     # --vpc-endpoints create in a VPC that already has some of the endpoints: add only the missing ones. Endpoints this install made
     # (tagged project=<cluster>) are not "existing": leaving them out would make Terraform destroy them.
     if [[ "${create_endpoints}" == true && -n "${VPC_ID}" ]]; then
-      echo "skip_endpoint_services = $(airgap_existing_endpoint_services "${VPC_ID}")"
+      local skip_services
+      if ! skip_services="$(airgap_existing_endpoint_services "${VPC_ID}")"; then
+        echo "ERROR: could not list the endpoints of ${VPC_ID} (ec2:DescribeVpcEndpoints): without it the install cannot tell which ones to create. Fix the access and re-run." >&2
+        return 1
+      fi
+      echo "skip_endpoint_services = ${skip_services}"
     fi
     echo "isolated_vpc         = true"
   fi
@@ -3955,6 +4014,17 @@ then re-run this phase."
   node_role_arn="$(tofu -chdir="${EKS_DIR}" output -raw karpenter_node_role_arn)"
   queue_name="$(tofu -chdir="${EKS_DIR}" output -raw karpenter_queue_name)"
   aws eks update-kubeconfig --region "${AWS_REGION}" --name "${cluster_name}" >/dev/null
+
+  # Air-gapped: the cluster API is private. A VPC that did not exist before this run is not routed from this machine yet, so say
+  # exactly what to connect, instead of failing in the first kubectl call below. The cluster is complete; a re-run continues from here.
+  if airgap_on && ! kubectl --request-timeout=20s get --raw=/readyz >/dev/null 2>&1; then
+    local ag_vpc
+    ag_vpc="$(tofu -chdir="${EKS_DIR}" output -raw vpc_id 2>/dev/null || true)"
+    mark_phase_blocked "The cluster ${cluster_name} is created, but this machine cannot reach its private Kubernetes API (${cluster_endpoint}).
+
+Connect the network of this machine to ${ag_vpc:-the VPC of the cluster}: VPC peering, Transit Gateway, VPN or Direct Connect, with routes both ways (the VPC range is in the tfvars as --vpc-cidr; choose one that does not overlap yours), or run the installer from a host inside the VPC. The API only admits private ranges: add your own with --api-allowed-cidrs <cidr> if it is not RFC 1918. DNS for that API name must also resolve to its private address from here. Then re-run the same command: the install continues from this step."
+    return
+  fi
 
   # terraform-aws-modules/eks's aws-ebs-csi-driver addon installs the CSI
   # driver but creates no StorageClass at all — charts/straiker-system's
@@ -12165,8 +12235,8 @@ phase_alb_controller() {
   # out ("context deadline exceeded"). Same reason as the external-secrets phase.
   local alb_image_args=() arg
   while IFS= read -r arg; do alb_image_args+=("${arg}"); done < <(third_party_image_args aws-load-balancer-controller)
-  # Air-gapped: Shield and WAF have no VPC endpoint, so the controller must not call them (the WAF is attached by Terraform, not by
-  # the controller). Region and VPC are given so it does not ask the EC2 metadata or the API for them.
+  # Air-gapped: Shield and WAF have no VPC endpoint, so the controller must not call them (the installer attaches the WAF from this
+  # machine, airgap_associate_waf, instead of the controller). Region and VPC are given so it does not ask the EC2 metadata or the API for them.
   local alb_airgap_args=()
   if airgap_on; then
     alb_airgap_args=(--set "enableShield=false" --set "enableWaf=false" --set "enableWafv2=false" --set "region=${AWS_REGION}")
@@ -13204,6 +13274,7 @@ private_dns_report() {
   case "${zmode}" in
     create | existing)
       if airgap_on; then
+        airgap_associate_waf "${alb_host}"
         airgap_write_private_dns_records "${zid}" "${alb_host}" "${hosts}"
       else
         log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
@@ -13279,6 +13350,8 @@ private_dns_report() {
 check_private_dns_only() {
   require_command kubectl
   require_command aws
+  # An air-gapped install writes its own DNS records (there is no ExternalDNS): this run has to know that, with no other flags.
+  if [[ "$(get_metadata "airgapped")" == "true" ]]; then AIRGAPPED=true; fi
   if ! dns_private; then
     echo "ERROR: --check-dns is for installs made with --dns-mode private (this one is not)." >&2
     exit 1
@@ -14002,7 +14075,9 @@ EOF
   # profile above rather than relying on its own truthiness. Applies to
   # either cloud provider — --install-eks provisions an EKS or GKE cluster
   # depending on cloud_provider above (see phase_eks_cluster).
-  if [[ "${INSTALL_EKS_EXPLICIT}" != true ]]; then
+  # --airgapped builds the cluster itself (private network, endpoints, node instance profile): there is no existing-cluster mode.
+  if airgap_on && [[ "${INSTALL_EKS_EXPLICIT}" != true ]]; then INSTALL_EKS=true; fi
+  if [[ "${INSTALL_EKS_EXPLICIT}" != true ]] && ! airgap_on; then
     if [[ "$(get_metadata "install_eks_set")" == "true" ]]; then
       [[ "$(get_metadata "install_eks")" == "true" ]] && INSTALL_EKS=true
     else
@@ -14010,6 +14085,10 @@ EOF
       mode="$(prompt_line 'Provision a new cluster, or use an existing one? [new/existing] (default: existing): ' || true)"
       [[ "${mode}" == "new" ]] && INSTALL_EKS=true
     fi
+  fi
+  if airgap_on && [[ "${INSTALL_EKS}" != true ]]; then
+    echo "ERROR: --airgapped installs the cluster itself (its private network, VPC endpoints and node instance profile): it cannot be used with --no-install-eks or an existing cluster." >&2
+    exit 1
   fi
   set_metadata "install_eks" "${INSTALL_EKS}"
   set_metadata "install_eks_set" "true"

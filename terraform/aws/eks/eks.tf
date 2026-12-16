@@ -10,9 +10,6 @@ module "eks" {
   # (isolated_vpc) skips the lookup.
   include_oidc_root_ca_thumbprint = !var.isolated_vpc
 
-  # An air-gapped VPC reaches ECR, STS and the other services only through these endpoints, so they must exist before nodes join.
-  depends_on = [aws_vpc_endpoint.interface, aws_vpc_endpoint.gateway]
-
   vpc_id     = local.vpc_id
   subnet_ids = local.private_subnet_ids
 
@@ -96,7 +93,7 @@ module "eks" {
     system = {
       instance_types = var.system_node_instance_types
       ami_type       = var.system_node_ami_type
-      subnet_ids     = local.system_node_subnet_ids
+      subnet_ids     = local.create_endpoints ? tolist(terraform_data.endpoints_ready[0].output) : local.system_node_subnet_ids
       min_size       = local.system_node_sizing.min_size
       max_size       = local.system_node_sizing.max_size
       desired_size   = local.system_node_sizing.desired_size

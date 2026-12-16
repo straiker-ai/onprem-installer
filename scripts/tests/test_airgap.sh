@@ -21,7 +21,7 @@ extract() {
   done
 }
 ENV_VARS='AIRGAPPED=true; CLOUD_PROVIDER=aws; RELEASE_DIR=/rel; IDENTITY=""; DNS_MODE=""; EDGE_TYPE=""; AI_PROVIDER_MODE=""; VPC_ID=""; VPC_ENDPOINTS=""
-INSTALL_TOFU=false; BEDROCK_VPC_ENDPOINT=false; CLUSTER_PUBLIC_ACCESS=true; CLUSTER_ENDPOINT_EXPLICIT=false; CLUSTER_API_ALLOWED_CIDRS=""; SSO_TYPE=""; SURVEYOR=false'
+INSTALL_TOFU=false; BEDROCK_VPC_ENDPOINT=false; CLUSTER_PUBLIC_ACCESS=true; CLUSTER_ENDPOINT_EXPLICIT=false; CLUSTER_API_ALLOWED_CIDRS=""; SSO_TYPE=""; SURVEYOR=false; ALB_PROVISION_BASTION=""'
 
 echo "== 1. endpoint list matches terraform/aws/eks/endpoints.tf"
 tf_list="$(awk '/interface_endpoint_services = setsubtract\(toset\(concat\(\[/ {p=1; next} p && /\], var\./ {exit} p {gsub(/[ ",]/, ""); if ($0 != "") print}' "${ROOT}/terraform/aws/eks/endpoints.tf" | sort | tr '\n' ' ')"
@@ -41,10 +41,14 @@ out="$(run_defaults 'VPC_ID=vpc-1')"
 [[ "${out}" == 0\|keycloak\|private\|bedrock\|existing\|* ]] && pass "--vpc-id defaults to existing endpoints" || fail "byo defaults: ${out}"
 out="$(run_defaults 'VPC_ID=vpc-1; VPC_ENDPOINTS=create')"
 [[ "${out}" == 0\|*\|create\|* ]] && pass "--vpc-id --vpc-endpoints create is kept" || fail "byo create: ${out}"
-for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'SSO_TYPE=google' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing'; do
+for bad in 'IDENTITY=cognito' 'DNS_MODE=public' 'EDGE_TYPE=tailscale' 'AI_PROVIDER_MODE=trial-key' 'AI_PROVIDER_MODE=own-keys' 'SURVEYOR=true' 'SSO_TYPE=google' 'CLOUD_PROVIDER=gke' 'RELEASE_DIR=""' 'VPC_ENDPOINTS=existing' 'ALB_PROVISION_BASTION=true'; do
   out="$(run_defaults "${bad}")"
   [[ "${out}" == 1\|* ]] && pass "refuses ${bad}" || fail "should refuse ${bad}: ${out}"
 done
+RT="$(mktemp -d)"; mkdir -p "${RT}/rel"
+out="$(cd "${RT}" && bash -c "${ENV_VARS}; RELEASE_DIR=rel; $(extract airgap_on airgap_apply_defaults); airgap_apply_defaults 2>/dev/null; echo \"\${RELEASE_DIR}\"")"
+[[ "${out}" == /*/rel ]] && pass "a relative --release-dir becomes absolute" || fail "relative release dir: ${out}"
+rm -rf "${RT}"
 out="$(run_defaults 'AIRGAPPED=false; IDENTITY=cognito')"
 [[ "${out}" == 0\|cognito\|\|* ]] && pass "does nothing without --airgapped" || fail "no-op: ${out}"
 
@@ -67,7 +71,7 @@ echo "== 4. airgap_check_vpc_endpoints"
 check() { # <aws output file> -> message, rc
   bash -c "AWS_REGION=eu-central-1; $(sed -n '/^AIRGAP_INTERFACE_ENDPOINTS=/p;/^AIRGAP_GATEWAY_ENDPOINTS=/p' "${INSTALLER}"); aws() { cat '$1'; }; $(extract airgap_check_vpc_endpoints); airgap_check_vpc_endpoints vpc-1; echo rc=\$?"
 }
-{ for s in ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging; do printf 'com.amazonaws.eu-central-1.%s\tInterface\tTrue\n' "${s}"; done
+{ for s in ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging bedrock; do printf 'com.amazonaws.eu-central-1.%s\tInterface\tTrue\n' "${s}"; done
   printf 'com.amazonaws.eu-central-1.s3\tGateway\tFalse\ncom.amazonaws.eu-central-1.dynamodb\tGateway\tFalse\n'; } > "${T}/all.txt"
 out="$(check "${T}/all.txt")"; [[ "${out}" == "rc=0" ]] && pass "complete VPC passes" || fail "complete VPC: ${out}"
 grep -v 'secretsmanager\|dynamodb' "${T}/all.txt" > "${T}/some.txt"; sed -i.bak 's/\tTrue$/\tTrue/' "${T}/some.txt"
@@ -107,6 +111,39 @@ if command -v tofu >/dev/null 2>&1; then
 else
   echo "  skip  tofu not installed"
 fi
+
+echo "== 7. endpoint mode and the existing-endpoint list"
+mode() { # <stored> <cluster done: yes|no> <VPC_ID> <explicit flag value or ""> -> mode printed, then what is stored
+  bash -c "
+    store='$1'; VPC_ID='$3'; VPC_ENDPOINTS='$4'; VPC_ENDPOINTS_EXPLICIT=false; [ -n '$4' ] && VPC_ENDPOINTS_EXPLICIT=true
+    get_metadata() { printf '%s' \"\${store}\"; }
+    set_metadata() { store=\$2; }
+    get_phase_status() { [ '$2' = yes ] && echo done || echo not_started; }
+    $(extract airgap_endpoints_mode)
+    m=\$(airgap_endpoints_mode 2>/dev/null); echo \"\${m}\"" 
+}
+[[ "$(mode '' no '' '')" == create ]] && pass "new VPC: create" || fail "new VPC mode"
+[[ "$(mode '' no vpc-1 '')" == existing ]] && pass "BYO VPC: existing by default" || fail "byo default"
+[[ "$(mode existing no vpc-1 create)" == create ]] && pass "before the cluster exists, --vpc-endpoints create replaces a stored 'existing'" || fail "stuck on existing"
+[[ "$(mode existing yes vpc-1 create)" == existing ]] && pass "once the cluster exists the stored mode wins" || fail "mode flipped after the cluster"
+[[ "$(mode create no '' '')" == create ]] && pass "a re-run without --vpc-id keeps the stored mode" || fail "re-run flipped the mode"
+
+ex() { # <aws behaviour: ok|fail> -> output, rc
+  bash -c "AWS_REGION=eu-central-1; CLUSTER_NAME=c1
+    aws() { if [ '$1' = fail ]; then echo throttled >&2; return 1; fi; cat '${T}/eps.json'; }
+    $(extract airgap_existing_endpoint_services); airgap_existing_endpoint_services vpc-1; echo rc=\$?" 2>/dev/null
+}
+cat > "${T}/eps.json" <<'JSON'
+{"VpcEndpoints": [
+ {"ServiceName":"com.amazonaws.eu-central-1.ssm","State":"available","VpcEndpointType":"Interface","PrivateDnsEnabled":true},
+ {"ServiceName":"com.amazonaws.eu-central-1.sts","State":"available","VpcEndpointType":"Interface","PrivateDnsEnabled":false},
+ {"ServiceName":"com.amazonaws.eu-central-1.kms","State":"failed","VpcEndpointType":"Interface","PrivateDnsEnabled":true},
+ {"ServiceName":"com.amazonaws.eu-central-1.s3","State":"available","VpcEndpointType":"Gateway"},
+ {"ServiceName":"com.amazonaws.eu-central-1.ec2","State":"available","VpcEndpointType":"Interface","PrivateDnsEnabled":true,"Tags":[{"Key":"project","Value":"c1"}]}
+]}
+JSON
+out="$(ex ok)"; [[ "${out}" == '["s3", "ssm"]'$'\n'rc=0 ]] && pass "only working endpoints that this install did not create are listed" || fail "existing list: ${out}"
+out="$(ex fail)"; [[ "${out}" == "rc=1" ]] && pass "a failed describe is an error, with no output" || fail "failed describe: ${out}"
 
 echo
 [[ "${fails}" == 0 ]] && echo "RESULT: all passed" || { echo "RESULT: ${fails} failed"; exit 1; }
