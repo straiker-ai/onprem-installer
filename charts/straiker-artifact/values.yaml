@@ -187,6 +187,29 @@ imageMirror:
     - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/clickhouse/clickhouse-server
       tag: "25.8"
       destRepository: clickhouse/clickhouse-server
+    # Air-gapped installs (ENG-563): images of the third-party charts (tags follow the chart versions pinned in
+    # install-straiker.sh) and the straiker-data MSK topics job. Mirrored into onprem-base by infra's onprem-mirror build.
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/karpenter/controller
+      tag: "1.14.0"
+      destRepository: karpenter/controller
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/eks/aws-load-balancer-controller
+      tag: "v3.5.0"
+      destRepository: eks/aws-load-balancer-controller
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/external-dns/external-dns
+      tag: "v0.21.0"
+      destRepository: external-dns/external-dns
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/external-secrets/external-secrets
+      tag: "v0.14.4"
+      destRepository: external-secrets/external-secrets
+    # cp-kafka with the aws-msk-iam-auth jar baked in (built by infra's onprem-mirror project), so the MSK topics job
+    # downloads nothing.
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/confluentinc/cp-kafka-msk-iam
+      tag: "7.7.1-2.3.7"
+      destRepository: confluentinc/cp-kafka-msk-iam
+    # --identity keycloak (charts/straiker-identity): the server and its realm-config Job.
+    - source: 631748089429.dkr.ecr.us-east-1.amazonaws.com/onprem-base/keycloak/keycloak
+      tag: "26.8.3"
+      destRepository: keycloak/keycloak
   image:
     repository: gcr.io/go-containerregistry/crane
     tag: debug

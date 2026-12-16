@@ -36,3 +36,43 @@ alb.ingress.kubernetes.io/load-balancer-attributes: {{ printf "idle_timeout.time
 alb.ingress.kubernetes.io/wafv2-acl-arn: {{ .Values.waf.webAclArn | quote }}
 {{- end }}
 {{- end }}
+
+{{/* Caddy directives for Keycloak on the frontend site (identity.enabled): admin paths answered 404, then /auth and
+     /auth/* to the keycloak Service. Named matchers keep the order written, so the blocked paths win. */}}
+{{- define "edge.identityCaddy" -}}
+{{- $id := .Values.identity -}}
+@identity_blocked path{{ range $id.blockedPaths }} {{ . }} {{ . }}/*{{ end }}
+handle @identity_blocked {
+  respond 404
+}
+@identity path {{ $id.path }} {{ $id.path }}/*
+handle @identity {
+  reverse_proxy {{ $id.targetService }}:{{ $id.targetPort }}
+}
+{{- end }}
+
+{{/* ALB Ingress paths for Keycloak on the frontend host: the blocked paths first (fixed 404 via the
+     identity-blocked action annotation), then the /auth prefix to the keycloak Service. */}}
+{{- define "edge.identityAlbPaths" -}}
+{{- $id := .Values.identity -}}
+{{- range $id.blockedPaths }}
+- path: {{ . }}
+  pathType: Prefix
+  backend:
+    service:
+      name: identity-blocked
+      port:
+        name: use-annotation
+{{- end }}
+- path: {{ $id.path }}
+  pathType: Prefix
+  backend:
+    service:
+      name: {{ $id.targetService }}
+      port:
+        number: {{ $id.targetPort }}
+{{- end }}
+
+{{- define "edge.identityAlbAction" -}}
+alb.ingress.kubernetes.io/actions.identity-blocked: '{"type":"fixed-response","fixedResponseConfig":{"contentType":"text/plain","statusCode":"404","messageBody":"Not found"}}'
+{{- end }}

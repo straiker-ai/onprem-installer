@@ -1,0 +1,88 @@
+# global.dockerRegistry: when set (the install's ECR mirror), the image's relative repository resolves against it;
+# empty = pull from image.defaultRegistry. global.appDomain / edgeHttpsPort: same values as charts/straiker-core, so the
+# default origin below is the console's own (Keycloak's issuer must sit on the host the browser uses for the console).
+global:
+  dockerRegistry: ""
+  appDomain: straiker.internal
+  sharedNodeSelector:
+    purpose: general
+edgeHttpsPort: 8443
+
+# The console's browser origin (https://host[:port]); Keycloak is served at <origin><relativePath>. Empty = the
+# straiker-frontend default (https://app.<global.appDomain>:<edgeHttpsPort>). The installer sets it whenever the console
+# has a custom domain, exactly as it sets straiker-frontend.frontend.origin.
+origin: ""
+relativePath: /auth
+# Where Keycloak's own admin console is served from. The edge blocks /auth/admin, so the default is the break-glass
+# port-forward: kubectl -n <ns> port-forward svc/keycloak 8080:8080, then http://localhost:8080/auth/admin.
+adminUrl: http://localhost:8080/auth
+realm: straiker
+
+image:
+  defaultRegistry: quay.io
+  repository: keycloak/keycloak
+  tag: "26.8.3"
+  pullPolicy: IfNotPresent
+
+replicas: 1
+
+# Keycloak's database (Postgres). The installer points it at the install's Aurora (database/role "keycloak", password
+# in straiker-db-dsn PASSWORD_keycloak); any reachable Postgres works.
+db:
+  host: ""
+  port: 5432
+  name: keycloak
+  user: keycloak
+  # JDBC sslmode: require (Aurora), verify-full (with customCa), disable (in-cluster Postgres without TLS).
+  sslMode: require
+  passwordSecret:
+    name: straiker-db-dsn
+    key: PASSWORD_keycloak
+
+# The master realm's bootstrap administrator (Keycloak creates it on the first start only). Used by the config Job and
+# for break-glass access to the admin console at <origin>/auth/admin.
+admin:
+  username: admin
+  passwordSecret:
+    name: straiker-identity
+    key: ADMIN_PASSWORD
+
+# Realm configuration Job. secretName: Secret the installer renders (realm.json, client-console.json, idp-*.json,
+# idpmapper-*.json, ldap.json, user-admin.json); empty = no Job (Keycloak runs with whatever the realm already has).
+config:
+  secretName: ""
+  consoleClientId: straiker-console
+  # off | optional | required (TOTP for local users; "optional" = users may enrol in the account console).
+  mfa: optional
+  # First admin's email (user-admin.json); with SMTP configured the Job emails them a "set your password" link once.
+  adminEmail: ""
+  smtpEnabled: false
+  backoffLimit: 4
+  activeDeadlineSeconds: 900
+
+# Customer CA (PEM) trusted for Keycloak's outbound TLS: LDAPS, a private OIDC IdP, the SMTP relay.
+customCa:
+  pem: ""
+
+service:
+  port: 8080
+  # The edge (charts/straiker-edge) routes <origin>/auth here. AWS ALB health checks per target group: the
+  # controller reads these from the Service, so Keycloak's own check overrides the console Ingress's /login.
+  annotations:
+    alb.ingress.kubernetes.io/healthcheck-path: /auth/health/ready
+    alb.ingress.kubernetes.io/healthcheck-port: "9000"
+    alb.ingress.kubernetes.io/success-codes: "200"
+
+resources:
+  requests:
+    cpu: "250m"
+    memory: "1Gi"
+  limits:
+    memory: "2Gi"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Extra container env (list of EnvVar), e.g. KC_LOG_LEVEL.
+extraEnv: []

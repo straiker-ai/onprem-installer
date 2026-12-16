@@ -135,6 +135,15 @@ ESO_RELEASE="external-secrets"
 ESO_NAMESPACE="external-secrets"
 ESO_SERVICE_ACCOUNT="external-secrets"
 ESO_VERSION="0.14.4"
+# Images of the third-party charts above (each chart's default for its pinned version). The release carries them
+# (charts/straiker-artifact/values.yaml imageMirror), so once they are in this install's ECR the charts are pointed
+# there (third_party_image_args) and need no public registry. Change them together with the chart versions.
+KARPENTER_IMAGE_TAG="1.14.0"
+ALB_CONTROLLER_IMAGE_TAG="v3.5.0"
+EXTERNAL_DNS_IMAGE_TAG="v0.21.0"
+ESO_IMAGE_TAG="v0.14.4"
+# --identity keycloak (charts/straiker-identity): server and its config Job use the same image.
+KEYCLOAK_IMAGE_TAG="26.8.3"
 ESO_STORE_NAME="aws-sm"
 
 # --data-layer: Cognito is the frontend's only login. First admin = --admin-email (remembered in install state);
@@ -225,6 +234,31 @@ SSO_APPLE_PRIVATE_KEY_FILE="${SSO_APPLE_PRIVATE_KEY_FILE:-}"
 ALLOW_SSO_CHANGE="${ALLOW_SSO_CHANGE:-false}"
 SKIP_SSO_PREFLIGHT="${SKIP_SSO_PREFLIGHT:-false}"
 ROTATE_ADMIN_PASSWORD="${ROTATE_ADMIN_PASSWORD:-false}"
+# --sso-type microsoft (--identity keycloak): the Entra ID tenant (directory) ID; empty = any Microsoft account.
+SSO_TENANT_ID="${SSO_TENANT_ID:-}"
+
+# The console's sign-in (ENG-563). cognito: Amazon Cognito (AWS only; its sign-in pages and SSO need the internet).
+# keycloak: Keycloak inside the install (charts/straiker-identity, phase identity), served at <console>/auth, database in the
+# install's Postgres: runs offline and on any cloud, brokers SAML / OIDC / Google / Microsoft / GitHub / LDAP. Decided on the
+# first run and remembered (switching later would orphan every user). Default cognito until keycloak has been rehearsed.
+IDENTITY="${IDENTITY:-}"
+# --identity keycloak: mail relay for invitations, password resets and the first admin's link (any SMTP server; on AWS also
+# SES SMTP). SMTP_USERNAME / SMTP_PASSWORD come from the environment, never argv. Remembered (password in Secrets Manager).
+SMTP_HOST="${SMTP_HOST:-}"
+SMTP_PORT="${SMTP_PORT:-}"
+SMTP_FROM="${SMTP_FROM:-}"
+SMTP_TLS="${SMTP_TLS:-}"
+# --identity keycloak: TOTP for local users (off|optional|required) and Keycloak's password policy string.
+MFA_MODE="${MFA_MODE:-}"
+PASSWORD_POLICY="${PASSWORD_POLICY:-}"
+# --identity keycloak: LDAP / Active Directory user federation (users sign in with their directory password). The bind
+# password comes from env LDAP_BIND_PASSWORD. Remembered (password in Secrets Manager).
+LDAP_URL="${LDAP_URL:-}"
+LDAP_BIND_DN="${LDAP_BIND_DN:-}"
+LDAP_USERS_DN="${LDAP_USERS_DN:-}"
+LDAP_VENDOR="${LDAP_VENDOR:-}"
+LDAP_USER_FILTER="${LDAP_USER_FILTER:-}"
+LDAP_START_TLS="${LDAP_START_TLS:-}"
 
 # --data-layer: Amazon SES sending domain (Cognito mail from no-reply@, connect from notifications@).
 # DNS records go into a Route53 zone of this account (found automatically, or created for the domain; then its NS
@@ -253,6 +287,8 @@ db_password_roles() {
   if [[ "${SURVEYOR:-false}" == "true" || "$(get_metadata "surveyor" 2>/dev/null || true)" == "true" ]]; then roles+=" prism"; fi
   # --pathfinder: ingest-api and agent-scanner share one "agent_scanner" database.
   if [[ "${PATHFINDER:-false}" == "true" || "$(get_metadata "pathfinder" 2>/dev/null || true)" == "true" ]]; then roles+=" agent_scanner"; fi
+  # --identity keycloak: Keycloak's own database.
+  if identity_keycloak; then roles+=" keycloak"; fi
   printf '%s' "${roles}"
 }
 # ClickHouse users (chart straiker-clickhouse `users`) whose passwords live in "<cluster>/clickhouse/credentials".
@@ -299,6 +335,14 @@ tofu_init() {
   local dir=$1 out rc=0
   shift
   reset_stale_backend_cache "${dir}"
+  if airgap_on; then
+    # Offline: no -upgrade (it re-resolves every module and provider from the registry), and the module cache and lock come from the
+    # release.
+    local a init_args=()
+    for a in "$@"; do [[ "${a}" == -upgrade ]] || init_args+=("${a}"); done
+    set -- ${init_args[@]+"${init_args[@]}"}
+    airgap_seed_tofu_dir "${dir}"
+  fi
   out="$(tofu -chdir="${dir}" init "$@" 2>&1)" || rc=$?
   printf '%s\n' "${out}"
   if [[ ${rc} -ne 0 && "${out}" == *"existing cached package"* ]]; then
@@ -311,6 +355,9 @@ tofu_init() {
     else
       echo "[*] The OpenTofu provider cache ${TF_PLUGIN_CACHE_DIR} is inconsistent: empty it and re-run." >&2
     fi
+  fi
+  if [[ ${rc} -ne 0 ]] && airgap_on; then
+    echo "[*] OpenTofu init failed in air-gapped mode. If it names a provider or module it could not find or download, the release's tofu bundle (${RELEASE_DIR}/tofu) does not match this installer's terraform/ folder: use the installer inside the release (${RELEASE_DIR}/installer) and re-pull the release." >&2
   fi
   return ${rc}
 }
@@ -683,6 +730,14 @@ PUBLIC_SUBNET_IDS=""
 # --vpc-id (your own VPC keeps its range); fixed once the cluster exists.
 VPC_CIDR=""
 INSTALL_TOFU=false
+# --airgapped (ENG-563): install with NO internet egress, from the release in --release-dir alone. Remembered, fixed for the life of
+# the install. See the "Air-gapped mode" section (airgap_*) for everything it changes.
+AIRGAPPED=false # only --airgapped (or the remembered install) turns it on, never an exported variable
+# --vpc-endpoints create|existing: who provides the AWS service endpoints of a private-only VPC. Air-gapped installs default to
+# create (a new VPC) or existing (--vpc-id: the customer's VPC already has them; the installer checks).
+VPC_ENDPOINTS=""
+VPC_ENDPOINTS_EXPLICIT=false
+VPC_ENDPOINT_EXTRA="" # --vpc-endpoint-extra: more services to give an endpoint (comma list, e.g. email-smtp for Keycloak mail through SES)
 AUTO_YES=false
 PLAN_ONLY=false
 STATUS_ONLY=false
@@ -714,7 +769,7 @@ PRODUCTS_OPT=""
 declare -a VALUES_FILES=()
 # edge-infra and alb-controller run before the application charts: foundation's internal NLB (--saas-auth) and the bridge receiver's load
 # balancer are made by the AWS Load Balancer Controller, and the release's --wait would time out (or the phase block) without it.
-declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "karpenter" "k8s-preflight" "aws-artifacts" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
+declare -a ALL_PHASES=("eks-tfbe" "dns-zone" "eks-cluster" "aws-artifacts" "karpenter" "k8s-preflight" "gateway-cert" "aws-data" "external-secrets" "artifacts-sync" "edge-infra" "alb-controller" "straiker-system" "shared-secrets" "clickhouse" "data-bootstrap" "ch-sync" "platform-services" "ingest" "verify-data-layer" "ai-provider-secrets" "identity" "straiker-core" "straiker-inference" "straiker-argus-v3" "straiker-ascend" "tailscale-operator" "cert-manager" "external-dns" "cognito-triggers" "straiker-edge" "observability")
 declare -a RUN_PHASES=()
 
 CURRENT_PHASE=""
@@ -998,9 +1053,49 @@ Options:
                                    (e.g. Entra OIDC without an email claim: preferred_username).
   --allow-sso-change               Allow replacing a different SSO provider already set up (users signed in through
                                    the old one are orphaned).
+  --identity cognito|keycloak      The console's sign-in. cognito (default): Amazon Cognito, AWS only, its sign-in and SSO
+                                   need the internet. keycloak: Keycloak inside the install at <console>/auth (phase identity),
+                                   database on the install's Postgres, no internet needed: local users (password policy,
+                                   lockout, first-login password, reset by email, TOTP) plus the --sso-* provider and/or
+                                   LDAP. With keycloak, --sso-type also takes microsoft (--sso-tenant-id <Entra tenant>) and
+                                   github; amazon and apple are Cognito-only. Okta, Entra ID, PingOne, ADFS: saml or oidc.
+                                   For no internet at all use saml (upload the metadata with --sso-saml-metadata-file; only
+                                   the users' browsers talk to the provider) or LDAP. Decided on the first run; remembered.
+  --smtp-host <host>               --identity keycloak: mail relay for invitations and password resets (the customer's
+  --smtp-port <port>               relay, or SES SMTP on AWS). Port default 587 (465 with --smtp-tls ssl). --smtp-from is
+  --smtp-from <address>            the sender address. --smtp-tls starttls (default) | ssl | none. Credentials from env
+  --smtp-tls starttls|ssl|none     SMTP_USERNAME / SMTP_PASSWORD (kept in Secrets Manager). Without SMTP there are no
+                                   emails: admins hand out temporary passwords and "Forgot password?" is hidden.
+  --mfa off|optional|required      --identity keycloak: TOTP for local users. optional (default): users may enrol;
+                                   required: every new user enrols at first sign-in, SSO and LDAP users included
+                                   (use optional when the customer's identity provider already enforces MFA).
+  --password-policy <policy>       --identity keycloak: Keycloak password policy (default: length(12) and upperCase(1) and
+                                   lowerCase(1) and digits(1) and specialChars(1) and notUsername and notEmail and
+                                   passwordHistory(5)).
+  --ldap-url <ldaps://host:636>    --identity keycloak: LDAP / Active Directory users sign in with their directory password
+  --ldap-bind-dn <dn>              (read-only; imported on first sign-in). Bind password from env LDAP_BIND_PASSWORD.
+  --ldap-users-dn <dn>             --ldap-vendor ad (default) | other; --ldap-user-filter <(memberOf=...)> narrows who may
+  --ldap-vendor ad|other           sign in; --ldap-start-tls for ldap:// with StartTLS. Trusts --ca-bundle-file.
+  --ldap-user-filter <filter>
+  --ldap-start-tls
   --release-dir <dir>              A release downloaded from Distr (scripts/straiker-release.sh pull). The artifacts-sync phase pushes
                                    its images to this install's ECR and its models to the models bucket from this machine, instead of
                                    the in-cluster copy from Straiker's registry. Needs oras and aws on this machine.
+  --airgapped                      Install with NO internet egress, from --release-dir alone (one command, nothing else to download):
+                                   OpenTofu runs from the release's provider mirror and module cache; every chart and image comes
+                                   from the release/your ECR; the VPC is private-only (no NAT/IGW) with VPC endpoints for the AWS
+                                   services; the EKS API endpoint is private; sign-in is Keycloak (--identity keycloak, implied);
+                                   AI is Bedrock; the Straiker customer key is not needed. The machine running this installer must
+                                   reach the VPC (same VPC, peering, VPN or Direct Connect) and the AWS APIs (PrivateLink or proxy).
+                                   Needs --release-dir; AWS only; not with --edge-type tailscale or --ai-provider-mode trial-key/own-keys.
+                                   Remembered; fixed once the install starts.
+  --vpc-endpoint-extra <svc,...>   With --airgapped and endpoints created by this installer: more services to give an interface endpoint (the
+                                   part after com.amazonaws.<region>., e.g. email-smtp for Keycloak mail through SES). Remembered.
+  --vpc-endpoints create|existing|none
+                                   With --airgapped: create = this installer creates the AWS service endpoints (default with a new VPC);
+                                   existing = your VPC already has them (default with --vpc-id): the installer checks, and stops with
+                                   the missing list; none = your network provides them centrally (shared endpoints and private DNS
+                                   zones associated with this VPC): nothing is checked or created, you own name resolution.
   --charts-from-ecr                Package the charts in charts/, push them to the install's ECR ("<prefix>/charts/<name>", OCI) and
                                    deploy every release from there (the reference layout; Argo-compatible). Needs the aws-artifacts phase
                                    (it creates the repos). Remembered; if a chart cannot be packaged or pulled, that chart is
@@ -1217,6 +1312,21 @@ install_tofu() {
     return
   fi
 
+  # The release carries OpenTofu (tofu/bin/<os>_<arch>/tofu): no download, which an air-gapped install needs.
+  local bundled_tofu
+  if bundled_tofu="$(airgap_bundled_tofu)"; then
+    log "Installing OpenTofu from the release (${bundled_tofu}) to '${TOFU_BIN}'."
+    mkdir -p "${TOFU_INSTALL_DIR}"
+    cp -f "${bundled_tofu}" "${TOFU_BIN}"
+    chmod +x "${TOFU_BIN}"
+    export PATH="${TOFU_INSTALL_DIR}:${PATH}"
+    return
+  fi
+  if airgap_on; then
+    echo "ERROR: OpenTofu is not installed and the release has no tofu binary for $(airgap_os_arch) (${RELEASE_DIR}/tofu/bin). Install tofu ${TOFU_VERSION} or newer on this machine." >&2
+    exit 1
+  fi
+
   require_command curl
   require_command unzip
   require_command python3
@@ -1237,6 +1347,377 @@ install_tofu() {
   export PATH="${TOFU_INSTALL_DIR}:${PATH}"
   log "OpenTofu installed: $(tofu version -json \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["terraform_version"])')"
+}
+
+# ---- Air-gapped mode: --airgapped (ENG-563) -----------------------------------------------------------------------------------
+# One command, no internet egress: the release in --release-dir is the only source of charts, images, models, OpenTofu (binary,
+# providers, modules) and installer code. The AWS side is private: a private-only VPC with VPC endpoints (terraform/aws/eks
+# endpoints.tf), a private EKS API endpoint, Karpenter with an instance profile made by Terraform (IAM has no endpoint), Route 53
+# private zone + the customer's own certificate (--dns-mode private), Keycloak for sign-in (no Cognito hosted pages) and Bedrock
+# for AI. What this machine still needs is routed access to the VPC (the private EKS API) and to the AWS APIs (PrivateLink or a
+# proxy to the AWS endpoints); doc/airgap-install.md lists them.
+airgap_on() { [[ "${AIRGAPPED}" == true ]]; }
+
+# AWS services (short names after com.amazonaws.<region>.) the cluster reaches over VPC endpoints. Keep in step with
+# terraform/aws/eks/endpoints.tf (scripts/tests/test_airgap.sh checks), plus bedrock-runtime from terraform/aws/edge.
+AIRGAP_INTERFACE_ENDPOINTS="ecr.api ecr.dkr sts eks eks-auth ec2 ssm sqs elasticloadbalancing autoscaling logs monitoring secretsmanager kms elasticfilesystem xray kinesis-streams tagging bedrock bedrock-runtime"
+AIRGAP_GATEWAY_ENDPOINTS="s3 dynamodb"
+
+# Applies what --airgapped implies, once the flags are parsed (and again for a remembered install). Idempotent. A flag that
+# contradicts air-gapped mode is an error rather than silently overridden. Errors go to stderr; returns 1.
+airgap_apply_defaults() {
+  airgap_on || return 0
+  local bad=""
+  [[ "${CLOUD_PROVIDER:-aws}" == "aws" ]] || bad="${bad}  - --airgapped is for AWS (EKS) installs.\n"
+  [[ -n "${RELEASE_DIR}" ]] || bad="${bad}  - --airgapped needs --release-dir (a release pulled with scripts/straiker-release.sh pull): it is the only source of charts, images and OpenTofu.\n"
+  # tofu runs with -chdir, so the provider mirror path in its CLI config must not be relative.
+  if [[ -n "${RELEASE_DIR}" && -d "${RELEASE_DIR}" ]]; then RELEASE_DIR="$(cd "${RELEASE_DIR}" && pwd)"; fi
+  [[ -z "${ALB_PROVISION_BASTION}" || "${ALB_PROVISION_BASTION}" != true ]] || bad="${bad}  - --alb-provision-bastion: Session Manager needs the ssm, ssmmessages and ec2messages endpoints (the last two are not created here). Reach the cluster from a host that already has network access to the VPC.\n"
+  case "$(printf '%s' "${IDENTITY}" | tr '[:upper:]' '[:lower:]')" in
+    "" | keycloak) IDENTITY=keycloak ;;
+    *) bad="${bad}  - --identity ${IDENTITY}: Cognito's hosted sign-in pages and federation need the internet. Use --identity keycloak (the default here).\n" ;;
+  esac
+  case "${DNS_MODE}" in
+    "") DNS_MODE=private ;;
+    private) ;;
+    *) bad="${bad}  - --dns-mode ${DNS_MODE}: public DNS and public certificates need the internet. Use --dns-mode private (the default here) with --custom-domain and your own --alb-certificate-arn.\n" ;;
+  esac
+  case "$(printf '%s' "${SSO_TYPE}" | tr '[:upper:]' '[:lower:]')" in
+    google | microsoft | github | facebook) bad="${bad}  - --sso-type ${SSO_TYPE}: the sign-in goes to the provider's public servers. Use saml or oidc with an identity provider reachable from the cluster, or LDAP.\n" ;;
+  esac
+  [[ "${SURVEYOR:-false}" != "true" ]] || bad="${bad}  - --surveyor: its scanners use an E2B cloud sandbox and Hugging Face, which need the internet.\n"
+  [[ "${EDGE_TYPE}" != "tailscale" ]] || bad="${bad}  - --edge-type tailscale needs Tailscale's control plane. Use the default internal ALB (--dns-mode private).\n"
+  case "${AI_PROVIDER_MODE}" in
+    "") AI_PROVIDER_MODE=bedrock ;;
+    bedrock) ;;
+    *) bad="${bad}  - --ai-provider-mode ${AI_PROVIDER_MODE}: it calls Straiker's broker or an AI vendor over the internet. Use bedrock (the default here, over a VPC endpoint).\n" ;;
+  esac
+  # With --vpc-id the default is "existing"; a new VPC always gets its endpoints created. VPC_ID can still be unknown here (restored
+  # later from the install state), so nothing is defaulted when it is empty and the flag was not given.
+  if [[ -n "${VPC_ID}" ]]; then
+    [[ -n "${VPC_ENDPOINTS}" ]] || VPC_ENDPOINTS=existing
+  elif [[ "${VPC_ENDPOINTS_EXPLICIT}" == true && "${VPC_ENDPOINTS}" != create ]]; then
+    bad="${bad}  - --vpc-endpoints ${VPC_ENDPOINTS} needs --vpc-id: a VPC this installer creates has no endpoints yet.\n"
+  fi
+  # "none": the customer's network already provides the endpoints (shared, with private DNS zones associated to this VPC).
+  if [[ -n "${bad}" ]]; then
+    printf 'ERROR: --airgapped is not possible with these settings:\n%b' "${bad}" >&2
+    return 1
+  fi
+  INSTALL_TOFU=true                # tofu comes from the release when it is not installed
+  # terraform/aws/edge creates the bedrock-runtime endpoint (skipped when the VPC has one, or the network provides them: --vpc-endpoints none)
+  if [[ "${VPC_ENDPOINTS}" == none ]]; then BEDROCK_VPC_ENDPOINT=false; else BEDROCK_VPC_ENDPOINT=true; fi
+  # Private EKS API endpoint. Reachable from routed private networks only (peering, Transit Gateway, VPN, Direct Connect or an
+  # operator host in the VPC); --api-allowed-cidrs narrows it. Nothing on the internet can reach it either way.
+  CLUSTER_PUBLIC_ACCESS=false
+  CLUSTER_ENDPOINT_EXPLICIT=true
+  # The default networks allowed to reach the private API (RFC 1918) are applied in emit_eks_endpoint_tfvars and are deliberately NOT
+  # remembered as --api-allowed-cidrs: that setting also widens the internal ALB's source ranges.
+  return 0
+}
+
+# The state-file side of --airgapped, after ensure_state_file: a re-run without the flag stays air-gapped; the mode is recorded
+# and the release is checked for what an offline install needs.
+remember_airgap() {
+  local stored
+  stored="$(get_metadata "airgapped")"
+  if [[ "${stored}" == true && "${AIRGAPPED}" != true ]]; then
+    AIRGAPPED=true
+    log "This install is air-gapped (remembered); applying --airgapped."
+  fi
+  airgap_on || return 0
+  if [[ -z "${RELEASE_DIR}" ]]; then
+    RELEASE_DIR="$(get_metadata "release_dir")"
+    [[ -z "${RELEASE_DIR}" ]] || log "Using the release folder of this install: ${RELEASE_DIR}"
+  fi
+  airgap_apply_defaults || return 1
+  if [[ "${stored}" != true ]]; then
+    # An install that already has its network cannot be switched: the VPC would have to be replaced.
+    if eks_cluster_exists; then
+      echo "ERROR: --airgapped cannot be added to an install whose cluster already exists: its network, API endpoint and node classes would change under it. Install into a new cluster." >&2
+      return 1
+    fi
+  fi
+  if [[ "${stored}" != true && "$(get_metadata "install_eks_set")" == "true" && "$(get_metadata "install_eks")" != "true" ]]; then
+    echo "ERROR: this install was made on an existing cluster (no --install-eks); --airgapped builds its own cluster and cannot be added to it. Install into a new cluster name." >&2
+    return 1
+  fi
+  if [[ -z "${VPC_ID}" && -z "${VPC_CIDR}" && -z "$(get_metadata "vpc_cidr")" && -z "$(get_metadata "vpc_id")" ]]; then
+    echo "ERROR: --airgapped with a new VPC needs --vpc-cidr <private /16 or /17>. The VPC must be routed from this machine (peering, Transit Gateway, VPN), so its range must not overlap your networks, and it cannot be changed after the cluster exists." >&2
+    return 1
+  fi
+  [[ -s "${RELEASE_DIR}/release.json" ]] || { echo "ERROR: --release-dir '${RELEASE_DIR}' has no release.json. Run scripts/straiker-release.sh pull first." >&2; return 1; }
+  if [[ ! -s "${RELEASE_DIR}/tofu/manifest.json" ]]; then
+    echo "ERROR: the release in ${RELEASE_DIR} has no OpenTofu bundle (tofu/manifest.json), which an air-gapped install needs for its providers and modules. Pull a release that has one (scripts/straiker-release.sh pull --version <ver>), or ask Straiker for it." >&2
+    return 1
+  fi
+  airgap_require_tools || return 1
+  # Written only now: a first run that failed the checks above must not leave the install permanently air-gapped.
+  [[ "${stored}" == true ]] || set_metadata "airgapped" "true"
+  # Remembered (absolute) so teardown, which has no --release-dir, can find the OpenTofu bundle again.
+  [[ "$(get_metadata "release_dir")" == "${RELEASE_DIR}" ]] || set_metadata "release_dir" "${RELEASE_DIR}"
+  airgap_tofu_setup || return 1
+}
+
+# Every command-line tool the install uses must be on this machine already: nothing can be downloaded. tofu is exempt (the release
+# carries it).
+airgap_require_tools() {
+  local missing="" c
+  for c in aws kubectl helm oras python3 curl openssl htpasswd; do
+    command -v "${c}" >/dev/null 2>&1 || missing="${missing} ${c}"
+  done
+  if [[ -n "${missing}" ]]; then
+    echo "ERROR: --airgapped needs these tools already installed on this machine (nothing is downloaded):${missing}." >&2
+    echo "       scripts/straiker-release.sh tools installs them on a machine that has internet; carry them across, or use a prepared image." >&2
+    return 1
+  fi
+}
+
+# Bundle layout (written by scripts/release/publish-to-distr.sh, pulled into ${RELEASE_DIR}/tofu by straiker-release.sh pull):
+#   manifest.json                     what is inside (tofu version, providers, units)
+#   bin/<os>_<arch>/tofu              the OpenTofu binary
+#   providers/                        a filesystem mirror (tofu providers mirror)
+#   modules/<unit>/                   each unit's .terraform/modules (modules.json + the module sources), <unit> = aws-eks, aws-data...
+#   locks/<unit>.terraform.lock.hcl   provider hashes per unit
+airgap_tofu_dir() { printf '%s/tofu' "${RELEASE_DIR}"; }
+
+airgap_os_arch() {
+  local os arch
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  arch="$(uname -m)"
+  case "${arch}" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+  printf '%s_%s' "${os}" "${arch}"
+}
+
+# Points OpenTofu at the release: providers only from the mirror (never the registry), and no update checks.
+airgap_tofu_setup() {
+  local bundle rc
+  bundle="$(airgap_tofu_dir)"
+  # The Terraform working directories hold code that runs with this machine's AWS credentials: not a directory another user owns
+  # (/tmp is shared).
+  mkdir -p "${TF_BASE_ROOT}"
+  if [[ ! -O "${TF_BASE_ROOT}" ]]; then
+    echo "ERROR: ${TF_BASE_ROOT} is not owned by you: another user could plant Terraform code in it that runs with your AWS credentials. Set STRAIKER_TF_WORK_ROOT to a directory of your own (for example ~/.straiker/tf)." >&2
+    return 1
+  fi
+  chmod 700 "${TF_BASE_ROOT}" 2>/dev/null || true
+  mkdir -p "${HOME}/.straiker"
+  chmod 700 "${HOME}/.straiker" 2>/dev/null || true
+  rc="${HOME}/.straiker/airgap.tofurc"
+  (umask 077; cat > "${rc}" <<RC
+provider_installation {
+  filesystem_mirror {
+    path = "${bundle}/providers"
+  }
+  direct {
+    exclude = ["*/*"]
+  }
+}
+RC
+  )
+  if [[ -n "${TF_CLI_CONFIG_FILE:-}" && "${TF_CLI_CONFIG_FILE}" != "${rc}" ]] || [[ -f "${HOME}/.tofurc" || -f "${HOME}/.terraformrc" ]]; then
+    log "Note: this run uses its own OpenTofu CLI config (${rc}); your ~/.tofurc, ~/.terraformrc or TF_CLI_CONFIG_FILE is ignored."
+  fi
+  export TF_CLI_CONFIG_FILE="${rc}"
+  export CHECKPOINT_DISABLE=1
+  export TF_IN_AUTOMATION=1
+  # No shared plugin cache: the providers come from the local mirror, and a cache in a world-writable /tmp would let another user
+  # plant a provider that runs with this machine's AWS credentials.
+  unset TF_PLUGIN_CACHE_DIR TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE
+  # The tofu the bundle carries wrote the locks and module caches: use it ahead of any other on the PATH.
+  local bundled_bin bundled_dir
+  if bundled_bin="$(airgap_bundled_tofu)"; then
+    bundled_dir="$(dirname "${bundled_bin}")"
+    export PATH="${bundled_dir}:${PATH}"
+  fi
+  log "OpenTofu runs offline: providers from ${bundle}/providers, modules from ${bundle}/modules."
+}
+
+# The tofu binary shipped in the release for this machine, if any (echoes its path).
+airgap_bundled_tofu() {
+  [[ -n "${RELEASE_DIR}" ]] || return 1
+  local f
+  f="$(airgap_tofu_dir)/bin/$(airgap_os_arch)/tofu"
+  [[ -x "${f}" ]] || return 1
+  printf '%s' "${f}"
+}
+
+# Before an offline `tofu init` of <dir>: seed its module cache and provider lock from the bundle (init then finds every module it
+# needs already installed and does not reach the registry or GitHub).
+airgap_seed_tofu_dir() {
+  local dir=$1 unit bundle sig marker
+  bundle="$(airgap_tofu_dir)"
+  unit="${dir#"${TF_WORK_ROOT}"/}"
+  unit="${unit//\//-}"
+  # The work dir outlives an install. When the release changes (an upgrade), the module cache and lock of the old one would no longer
+  # match the new sources: re-seed from the new bundle. The bundle is identified by its manifest.
+  sig="$(cksum < "${bundle}/manifest.json" 2>/dev/null | awk '{print $1 "-" $2}')"
+  marker="${dir}/.terraform/straiker-airgap-bundle"
+  if [[ "$(cat "${marker}" 2>/dev/null || true)" != "${sig}" ]]; then
+    if [[ -f "${bundle}/modules/${unit}/modules.json" ]]; then
+      mkdir -p "${dir}/.terraform"
+      rm -rf "${dir}/.terraform/modules"
+      cp -R "${bundle}/modules/${unit}" "${dir}/.terraform/modules"
+    fi
+    if [[ -f "${bundle}/locks/${unit}.terraform.lock.hcl" ]]; then
+      cp "${bundle}/locks/${unit}.terraform.lock.hcl" "${dir}/.terraform.lock.hcl"
+    fi
+    if [[ -d "${dir}/.terraform" ]]; then printf '%s' "${sig}" > "${marker}"; fi
+  fi
+}
+
+# Air-gapped private DNS: Route 53 has no VPC endpoint, so the ExternalDNS pod cannot write records. From this machine (which reaches
+# Route 53 for Terraform anyway), UPSERT one CNAME per console host to the internal ALB in the private zone; a host that has its own
+# load balancer (the bridge receiver, a LoadBalancer Service annotated external-dns.alpha.kubernetes.io/hostname) points there.
+# The edge Web ACL is normally attached by the ALB controller (its wafv2-acl-arn annotation), which needs the WAFv2 API: not reachable
+# from the cluster here. The installer attaches it from this machine instead (idempotent). $1: the ALB's DNS name.
+airgap_associate_waf() {
+  local alb=$1 acl lb_arn
+  acl="$(get_metadata "waf_web_acl_arn")"
+  [[ -n "${acl}" && -n "${alb}" ]] || return 0
+  lb_arn="$(aws elbv2 describe-load-balancers --region "${AWS_REGION}" \
+    --query "LoadBalancers[?DNSName=='${alb}'].LoadBalancerArn | [0]" --output text 2>/dev/null || true)"
+  if [[ -z "${lb_arn}" || "${lb_arn}" == None ]]; then
+    log "WARNING: could not find the load balancer ${alb}, so the AWS WAF Web ACL is NOT attached to it. Re-run --check-dns."
+    return 1
+  fi
+  if aws wafv2 associate-web-acl --region "${AWS_REGION}" --web-acl-arn "${acl}" --resource-arn "${lb_arn}" >/dev/null 2>&1; then
+    log "AWS WAF Web ACL attached to the edge load balancer."
+  else
+    log "WARNING: could not attach the AWS WAF Web ACL ${acl} to ${lb_arn} (wafv2:AssociateWebACL; this machine needs the WAFv2 API). The per-host source allowlists are NOT enforced until it is attached: aws wafv2 associate-web-acl --web-acl-arn ${acl} --resource-arn ${lb_arn} --region ${AWS_REGION}"
+    return 1
+  fi
+}
+
+# $1 zone id, $2 ALB hostname, $3 hosts (newline separated). Never fails the install: the DNS check after it reports what is left.
+airgap_write_private_dns_records() {
+  local zone=$1 alb=$2 hosts=$3 host target svc_map changes="" n=0
+  if [[ -z "${zone}" || -z "${alb}" ]]; then
+    log "Cannot write the DNS records yet (zone '${zone:-none}', load balancer '${alb:-not ready}'): re-run --check-dns once the ALB has an address."
+    return 0
+  fi
+  svc_map="$(kubectl get svc -A -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin)["items"]
+except Exception:
+    sys.exit(0)
+for i in items:
+    ann = (i["metadata"].get("annotations") or {}).get("external-dns.alpha.kubernetes.io/hostname", "")
+    lb = ((i.get("status") or {}).get("loadBalancer") or {}).get("ingress") or [{}]
+    h = lb[0].get("hostname", "") or "PENDING"
+    for name in ann.split(","):
+        if name.strip():
+            print(name.strip() + " " + h)
+' 2>/dev/null || true)"
+  for host in ${hosts}; do
+    target="$(awk -v h="${host}" '$1 == h {print $2; exit}' <<<"${svc_map}")"
+    if [[ "${target}" == PENDING ]]; then
+      log "  ${host}: its own load balancer has no address yet: skipped (re-run --check-dns)."
+      continue
+    fi
+    target="${target:-${alb}}"
+    changes="${changes}${changes:+,}{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"${host}.\",\"Type\":\"CNAME\",\"TTL\":60,\"ResourceRecords\":[{\"Value\":\"${target}\"}]}}"
+    n=$((n + 1))
+  done
+  [[ "${n}" -gt 0 ]] || return 0
+  if aws route53 change-resource-record-sets --hosted-zone-id "${zone}" \
+      --change-batch "{\"Comment\":\"straiker ${CLUSTER_NAME} (air-gapped installer)\",\"Changes\":[${changes}]}" >/dev/null 2>&1; then
+    log "Wrote ${n} DNS record(s) into private zone ${zone} (CNAME to the internal load balancer)."
+  else
+    log "WARNING: could not write the DNS records into private zone ${zone} (route53:ChangeResourceRecordSets, and the zone must be in this account). Add these CNAMEs yourself:"
+    for host in ${hosts}; do log "  ${host}  CNAME  ${alb}"; done
+  fi
+}
+
+# True once this install's cluster has been created. The eks-cluster phase is "in_progress" while it runs (also on a re-run), so the
+# phase status alone cannot tell: eks_applied is set right after the apply succeeds.
+eks_cluster_exists() {
+  [[ "$(get_metadata "eks_applied")" == "true" || "$(get_phase_status eks-cluster 2>/dev/null || echo not_started)" == "done" ]]
+}
+
+# Who provides the endpoints of a bring-your-own VPC: create | existing | none. Decided on the first run and remembered (a re-run without
+# the flag, or before --vpc-id is restored, must not flip it: that would destroy or duplicate the endpoints).
+# Until the cluster exists an explicit --vpc-endpoints replaces what was stored (the preflight's own advice is "re-run with --vpc-endpoints
+# create"); afterwards the stored value wins, because switching would destroy or duplicate the endpoints.
+airgap_endpoints_mode() {
+  local m stored cluster_done=false
+  stored="$(get_metadata "vpc_endpoints_mode")"
+  eks_cluster_exists && cluster_done=true
+  m="${stored}"
+  if [[ "${cluster_done}" == true ]]; then
+    if [[ "${VPC_ENDPOINTS_EXPLICIT}" == true && -n "${stored}" && "${VPC_ENDPOINTS}" != "${stored}" ]]; then
+      echo "NOTE: --vpc-endpoints ${VPC_ENDPOINTS} is ignored: this install's cluster was made with '${stored}' and the endpoints cannot change mode." >&2
+    fi
+  elif [[ -n "${VPC_ID}" && "${VPC_ENDPOINTS_EXPLICIT}" == true ]]; then
+    m="${VPC_ENDPOINTS}"
+  fi
+  if [[ -z "${m}" ]]; then
+    if [[ -z "${VPC_ID}" ]]; then m=create; elif [[ "${VPC_ENDPOINTS_EXPLICIT}" == true ]]; then m="${VPC_ENDPOINTS}"; else m=existing; fi
+  fi
+  [[ "${m}" == "${stored}" ]] || set_metadata "vpc_endpoints_mode" "${m}"
+  printf '%s' "${m}"
+}
+
+# Short service names of the interface/gateway endpoints this VPC has that this install did not create, as a Terraform list.
+airgap_existing_endpoint_services() {
+  # Fails (prints nothing) when the list cannot be read: guessing "none" would make the apply create endpoints that already exist.
+  # Only endpoints that work count as present: available, and for an interface endpoint with private DNS on.
+  aws ec2 describe-vpc-endpoints --region "${AWS_REGION}" --filters "Name=vpc-id,Values=$1" --output json \
+    | python3 -c '
+import json, sys
+cluster, prefix = sys.argv[1], "com.amazonaws." + sys.argv[2] + "."
+try:
+    eps = json.load(sys.stdin)["VpcEndpoints"]
+except Exception as ex:
+    sys.exit("could not read the endpoint list: %s" % ex)
+def works(e):
+    if e.get("State") not in ("available", "pending"):
+        return False
+    return e.get("VpcEndpointType") != "Interface" or bool(e.get("PrivateDnsEnabled"))
+names = sorted({e["ServiceName"][len(prefix):] for e in eps
+                if e["ServiceName"].startswith(prefix) and works(e)
+                and not any(t["Key"] == "project" and t["Value"] == cluster for t in e.get("Tags", []))})
+print("[" + ", ".join(json.dumps(n) for n in names) + "]")
+' "${CLUSTER_NAME}" "${AWS_REGION}"
+}
+
+# --vpc-endpoints none: a best-effort look at the private hosted zones associated with the VPC, to warn early when the central
+# endpoints' names are not among them. Never blocks (the zones can be in another account).
+airgap_warn_shared_dns() {
+  local zones svc missing=""
+  zones="$(aws route53 list-hosted-zones-by-vpc --vpc-id "$1" --vpc-region "${AWS_REGION}" --query 'HostedZoneSummaries[].Name' --output text 2>/dev/null)" || {
+    log "  (could not list the private hosted zones of $1: route53:ListHostedZonesByVPC; the check is skipped.)"
+    return 0
+  }
+  for svc in api.ecr dkr.ecr sts; do
+    grep -q "${svc}.${AWS_REGION}.amazonaws.com" <<<"${zones}" || missing="${missing} ${svc}.${AWS_REGION}.amazonaws.com"
+  done
+  [[ -z "${missing}" ]] || log "  WARNING: no private hosted zone associated with $1 is named:${missing}. If the shared endpoints use another zone layout, ignore this; otherwise those names resolve to the internet and the install fails."
+}
+
+# --vpc-id with --airgapped: the VPC must already have an endpoint (private DNS on) for every service in AIRGAP_*_ENDPOINTS, or
+# --vpc-endpoints create has this installer add them. Lists what is missing. bedrock-runtime is left to terraform/aws/edge.
+airgap_check_vpc_endpoints() {
+  local vpc=$1 have missing="" svc
+  have="$(aws ec2 describe-vpc-endpoints --region "${AWS_REGION}" \
+    --filters "Name=vpc-id,Values=${vpc}" "Name=vpc-endpoint-state,Values=available,pending" \
+    --query 'VpcEndpoints[].[ServiceName,VpcEndpointType,PrivateDnsEnabled]' --output text 2>/dev/null)" || {
+    echo "could not list the VPC's endpoints (needs ec2:DescribeVpcEndpoints)"
+    return 1
+  }
+  for svc in ${AIRGAP_INTERFACE_ENDPOINTS}; do
+    [[ "${svc}" == bedrock-runtime ]] && continue
+    awk -v s="com.amazonaws.${AWS_REGION}.${svc}" '$1 == s && $2 == "Interface" && tolower($3) == "true" {f=1} END {exit f ? 0 : 1}' <<<"${have}" || missing="${missing} ${svc}"
+  done
+  for svc in ${AIRGAP_GATEWAY_ENDPOINTS}; do
+    awk -v s="com.amazonaws.${AWS_REGION}.${svc}" '$1 == s && $2 == "Gateway" {f=1} END {exit f ? 0 : 1}' <<<"${have}" || missing="${missing} ${svc}"
+  done
+  if [[ -n "${missing}" ]]; then
+    echo "the VPC ${vpc} has no endpoint (interface endpoints need private DNS enabled) for:${missing}"
+    return 1
+  fi
+  return 0
 }
 
 # The broker identifies customers by a fixed <name>@straiker.ai header.
@@ -1565,9 +2046,14 @@ Installer phases:
                              four name servers and the NS record to add in the PARENT zone (manual), then waits, before any
                              cost, until `dig +short NS <domain>` returns them. Never destroyed by the teardown.
   2) eks-cluster          - (optional, requires --install-eks) provision the EKS cluster + Karpenter IAM via Terraform.
+  2b) aws-artifacts       - create the ECR image mirror + models S3 bucket + hauler IAM role
+                             (EKS Pod Identity). Always runs; needs a cluster to already exist
+                             (ours via eks-cluster, or the customer's own via --cluster-name).
+                             Runs before karpenter so --release-dir can put Karpenter's image in ECR first.
   3) karpenter            - (optional, requires --install-eks) install the Karpenter controller itself
-                             (its OCI chart) using the IAM/SQS/pod-identity Terraform already set up.
-                             The straiker-system chart's NodePools need this CRD installed first.
+                             (its chart, from --release-dir when given) using the IAM/SQS/pod-identity
+                             Terraform already set up. The straiker-system chart's NodePools need this CRD
+                             installed first.
   4) k8s-preflight        - Always runs. Confirms the cluster is actually usable before going
                              further: kubectl reachable, a StorageClass opensearch's/postgres's PVCs can use
                              exists (prefers a real default, falls back to the lone StorageClass
@@ -1577,9 +2063,6 @@ Installer phases:
                              customer's own Karpenter has its CRDs installed and a healthy
                              controller. Catches these here, rather than straiker-system
                              hanging for its full --wait timeout or failing late and unclearly.
-  5) aws-artifacts        - create the ECR image mirror + models S3 bucket + hauler IAM role
-                             (EKS Pod Identity). Always runs; needs a cluster to already exist
-                             (ours via eks-cluster, or the customer's own via --cluster-name).
   5b) aws-data            - (AWS data tier) provision Aurora PostgreSQL, ElastiCache
                              Serverless Redis, MSK Serverless, EFS, KMS and Secrets Manager via
                              terraform/aws/data, in the cluster's private subnets. Endpoints are
@@ -1636,6 +2119,10 @@ Installer phases:
                              this phase just performs the kubectl write once the
                              cluster/Secret are guaranteed ready. These are actual
                              credential values, never written to ~/.straiker/install.json.
+ 9b) identity            - only with --identity keycloak: Keycloak (charts/straiker-identity) at <console>/auth,
+                             database "keycloak" on Aurora, realm "straiker" (console client, password policy,
+                             lockout, MFA, SMTP, the --sso-* provider, LDAP, the first admin) applied by a Job.
+                             Writes the SSO hand-over sheet (~/.straiker/sso-handoff-<cluster>.md).
  10) straiker-core        - install/upgrade release 'straiker-core' (frontend, bifrost,
                              dex, caddy — its own standalone chart). Runs after
                              straiker-system since frontend connects to that chart's
@@ -2108,6 +2595,27 @@ parse_args() {
         RELEASE_DIR=${2:-}
         shift 2
         ;;
+      --airgapped)
+        AIRGAPPED=true
+        shift
+        ;;
+      --vpc-endpoint-extra)
+        VPC_ENDPOINT_EXTRA=${2:-}
+        if [[ ! "${VPC_ENDPOINT_EXTRA}" =~ ^[a-z0-9.,-]+$ ]]; then
+          echo "ERROR: --vpc-endpoint-extra takes service names (the part after com.amazonaws.<region>.), comma separated, got '${2:-}'." >&2
+          exit 2
+        fi
+        shift 2
+        ;;
+      --vpc-endpoints)
+        VPC_ENDPOINTS=${2:-}
+        VPC_ENDPOINTS_EXPLICIT=true
+        if [[ "${VPC_ENDPOINTS}" != "create" && "${VPC_ENDPOINTS}" != "existing" && "${VPC_ENDPOINTS}" != "none" ]]; then
+          echo "ERROR: --vpc-endpoints must be 'create', 'existing' or 'none', got '${VPC_ENDPOINTS}'." >&2
+          exit 2
+        fi
+        shift 2
+        ;;
       --otel)
         ENABLE_OTEL=true
         shift
@@ -2285,6 +2793,62 @@ parse_args() {
       --sso-domains)
         SSO_DOMAINS=${2:-}
         shift 2
+        ;;
+      --sso-tenant-id)
+        SSO_TENANT_ID=${2:-}
+        shift 2
+        ;;
+      --identity)
+        IDENTITY=${2:-}
+        shift 2
+        ;;
+      --smtp-host)
+        SMTP_HOST=${2:-}
+        shift 2
+        ;;
+      --smtp-port)
+        SMTP_PORT=${2:-}
+        shift 2
+        ;;
+      --smtp-from)
+        SMTP_FROM=${2:-}
+        shift 2
+        ;;
+      --smtp-tls)
+        SMTP_TLS=${2:-}
+        shift 2
+        ;;
+      --mfa)
+        MFA_MODE=${2:-}
+        shift 2
+        ;;
+      --password-policy)
+        PASSWORD_POLICY=${2:-}
+        shift 2
+        ;;
+      --ldap-url)
+        LDAP_URL=${2:-}
+        shift 2
+        ;;
+      --ldap-bind-dn)
+        LDAP_BIND_DN=${2:-}
+        shift 2
+        ;;
+      --ldap-users-dn)
+        LDAP_USERS_DN=${2:-}
+        shift 2
+        ;;
+      --ldap-vendor)
+        LDAP_VENDOR=${2:-}
+        shift 2
+        ;;
+      --ldap-user-filter)
+        LDAP_USER_FILTER=${2:-}
+        shift 2
+        ;;
+      --ldap-start-tls)
+        LDAP_START_TLS=true
+        shift
         ;;
       --sso-apple-team-id)
         SSO_APPLE_TEAM_ID=${2:-}
@@ -2478,6 +3042,9 @@ parse_args() {
         ;;
     esac
   done
+
+  # --airgapped: apply what it implies (identity, DNS mode, AI provider, private API endpoint ...) before the checks below see them.
+  airgap_apply_defaults || exit 1
 
   # Bring-your-own-VPC: --vpc-id and --private-subnet-ids must be given together or not at all — a partial set almost
   # certainly means a typo'd/forgotten flag, not a deliberate half-BYO configuration. --public-subnet-ids is optional: leave
@@ -2936,8 +3503,45 @@ emit_eks_endpoint_tfvars() {
   local public_cidrs allowed_cidrs
   public_cidrs="$(csv_to_tf_list "${CLUSTER_PUBLIC_ACCESS_CIDRS}" "--api-public-cidrs")"
   allowed_cidrs="$(csv_to_tf_list "${CLUSTER_API_ALLOWED_CIDRS}" "--api-allowed-cidrs")"
+  # Air-gapped: the private API is reachable from routed private networks only; without --api-allowed-cidrs, all of RFC 1918.
+  if airgap_on && [[ -z "${allowed_cidrs}" ]]; then
+    allowed_cidrs='["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]'
+  fi
   [[ -n "${public_cidrs}" ]] && echo "cluster_endpoint_public_access_cidrs = ${public_cidrs}"
   [[ -n "${allowed_cidrs}" ]] && echo "cluster_endpoint_private_access_cidrs = ${allowed_cidrs}"
+
+  if airgap_on; then
+    # private_vpc (no IGW/NAT/public subnets) only for a VPC this installer creates, decided once: flipping it later would replace
+    # the network.
+    local private_vpc create_endpoints=false
+    private_vpc="$(get_metadata "private_vpc")"
+    if [[ -z "${private_vpc}" ]]; then
+      private_vpc=false
+      [[ -z "${VPC_ID}" ]] && private_vpc=true
+      set_metadata "private_vpc" "${private_vpc}"
+    fi
+    [[ "${private_vpc}" == true || "$(airgap_endpoints_mode)" == create ]] && create_endpoints=true
+    echo "private_vpc          = ${private_vpc}"
+    echo "create_vpc_endpoints = ${create_endpoints}"
+    # --vpc-endpoints create in a VPC that already has some of the endpoints: add only the missing ones. Endpoints this install made
+    # (tagged project=<cluster>) are not "existing": leaving them out would make Terraform destroy them.
+    if [[ "${create_endpoints}" == true && -n "${VPC_ID}" ]]; then
+      local skip_services
+      if ! skip_services="$(airgap_existing_endpoint_services "${VPC_ID}")"; then
+        echo "ERROR: could not list the endpoints of ${VPC_ID} (ec2:DescribeVpcEndpoints): without it the install cannot tell which ones to create. Fix the access and re-run." >&2
+        return 1
+      fi
+      echo "skip_endpoint_services = ${skip_services}"
+    fi
+    echo "isolated_vpc         = true"
+    # Extra interface endpoints (--vpc-endpoint-extra), remembered so a re-run keeps them. Only where this installer creates endpoints.
+    local extra
+    [[ -z "${VPC_ENDPOINT_EXTRA}" ]] || set_metadata "vpc_endpoint_extra" "${VPC_ENDPOINT_EXTRA}"
+    extra="$(get_metadata "vpc_endpoint_extra")"
+    if [[ "${create_endpoints}" == true && -n "${extra}" ]]; then
+      echo "vpc_endpoint_extra_services = [$(printf '"%s"' "${extra}" | sed 's/,/", "/g')]"
+    fi
+  fi
 
   # Only emitted when explicitly asked for -- leaving it unset keeps
   # terraform's null default, i.e. NAT count stays coupled to
@@ -3011,7 +3615,7 @@ validate_availability_zones_flag() {
   fi
   local have
   have="$(get_metadata "availability_zones" | tr ',' ' ' | xargs)"
-  if [[ -n "${have}" && "$(get_phase_status eks-cluster)" == "done" && "${have}" != "${azs}" ]]; then
+  if [[ -n "${have}" ]] && eks_cluster_exists && [[ "${have}" != "${azs}" ]]; then
     mark_phase_blocked "The cluster already runs in ${have}; its Availability Zones cannot be changed afterwards. Re-run without --availability-zones, or pass the same list."
     return 1
   fi
@@ -3075,7 +3679,7 @@ EOF
   # keeps the remembered range instead of falling back to the 10.0.0.0/16 default.
   local have_cidr cidr_line=""
   have_cidr="$(get_metadata "vpc_cidr")"
-  if [[ -n "${VPC_CIDR}" && -n "${have_cidr}" && "${VPC_CIDR}" != "${have_cidr}" && "$(get_phase_status eks-cluster)" == "done" ]]; then
+  if [[ -n "${VPC_CIDR}" && -n "${have_cidr}" && "${VPC_CIDR}" != "${have_cidr}" ]] && eks_cluster_exists; then
     mark_phase_blocked "The cluster's VPC already uses ${have_cidr}; its address range cannot be changed afterwards. Re-run without --vpc-cidr, or pass the same range."
     return
   fi
@@ -3380,18 +3984,38 @@ phase_eks_cluster() {
     # degrade roughly an hour later when the VPC CNI can no longer reach STS to
     # refresh its IRSA credentials, pods get evicted as the nodes go NotReady,
     # and nothing in the install output ever points at the actual cause.
-    local byo_subnet byo_egress
-    for byo_subnet in "${byo_priv_ids[@]}"; do
-      if ! byo_egress="$(byo_private_subnet_egress "${byo_subnet}")"; then
-        mark_phase_blocked "Bring-your-own-VPC preflight: ${byo_egress}.
+    if airgap_on; then
+      # Air-gapped: there is no internet route to look for. What the cluster needs instead is an endpoint for every AWS service it
+      # calls (or --vpc-endpoints create, which has this installer add them) and no route that would send traffic out.
+      if [[ "$(airgap_endpoints_mode)" == existing ]]; then
+        local byo_ep_missing
+        if ! byo_ep_missing="$(airgap_check_vpc_endpoints "${VPC_ID}")"; then
+          mark_phase_blocked "Air-gapped bring-your-own-VPC preflight: ${byo_ep_missing}.
+
+Create the missing endpoints in ${VPC_ID} (interface endpoints in the private subnets, private DNS enabled, a security group that allows 443 from the VPC; the S3 and DynamoDB gateway endpoints on the private route tables), or re-run with --vpc-endpoints create to have this installer add them. The list is AIRGAP_INTERFACE_ENDPOINTS / AIRGAP_GATEWAY_ENDPOINTS in the installer (bedrock-runtime is created by the edge-infra phase)."
+          return
+        fi
+        log "  ${VPC_ID}: every AWS service endpoint the install needs is present."
+      elif [[ "$(airgap_endpoints_mode)" == none ]]; then
+        log "  ${VPC_ID}: --vpc-endpoints none: the AWS service endpoints are your network's (shared, with private DNS zones associated to this VPC). Not checked here: if a name does not resolve to them, nodes cannot join."
+        airgap_warn_shared_dns "${VPC_ID}"
+      else
+        log "  ${VPC_ID}: the AWS service endpoints will be created by this installer (--vpc-endpoints create)."
+      fi
+    else
+      local byo_subnet byo_egress
+      for byo_subnet in "${byo_priv_ids[@]}"; do
+        if ! byo_egress="$(byo_private_subnet_egress "${byo_subnet}")"; then
+          mark_phase_blocked "Bring-your-own-VPC preflight: ${byo_egress}.
 
 This installer creates no NAT gateway when --vpc-id is set — your private subnets must provide their own outbound routing. Straiker cannot install or upgrade without it: the artifact mirror reads Straiker's source registry and bucket in us-east-1, which no VPC endpoint in ${AWS_REGION} can reach (interface and gateway endpoints are regional).
 
 Fix the route in your VPC, then re-run. For the full set of destinations to allow if egress is filtered, see doc/egress-allowlist.md."
-        return
-      fi
-      log "  ${byo_subnet}: outbound 0.0.0.0/0 via ${byo_egress}"
-    done
+          return
+        fi
+        log "  ${byo_subnet}: outbound 0.0.0.0/0 via ${byo_egress}"
+      done
+    fi
   fi
 
   local bucket_name
@@ -3449,6 +4073,7 @@ then re-run this phase."
     aws iam create-service-linked-role --aws-service-name autoscaling.amazonaws.com >/dev/null
   fi
   tofu -chdir="${EKS_DIR}" apply -auto-approve -input=false
+  set_metadata "eks_applied" "true" # from here the VPC range, the zones and the endpoint mode are fixed
 
   local cluster_name cluster_endpoint node_role_arn queue_name
   cluster_name="$(tofu -chdir="${EKS_DIR}" output -raw cluster_name)"
@@ -3456,6 +4081,19 @@ then re-run this phase."
   node_role_arn="$(tofu -chdir="${EKS_DIR}" output -raw karpenter_node_role_arn)"
   queue_name="$(tofu -chdir="${EKS_DIR}" output -raw karpenter_queue_name)"
   aws eks update-kubeconfig --region "${AWS_REGION}" --name "${cluster_name}" >/dev/null
+
+  # Air-gapped: the cluster API is private. A VPC that did not exist before this run is not routed from this machine yet, so say
+  # exactly what to connect, instead of failing in the first kubectl call below. The cluster is complete; a re-run continues from here.
+  if airgap_on && ! kubectl --request-timeout=20s get --raw=/readyz >/dev/null 2>&1; then
+    local ag_vpc
+    ag_vpc="$(tofu -chdir="${EKS_DIR}" output -raw vpc_id 2>/dev/null || true)"
+    local ag_cidr
+    ag_cidr="$(get_metadata "vpc_cidr")"
+    mark_phase_blocked "The cluster ${cluster_name} is created, but this machine cannot reach its private Kubernetes API (${cluster_endpoint}).
+
+Connect the network of this machine to ${ag_vpc:-the VPC of the cluster}: VPC peering, Transit Gateway, VPN or Direct Connect, with routes both ways (the range is ${ag_cidr:-the --vpc-cidr you gave} and is fixed now: route to it, do not change it), or run the installer from a host inside the VPC. The API only admits private ranges: add your own with --api-allowed-cidrs <cidr> if it is not RFC 1918. DNS for that API name must also resolve to its private address from here. Then re-run the same command: the install continues from this step."
+    return
+  fi
 
   # terraform-aws-modules/eks's aws-ebs-csi-driver addon installs the CSI
   # driver but creates no StorageClass at all — charts/straiker-system's
@@ -3488,6 +4126,7 @@ YAML
   set_metadata "cluster_name" "${cluster_name}"
   set_metadata "cluster_endpoint" "${cluster_endpoint}"
   set_metadata "karpenter_node_role_arn" "${node_role_arn}"
+  set_metadata "karpenter_node_instance_profile" "$(tofu -chdir="${EKS_DIR}" output -raw karpenter_node_instance_profile_name 2>/dev/null || true)"
   set_metadata "karpenter_queue_name" "${queue_name}"
   set_metadata "ebs_kms_key_arn" "$(tofu -chdir="${EKS_DIR}" output -raw ebs_kms_key_arn 2>/dev/null || true)"
 }
@@ -3608,17 +4247,28 @@ phase_karpenter() {
   local karpenter_replicas=2
   [[ "${PROVISION_STRATEGY}" == "min" ]] && karpenter_replicas=1
 
-  helm upgrade --install karpenter "oci://public.ecr.aws/karpenter/karpenter" \
+  local karpenter_chart
+  karpenter_chart="$(third_party_chart karpenter "${KARPENTER_VERSION}" karpenter "oci://public.ecr.aws/karpenter/karpenter")" || return
+  release_preload_image karpenter/controller || return
+  local karpenter_image_args=() arg
+  while IFS= read -r arg; do karpenter_image_args+=("${arg}"); done < <(third_party_image_args karpenter)
+  # Air-gapped: no route to the Pricing API or the IAM API (neither has a VPC endpoint). isolatedVPC turns the price lookups off;
+  # the nodes' instance profile is made by Terraform (eks.nodeInstanceProfile in the node classes).
+  local karpenter_airgap_args=()
+  airgap_on && karpenter_airgap_args=(--set "settings.isolatedVPC=true")
+  helm upgrade --install karpenter "${karpenter_chart}" \
     --version "${KARPENTER_VERSION}" \
     --namespace "${KARPENTER_NAMESPACE}" \
     --create-namespace \
     --set "replicas=${karpenter_replicas}" \
     --set "settings.clusterName=${cluster_name}" \
     --set "settings.interruptionQueue=${queue_name}" \
+    ${karpenter_airgap_args[@]+"${karpenter_airgap_args[@]}"} \
     --set "controller.resources.requests.cpu=1" \
     --set "controller.resources.requests.memory=1Gi" \
     --set "controller.resources.limits.cpu=1" \
     --set "controller.resources.limits.memory=1Gi" \
+    ${karpenter_image_args[@]+"${karpenter_image_args[@]}"} \
     --wait --timeout "${HELM_TIMEOUT}"
 
 }
@@ -4084,10 +4734,22 @@ phase_aws_data() {
     saas_auth_secrets='"platform/cognito/pat-exchange-assertion-secret": { "description": "PAT exchange assertion secret (plain string, shared with the api-gateway); read by the Cognito triggers" },
     "platform/platform-internal-s2s-key": { "description": "Foundation internal S2S key (plain string); read by the Cognito triggers", "password_length": 48 },'
   fi
+  # --identity keycloak: Keycloak's own secrets (master-realm admin, the console's client secret).
+  local identity_secrets=""
+  if identity_keycloak; then
+    identity_secrets='"identity/keycloak": {
+      "description": "Keycloak: master-realm admin password and the console client secret; synced to K8s by External Secrets",
+      "generated_keys": ["ADMIN_PASSWORD", "CONSOLE_CLIENT_SECRET"],
+      "password_length": 40
+    },'
+  fi
+  # Keycloak installs create no user pool: a CognitoUserAdmin statement with no pool ARNs is a malformed policy.
+  local frontend_cognito_admin=true
+  identity_keycloak && frontend_cognito_admin=false
   local saas_frontend_identity='"frontend": {
       "namespace": "'"${INFRA_NAMESPACE}"'",
       "service_account": "straiker-frontend",
-      "cognito_admin": true,
+      "cognito_admin": '"${frontend_cognito_admin}"',
       "ses_send": true,
       "artifacts_read": true,
       "saas_frontend_data": true
@@ -4154,6 +4816,7 @@ phase_aws_data() {
   },
   "secrets": {
     ${saas_auth_secrets}
+    ${identity_secrets}
     "platform/shared": {
       "description": "Shared service keys and bootstrap admin login (Secret straiker-secrets); synced to K8s by External Secrets",
       "generated_keys": [$(printf '"%s",' ${SHARED_SECRET_PROPS} | sed 's/,$//')]
@@ -4197,8 +4860,16 @@ EOF
     set_metadata "opensearch_create_slr" "${os_slr}"
   fi
 
+  # Lock the sign-in choice from here on (the default, cognito, when --identity was never given).
+  set_metadata "identity" "$(identity_mode)"
   remember_sso_settings || return
   TF_VAR_cognito_identity_providers="$(sso_identity_providers_json)"
+  # --identity keycloak: no Cognito pool at all (the provider is configured in Keycloak by phase identity).
+  if identity_keycloak; then
+    TF_VAR_cognito_identity_providers='{}'
+    TF_VAR_cognito_pools='{}'
+    export TF_VAR_cognito_pools
+  fi
   export TF_VAR_cognito_identity_providers
 
   remember_ses_settings || return
@@ -4360,7 +5031,7 @@ EOF
     set_metadata "cognito_s2s_secret" "$(tofu -chdir="${DATA_DIR}" output -json cognito_s2s_clients 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("api",{}).get("secret_name",""))' 2>/dev/null || true)"
     set_metadata "foundation_nlb_sg" "$(tofu -chdir="${DATA_DIR}" output -json cognito_trigger_network 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin) or {}).get("nlb_security_group_id",""))' 2>/dev/null || true)"
   fi
-  write_sso_handoff
+  identity_keycloak || write_sso_handoff
   local saas_json cf
   saas_json="$(tofu -chdir="${DATA_DIR}" output -json saas_frontend 2>/dev/null || echo '{}')"
   for cf in dynamodb_table_name dynamodb_guardrails_table_name audit_logs_stream; do
@@ -4494,6 +5165,68 @@ check_artifact_job() {
 # Replaces the in-cluster mirror/model-sync Jobs (no Straiker registry, bucket or broker token involved). Images go to
 # "<registry>/<prefix>/<repo>:<tag>" exactly where those Jobs would put them; models to s3://<bucket>/models/<name>/.
 # Idempotent: an image already in ECR with the release's digest is skipped; aws s3 sync only uploads what differs.
+# release_push_images <ecr_registry_prefixed> [repo...]: copy the release's images into ECR (all of them, or only the named
+# repositories), skipping any already there with the same digest. On failure: mark_phase_blocked and return 1.
+release_push_images() {
+  local ecr_registry_prefixed=$1
+  shift
+  local manifest="${RELEASE_DIR}/release.json" ecr_host="${ecr_registry_prefixed%%/*}"
+  if ! aws ecr get-login-password --region "${AWS_REGION}" | oras login "${ecr_host}" -u AWS --password-stdin >/dev/null 2>&1; then
+    mark_phase_blocked "Could not log in to ECR ${ecr_host} with oras. Check AWS credentials for region ${AWS_REGION}."
+    return 1
+  fi
+
+  local repo tag digest got n=0 total
+  total="$(python3 -c '
+import json,sys
+want = set(sys.argv[2:])
+print(sum(1 for i in json.load(open(sys.argv[1]))["images"] if not want or i["repo"] in want))' "${manifest}" "$@")"
+  while IFS=$'\t' read -r repo tag digest; do
+    n=$((n + 1))
+    [[ -d "${RELEASE_DIR}/images/${repo}/${tag}" ]] || { mark_phase_blocked "Image ${repo}:${tag} is missing from ${RELEASE_DIR}/images. Re-run scripts/straiker-release.sh pull."; return 1; }
+    got="$(oras manifest fetch --descriptor "${ecr_registry_prefixed}/${repo}:${tag}" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("digest",""))' 2>/dev/null || true)"
+    if [[ "${got}" == "${digest}" ]]; then
+      log "  [${n}/${total}] ${repo}:${tag} already in ECR."
+      continue
+    fi
+    log "  [${n}/${total}] ${repo}:${tag} -> ECR"
+    if ! oras cp --from-oci-layout "${RELEASE_DIR}/images/${repo}/${tag}:${tag}" "${ecr_registry_prefixed}/${repo}:${tag}" >/dev/null; then
+      mark_phase_blocked "Could not push ${repo}:${tag} to ${ecr_registry_prefixed}. Does the ECR repository '${TF_PREFIX}/${repo}' exist (terraform/aws/artifacts image_names)?"
+      return 1
+    fi
+  done < <(python3 -c '
+import json,sys
+want = set(sys.argv[2:])
+for i in json.load(open(sys.argv[1]))["images"]:
+    if not want or i["repo"] in want:
+        print("\t".join([i["repo"], i["tag"], i["digest"]]))' "${manifest}" "$@")
+}
+
+# --release-dir: Karpenter and External Secrets install before phase artifacts-sync loads the release into ECR, so their
+# phases push their own image from the release first (third_party_image_args then points the chart at it). Without
+# --release-dir, or a release without that image, nothing happens and the chart pulls its public image.
+release_preload_image() {
+  local repo=$1 registry
+  [[ -n "${RELEASE_DIR}" && "${CLOUD_PROVIDER}" != "gke" ]] || return 0
+  [[ -s "${RELEASE_DIR}/release.json" ]] || { mark_phase_blocked "--release-dir '${RELEASE_DIR}' has no release.json. Run scripts/straiker-release.sh pull first."; return 1; }
+  registry="$(get_metadata "ecr_registry")"
+  if [[ -z "${registry}" ]]; then
+    if airgap_on; then mark_phase_blocked "No ECR registry in the install state yet (phase aws-artifacts), so ${repo} cannot be loaded; an air-gapped install has no public registry to fall back to."; return 1; fi
+    log "WARNING: no ECR registry in install state yet (phase aws-artifacts); ${repo} comes from its public registry."
+    return 0
+  fi
+  if ! python3 -c 'import json,sys; sys.exit(0 if any(i["repo"] == sys.argv[2] for i in json.load(open(sys.argv[1]))["images"]) else 1)' \
+      "${RELEASE_DIR}/release.json" "${repo}"; then
+    if airgap_on; then mark_phase_blocked "The release in ${RELEASE_DIR} has no ${repo} image, and an air-gapped install has no public registry to fall back to. Use a release built from the same installer version."; return 1; fi
+    log "WARNING: the release in ${RELEASE_DIR} has no ${repo} image; it comes from its public registry."
+    return 0
+  fi
+  require_command oras
+  log "Loading ${repo} from the release into ECR before its chart is installed."
+  release_push_images "$(docker_registry_with_prefix "${registry}")" "${repo}"
+}
+
 release_load_artifacts() {
   local ecr_registry_prefixed=$1 models_bucket=$2 manifest="${RELEASE_DIR}/release.json"
   require_command aws
@@ -4525,33 +5258,10 @@ PY
   ensure_k8s_ready_for_charts || return 1
   kubectl create namespace "${INFRA_NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-  local ecr_host="${ecr_registry_prefixed%%/*}"
-  if ! aws ecr get-login-password --region "${AWS_REGION}" | oras login "${ecr_host}" -u AWS --password-stdin >/dev/null 2>&1; then
-    mark_phase_blocked "Could not log in to ECR ${ecr_host} with oras. Check AWS credentials for region ${AWS_REGION}."
-    return 1
-  fi
-
-  local repo tag digest got n=0 total
+  local total
   total="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["images"]))' "${manifest}")"
   log "Loading ${total} images from ${RELEASE_DIR}/images into ${ecr_registry_prefixed}..."
-  while IFS=$'\t' read -r repo tag digest; do
-    n=$((n + 1))
-    [[ -d "${RELEASE_DIR}/images/${repo}/${tag}" ]] || { mark_phase_blocked "Image ${repo}:${tag} is missing from ${RELEASE_DIR}/images. Re-run scripts/straiker-release.sh pull."; return 1; }
-    got="$(oras manifest fetch --descriptor "${ecr_registry_prefixed}/${repo}:${tag}" 2>/dev/null \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("digest",""))' 2>/dev/null || true)"
-    if [[ "${got}" == "${digest}" ]]; then
-      log "  [${n}/${total}] ${repo}:${tag} already in ECR."
-      continue
-    fi
-    log "  [${n}/${total}] ${repo}:${tag} -> ECR"
-    if ! oras cp --from-oci-layout "${RELEASE_DIR}/images/${repo}/${tag}:${tag}" "${ecr_registry_prefixed}/${repo}:${tag}" >/dev/null; then
-      mark_phase_blocked "Could not push ${repo}:${tag} to ${ecr_registry_prefixed}. Does the ECR repository '${TF_PREFIX}/${repo}' exist (terraform/aws/artifacts image_names)?"
-      return 1
-    fi
-  done < <(python3 -c '
-import json,sys
-for i in json.load(open(sys.argv[1]))["images"]:
-    print("\t".join([i["repo"], i["tag"], i["digest"]]))' "${manifest}")
+  release_push_images "${ecr_registry_prefixed}" || return 1
 
   local models=() m
   while IFS= read -r m; do [[ -n "${m}" ]] && models+=("${m}"); done < <(inference_models_for_products)
@@ -4832,8 +5542,7 @@ phase_straiker_system() {
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${INFRA_CHART_NAME}"
 
   # Prefer the in-workspace chart (as the artifact chart does) so local chart changes apply at once, e.g. the
   # straiker-clickhouse node pool. A pinned --chart-version, or a bundle without charts/, uses the published chart.
@@ -4882,6 +5591,10 @@ phase_straiker_system() {
     if [[ -n "${tf_node_role_arn}" ]]; then
       log "Auto-filling eks.nodeRole from this installer's Terraform outputs."
       cmd+=(--set "eks.nodeRole=${tf_node_role_arn}")
+      # Air-gapped: the node classes name the instance profile Terraform made, so Karpenter never calls IAM.
+      if airgap_on && [[ -n "$(get_metadata "karpenter_node_instance_profile")" ]]; then
+        cmd+=(--set "eks.nodeInstanceProfile=$(get_metadata "karpenter_node_instance_profile")")
+      fi
       # Encrypted node volumes: the Karpenter node classes carry the customer-managed key (the system node group has it from Terraform).
       if [[ "$(get_metadata "encrypt_node_volumes")" == "true" && -n "$(get_metadata "ebs_kms_key_arn")" ]]; then
         cmd+=(--set-string "eks.ebsKmsKeyId=$(get_metadata "ebs_kms_key_arn")")
@@ -5388,6 +6101,24 @@ phase_data_bootstrap() {
     --set-string "msk.bootstrapBrokers=${brokers//,/\\,}"
   )
   data_sets+=(${aurora_sets[@]+"${aurora_sets[@]}"})
+  # The db bootstrap job's psql: the postgres image mirrored into this install's ECR, not Docker Hub (the chart default).
+  local data_ecr
+  data_ecr="$(get_metadata "ecr_registry")"
+  if [[ -n "${data_ecr}" ]]; then
+    data_sets+=(--set-string "images.psql=$(docker_registry_with_prefix "${data_ecr}")/library/postgres:16-alpine")
+  fi
+  # The MSK topics job's Kafka CLI image with the aws-msk-iam-auth jar baked in, when the release (or the mirror Job) has
+  # put it in this install's ECR: the job then downloads nothing. Otherwise the chart's cp-kafka + jar from GitHub.
+  local kafka_repo
+  kafka_repo="$(ecr_mirror_repo confluentinc/cp-kafka-msk-iam 7.7.1-2.3.7)"
+  if [[ -n "${kafka_repo}" ]]; then
+    data_sets+=(--set-string "images.kafka=${kafka_repo}:7.7.1-2.3.7"
+      --set-string "images.kafkaIamAuthJar=/usr/share/java/kafka/aws-msk-iam-auth-all.jar")
+  fi
+  # --identity keycloak: Keycloak's database (role password in db/passwords, key PASSWORD_keycloak of straiker-db-dsn).
+  if identity_keycloak; then
+    data_sets+=(--set-string "databases.keycloak.envKey=KEYCLOAK_DATABASE_CONNECTION_STRING")
+  fi
   # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then
     data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
@@ -5614,6 +6345,377 @@ gateway_via_alb() {
 # foundation's internal NLB, which exists only after platform-services, so: phase aws-data creates the security groups and the two
 # secret containers; platform-services installs foundation with the NLB and the gateway on Cognito; this phase uploads the zip, fills the
 # secrets, waits for the NLB address and re-applies the data module with the triggers.
+# ---- Console sign-in: Cognito or Keycloak (--identity, ENG-563) ---------------------------------------------------------------
+# The remembered choice wins; before the first run records one, the flag (default cognito).
+identity_mode() {
+  local m
+  m="$(get_metadata "identity" 2>/dev/null || true)"
+  if [[ -z "${m}" ]]; then
+    m="$(printf '%s' "${IDENTITY:-cognito}" | tr '[:upper:]' '[:lower:]')"
+  fi
+  printf '%s' "${m}"
+}
+identity_keycloak() { [[ "$(identity_mode)" == "keycloak" ]]; }
+
+# Validates --identity and the Keycloak settings and remembers them (no secrets: phase identity stores those). Runs at
+# start-up, before any phase, so a bad value stops the install before anything is built. Errors go to stderr.
+remember_identity() {
+  local want stored
+  want="$(printf '%s' "${IDENTITY}" | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "${want}" && "${want}" != "cognito" && "${want}" != "keycloak" ]]; then
+    echo "ERROR: --identity must be cognito or keycloak." >&2
+    return 1
+  fi
+  stored="$(get_metadata "identity")"
+  # Sign-in exists once aws-data has run (it builds the Cognito pool, or records keycloak) or a pool/realm is recorded.
+  local built=false aws_data_status
+  aws_data_status="$(get_phase_status aws-data 2>/dev/null || echo not_started)"
+  if [[ "${aws_data_status}" != "not_started" && "${aws_data_status}" != "skipped" || -n "$(get_metadata "cognito_pool_id")$(get_metadata "keycloak_issuer")" ]]; then
+    built=true
+  fi
+  # Installs that predate the flag and already ran aws-data are Cognito installs (switching would destroy their pool).
+  if [[ -z "${stored}" && "${built}" == true ]]; then
+    stored=cognito
+    set_metadata "identity" "cognito"
+  fi
+  # The choice is locked once sign-in exists; before that the flag may still change it.
+  if [[ -n "${stored}" && -n "${want}" && "${want}" != "${stored}" ]]; then
+    if [[ "${built}" == true ]]; then
+      echo "ERROR: this install signs in with ${stored}; switching to ${want} would leave every user without an account. Start a new install for ${want}." >&2
+      return 1
+    fi
+    set_metadata "identity" "${want}"
+  fi
+  # Only an explicit flag is recorded here; phase aws-data records the effective choice when it builds sign-in.
+  [[ -n "${stored}" || -z "${want}" ]] || set_metadata "identity" "${want}"
+  identity_keycloak || return 0
+
+  if [[ "${SAAS_AUTH}" == true ]] || saas_auth_on; then
+    echo "ERROR: --saas-auth is Cognito's (Lambda triggers on the user pool); with --identity keycloak the gateway signs its own tokens. Drop --saas-auth." >&2
+    return 1
+  fi
+  if [[ -n "${MFA_MODE}" ]]; then
+    case "${MFA_MODE}" in off|optional|required) set_metadata "identity_mfa" "${MFA_MODE}" ;; *)
+      echo "ERROR: --mfa must be off, optional or required." >&2; return 1 ;;
+    esac
+  fi
+  [[ -n "${PASSWORD_POLICY}" ]] && set_metadata "identity_password_policy" "${PASSWORD_POLICY}"
+  if [[ -n "${SMTP_HOST}${SMTP_FROM}" ]]; then
+    if [[ -z "${SMTP_HOST}" || ! "${SMTP_FROM}" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+      echo "ERROR: SMTP needs --smtp-host <host> and --smtp-from <address>." >&2
+      return 1
+    fi
+    case "${SMTP_TLS:-starttls}" in starttls|ssl|none) ;; *) echo "ERROR: --smtp-tls must be starttls, ssl or none." >&2; return 1 ;; esac
+    if [[ -n "${SMTP_PORT}" && ! "${SMTP_PORT}" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: --smtp-port must be a number." >&2
+      return 1
+    fi
+    set_metadata "smtp_host" "${SMTP_HOST}"
+    set_metadata "smtp_port" "${SMTP_PORT}"
+    set_metadata "smtp_from" "${SMTP_FROM}"
+    set_metadata "smtp_tls" "${SMTP_TLS:-starttls}"
+  fi
+  if [[ -n "${LDAP_URL}${LDAP_BIND_DN}${LDAP_USERS_DN}" ]]; then
+    if [[ ! "${LDAP_URL}" =~ ^ldaps?:// || -z "${LDAP_BIND_DN}" || -z "${LDAP_USERS_DN}" ]]; then
+      echo "ERROR: LDAP needs --ldap-url <ldaps://host:636>, --ldap-bind-dn <dn> and --ldap-users-dn <dn> (password in env LDAP_BIND_PASSWORD)." >&2
+      return 1
+    fi
+    if [[ "${LDAP_URL}" == ldap://* && "${LDAP_START_TLS}" != true ]]; then
+      echo "ERROR: --ldap-url ldap:// sends the directory passwords in clear: use ldaps:// or add --ldap-start-tls." >&2
+      return 1
+    fi
+    case "${LDAP_VENDOR:-ad}" in ad|other) ;; *) echo "ERROR: --ldap-vendor must be ad or other." >&2; return 1 ;; esac
+    set_metadata "ldap_url" "${LDAP_URL}"
+    set_metadata "ldap_bind_dn" "${LDAP_BIND_DN}"
+    set_metadata "ldap_users_dn" "${LDAP_USERS_DN}"
+    set_metadata "ldap_vendor" "${LDAP_VENDOR:-ad}"
+    set_metadata "ldap_user_filter" "${LDAP_USER_FILTER}"
+    set_metadata "ldap_start_tls" "${LDAP_START_TLS:-false}"
+  fi
+}
+
+# Keycloak's address as the console's browser sees it (same rule as straiker-frontend's "frontend.origin"): the custom domain
+# when there is one, otherwise empty (the charts then default to https://app.<appDomain>:<edge port>).
+identity_console_origin() {
+  local custom_domain
+  custom_domain="$(get_metadata "custom_domain")"
+  if [[ -n "${custom_domain}" && ( "${EDGE_TYPE}" == "none" || "${EDGE_TYPE}" == "alb" || "${EDGE_TYPE}" == "xalb" || "${EDGE_TYPE}" == "tailscale" ) ]]; then
+    printf 'https://%s' "$(custom_domain_hostname straiker)"
+  fi
+}
+
+# The console's origin for the realm (redirect URI, SAML entity ID): the custom-domain origin, or the charts' default.
+identity_effective_origin() {
+  local o
+  o="$(identity_console_origin)"
+  if [[ -z "${o}" ]]; then
+    local app_domain="straiker.internal" values_file v
+    for values_file in "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"; do
+      v="$(sed -n 's/^  appDomain: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${values_file}" | head -1)"
+      [[ -n "${v}" ]] && app_domain="${v}"
+    done
+    o="https://app.${app_domain}:8443"
+  fi
+  printf '%s' "${o}"
+}
+
+# Secrets the realm needs that the operator supplies (SMTP login, LDAP bind password): new values from the environment go to
+# Secrets Manager <cluster>/identity/credentials (merged with what is there); prints the stored JSON.
+identity_credentials_json() {
+  local sid="${CLUSTER_NAME}/identity/credentials" current merged tmp
+  current="$(aws secretsmanager get-secret-value --secret-id "${sid}" --region "${AWS_REGION}" --query SecretString --output text 2>/dev/null || echo '{}')"
+  merged="$(CUR="${current}" SU="${SMTP_USERNAME:-}" SP="${SMTP_PASSWORD:-}" LP="${LDAP_BIND_PASSWORD:-}" python3 -c '
+import json, os
+c = json.loads(os.environ["CUR"] or "{}")
+for k, e in (("smtp_username", "SU"), ("smtp_password", "SP"), ("ldap_bind_password", "LP")):
+    if os.environ[e]:
+        c[k] = os.environ[e]
+print(json.dumps(c))')"
+  if [[ "${merged}" != "${current}" ]]; then
+    tmp="$(mktemp)"
+    chmod 600 "${tmp}"
+    printf '%s' "${merged}" > "${tmp}"
+    if ! sm_put_secret_file "${sid}" "${tmp}"; then
+      rm -f "${tmp}"
+      echo "ERROR: could not store the SMTP/LDAP credentials in Secrets Manager (${sid})." >&2
+      return 1
+    fi
+    rm -f "${tmp}"
+  fi
+  printf '%s' "${merged}"
+}
+
+# The first admin's temporary password: generated once (it must meet the realm's password policy, so it has every
+# character class), kept in Secrets Manager <cluster>/identity/first-admin, never shown in logs.
+identity_first_admin_password() {
+  local sid="${CLUSTER_NAME}/identity/first-admin" pw tmp
+  pw="$(secret_bundle_value "${sid}" password)"
+  if [[ -z "${pw}" ]]; then
+    pw="$(python3 -c '
+import secrets, string
+a = string.ascii_letters + string.digits
+print("".join(secrets.choice(a) for _ in range(20)) + "#" + secrets.choice(string.ascii_uppercase) + secrets.choice(string.ascii_lowercase) + secrets.choice(string.digits) + "!")')"
+    tmp="$(mktemp)"
+    chmod 600 "${tmp}"
+    PW="${pw}" python3 -c 'import json, os; print(json.dumps({"password": os.environ["PW"]}))' > "${tmp}"
+    sm_put_secret_file "${sid}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    rm -f "${tmp}"
+  fi
+  printf '%s' "${pw}"
+}
+
+# Phase identity (--identity keycloak): Keycloak in the install, its realm, the hand-over sheet for the customer's IT.
+phase_identity() {
+  if ! identity_keycloak; then
+    log "Skipping: the console signs in with Cognito (--identity keycloak not set)."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "--identity is cognito."
+    return
+  fi
+  if [[ "${DATA_LAYER}" != "true" ]]; then
+    mark_phase_blocked "--identity keycloak keeps Keycloak's database on the install's Aurora: run with --data-layer."
+    return
+  fi
+  require_command helm
+  require_command kubectl
+  require_command aws
+  require_command python3
+  ensure_k8s_ready_for_charts || return
+
+  local admin_email
+  admin_email="${ADMIN_EMAIL:-$(get_metadata "admin_email")}"
+  if [[ -z "${admin_email}" ]]; then
+    mark_phase_blocked "Keycloak needs the first admin: pass --admin-email <address> (remembered in install state)."
+    return
+  fi
+  set_metadata "admin_email" "${admin_email}"
+
+  local aurora_host
+  aurora_host="$(get_metadata "aurora_endpoint")"
+  if [[ -z "${aurora_host}" ]]; then
+    mark_phase_blocked "No aurora_endpoint in install state. Run phase 'aws-data' first."
+    return
+  fi
+  if ! kubectl get secret straiker-db-dsn -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.PASSWORD_keycloak}' 2>/dev/null | grep -q .; then
+    mark_phase_blocked "Keycloak's database password (straiker-db-dsn PASSWORD_keycloak) is missing: re-run phases aws-data and data-bootstrap (--phase aws-data --rerun-phase, then --phase data-bootstrap --rerun-phase)."
+    return
+  fi
+
+  # Keycloak's own secrets (master-realm admin, the console's client secret), generated by Terraform in aws-data.
+  ensure_synced_secret straiker-identity "${CLUSTER_NAME}/identity/keycloak" straiker-identity "%s" \
+    "ADMIN_PASSWORD CONSOLE_CLIENT_SECRET" || return
+  local console_secret
+  console_secret="$(secret_bundle_value "${CLUSTER_NAME}/identity/keycloak" CONSOLE_CLIENT_SECRET)"
+  if [[ -z "${console_secret}" ]]; then
+    mark_phase_blocked "Secrets Manager ${CLUSTER_NAME}/identity/keycloak has no CONSOLE_CLIENT_SECRET: re-run phase aws-data (--rerun-phase)."
+    return
+  fi
+
+  local creds first_pw origin
+  creds="$(identity_credentials_json)" || { mark_phase_blocked "Could not store the SMTP/LDAP credentials in Secrets Manager."; return; }
+  first_pw="$(identity_first_admin_password)" || { mark_phase_blocked "Could not store the first admin's temporary password in Secrets Manager."; return; }
+  origin="$(identity_effective_origin)"
+
+  # The customer's provider: SAML metadata (stored file, or the URL fetched now) or OIDC discovery, read here and turned
+  # into explicit settings, so Keycloak never needs to fetch them itself.
+  local sso_type sso_name saml_xml="" oidc_disc="" sso_secret=""
+  sso_type="$(get_metadata "sso_type")"
+  sso_name="$(get_metadata "sso_name")"
+  if [[ -n "${sso_name}" ]]; then
+    case "${sso_type}" in
+      SAML)
+        if [[ -n "$(get_metadata "sso_saml_metadata_file")" && -r "$(get_metadata "sso_saml_metadata_file")" ]]; then
+          saml_xml="$(cat "$(get_metadata "sso_saml_metadata_file")")"
+        elif [[ -n "$(get_metadata "sso_saml_metadata_url")" ]]; then
+          saml_xml="$(curl -fsS --max-time 20 --proto '=https' "$(get_metadata "sso_saml_metadata_url")" 2>/dev/null || true)"
+        fi
+        if [[ -z "${saml_xml}" ]]; then
+          mark_phase_blocked "Cannot read the SAML metadata of '${sso_name}': pass --sso-saml-metadata-file <xml> (download it from the provider)."
+          return
+        fi
+        ;;
+      OIDC)
+        oidc_disc="$(curl -fsS --max-time 20 --proto '=https' "$(get_metadata "sso_oidc_issuer")/.well-known/openid-configuration" 2>/dev/null || true)"
+        if [[ -z "${oidc_disc}" ]]; then
+          mark_phase_blocked "Cannot read the OIDC discovery document of '${sso_name}' ($(get_metadata "sso_oidc_issuer")/.well-known/openid-configuration) from this machine."
+          return
+        fi
+        ;;
+    esac
+    if [[ "${sso_type}" != "SAML" ]]; then
+      sso_secret="$(secret_bundle_value "${CLUSTER_NAME}/cognito/sso-credentials" client_secret)"
+      if [[ -z "${sso_secret}" ]]; then
+        mark_phase_blocked "No client secret stored for '${sso_name}': pass it in env SSO_CLIENT_SECRET with the --sso-* flags (phase aws-data stores it)."
+        return
+      fi
+    fi
+  fi
+
+  local mfa
+  mfa="$(get_metadata "identity_mfa")"
+  mfa="${mfa:-optional}"
+  local cfg_dir
+  cfg_dir="$(mktemp -d)"
+  chmod 700 "${cfg_dir}"
+  if ! OUT_DIR="${cfg_dir}" REALM=straiker ORIGIN="${origin}" CONSOLE_CLIENT_ID=straiker-console CONSOLE_CLIENT_SECRET="${console_secret}" \
+      DISPLAY_NAME="${STRAIKER_CUSTOMER_NAME:-$(get_metadata "straiker_customer_name")}" \
+      PASSWORD_POLICY="$(get_metadata "identity_password_policy")" \
+      SMTP_HOST="$(get_metadata "smtp_host")" SMTP_PORT="$(get_metadata "smtp_port")" SMTP_FROM="$(get_metadata "smtp_from")" \
+      SMTP_TLS="$(get_metadata "smtp_tls")" \
+      SMTP_USERNAME="$(printf '%s' "${creds}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("smtp_username",""))')" \
+      SMTP_PASSWORD="$(printf '%s' "${creds}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("smtp_password",""))')" \
+      ADMIN_EMAIL="${admin_email}" ADMIN_TEMP_PASSWORD="${first_pw}" MFA="${mfa}" \
+      SSO_TYPE="${sso_name:+${sso_type}}" SSO_ALIAS="${sso_name}" SSO_DISPLAY_NAME="${sso_name}" \
+      SSO_CLIENT_ID="$(get_metadata "sso_client_id")" SSO_CLIENT_SECRET="${sso_secret}" SSO_EMAIL_CLAIM="$(get_metadata "sso_email_claim")" \
+      SSO_TENANT_ID="$(get_metadata "sso_tenant_id")" SSO_DOMAINS="$(get_metadata "sso_domains")" \
+      SSO_SAML_METADATA="${saml_xml}" SSO_OIDC_DISCOVERY="${oidc_disc}" \
+      LDAP_URL="$(get_metadata "ldap_url")" LDAP_BIND_DN="$(get_metadata "ldap_bind_dn")" LDAP_USERS_DN="$(get_metadata "ldap_users_dn")" \
+      LDAP_VENDOR="$(get_metadata "ldap_vendor")" LDAP_USER_FILTER="$(get_metadata "ldap_user_filter")" \
+      LDAP_START_TLS="$(get_metadata "ldap_start_tls")" \
+      LDAP_BIND_PASSWORD="$(printf '%s' "${creds}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ldap_bind_password",""))')" \
+      python3 "${REPO_ROOT}/scripts/keycloak-realm.py"; then
+    rm -rf "${cfg_dir}"
+    mark_phase_blocked "Could not render Keycloak's realm configuration (see the error above)."
+    return
+  fi
+  if [[ -n "$(get_metadata "ldap_url")" ]] && ! printf '%s' "${creds}" | grep -q '"ldap_bind_password"'; then
+    rm -rf "${cfg_dir}"
+    mark_phase_blocked "LDAP needs the bind password: env LDAP_BIND_PASSWORD (stored in Secrets Manager ${CLUSTER_NAME}/identity/credentials)."
+    return
+  fi
+  # The realm configuration holds secrets: a Secret applied by kubectl (never helm values, which land in release history).
+  kubectl create secret generic straiker-identity-config -n "${INFRA_NAMESPACE}" --from-file="${cfg_dir}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null || { rm -rf "${cfg_dir}"; return 1; }
+  rm -rf "${cfg_dir}"
+
+  local -a cmd=(
+    helm upgrade --install straiker-identity "${CHARTS_ROOT}/straiker-identity"
+    --namespace "${INFRA_NAMESPACE}" --wait --timeout "${HELM_TIMEOUT}"
+    --set-string "db.host=${aurora_host}"
+    --set "db.port=$(get_metadata "aurora_port")"
+    --set-string "config.secretName=straiker-identity-config"
+    --set-string "config.adminEmail=${admin_email}"
+    --set-string "config.mfa=${mfa}"
+    --set "config.smtpEnabled=$([[ -n "$(get_metadata "smtp_host")" ]] && echo true || echo false)"
+  )
+  # Always the same origin the realm (redirect URI, SAML entity ID) and keycloak_issuer were built from, so Keycloak's
+  # KC_HOSTNAME can never drift from what the console checks.
+  cmd+=(--set-string "origin=${origin}")
+  local keycloak_repo
+  keycloak_repo="$(ecr_mirror_repo keycloak/keycloak "${KEYCLOAK_IMAGE_TAG}")"
+  if [[ -n "${keycloak_repo}" ]]; then
+    cmd+=(--set-string "global.dockerRegistry=${keycloak_repo%/keycloak/keycloak}")
+  elif [[ -n "$(get_metadata "ecr_registry")" ]]; then
+    log "WARN  keycloak/keycloak:${KEYCLOAK_IMAGE_TAG} is not in the install's ECR mirror; pulling it from quay.io (needs internet)."
+  fi
+  production_sizing && cmd+=(--set replicas=2)
+  local customer_ca
+  customer_ca="$(customer_ca_file)"
+  [[ -n "${customer_ca}" ]] && cmd+=(--set-file "customCa.pem=${customer_ca}")
+  # No --values files: they are written for straiker-core, and a global.dockerRegistry there would point Keycloak's image at
+  # a registry that does not hold it. Everything this chart needs is set above.
+  log "Installing Keycloak (release straiker-identity) and applying realm 'straiker' (this takes a few minutes on the first run)..."
+  if ! "${cmd[@]}"; then
+    # The realm is applied by a hook Job whose output helm does not show: print it so the cause is on screen.
+    log "Keycloak configuration job output (kubectl -n ${INFRA_NAMESPACE} logs job/keycloak-config):"
+    kubectl -n "${INFRA_NAMESPACE}" logs job/keycloak-config --tail=40 2>/dev/null | sed 's/^/    /' || true
+    mark_phase_blocked "Keycloak did not install or its realm configuration failed (output above). Fix and re-run --phase identity --rerun-phase."
+    return
+  fi
+
+  set_metadata "keycloak_issuer" "${origin}/auth/realms/straiker"
+  write_keycloak_sso_handoff "${origin}"
+  log "Keycloak is up: ${origin}/auth (realm straiker). First admin ${admin_email} signs in at ${origin} with the temporary"
+  log "password from: aws secretsmanager get-secret-value --secret-id ${CLUSTER_NAME}/identity/first-admin --region ${AWS_REGION} --query SecretString --output text"
+  [[ -n "$(get_metadata "smtp_host")" ]] && log "  (they were also emailed a link to set their password)."
+  log "Keycloak's own admin console (break-glass; the edge does not expose it): kubectl -n ${INFRA_NAMESPACE} port-forward svc/keycloak 8080:8080,"
+  log "  then http://localhost:8080/auth/admin  user admin, password: Secrets Manager ${CLUSTER_NAME}/identity/keycloak ADMIN_PASSWORD."
+}
+
+# Hand-over sheet for the customer's IT (no secrets): what to register at their identity provider for Keycloak.
+write_keycloak_sso_handoff() {
+  local origin="$1" name type base f
+  name="$(get_metadata "sso_name")"
+  [[ -n "${name}" ]] || return 0
+  type="$(get_metadata "sso_type")"
+  base="${origin}/auth/realms/straiker"
+  mkdir -p "${HOME}/.straiker"
+  f="${HOME}/.straiker/sso-handoff-${CLUSTER_NAME}.md"
+  {
+    echo "# Straiker sign-in: settings for your identity provider (${name}, ${type})"
+    echo
+    case "${type}" in
+      SAML)
+        echo "Register Straiker as a SAML 2.0 service provider (application):"
+        echo
+        echo "| Setting | Value |"
+        echo "|---|---|"
+        echo "| Entity ID / Audience | \`${base}\` |"
+        echo "| ACS (reply) URL, HTTP-POST | \`${base}/broker/${name}/endpoint\` |"
+        echo "| Service provider metadata | \`${base}/broker/${name}/endpoint/descriptor\` |"
+        echo "| NameID format | emailAddress (or persistent, with an email attribute) |"
+        echo "| Attributes | \`email\` (required), \`givenName\`, \`sn\` (optional) |"
+        echo
+        echo "Send back: your IdP metadata XML (the install reads it from a file; no connection from Straiker to your provider is needed)."
+        ;;
+      *)
+        echo "Register Straiker as a web application (OIDC / OAuth 2.0, authorization code):"
+        echo
+        echo "| Setting | Value |"
+        echo "|---|---|"
+        echo "| Redirect (callback) URI | \`${base}/broker/${name}/endpoint\` |"
+        echo "| Scopes | openid email profile |"
+        echo "| Client authentication | client secret, sent in the request body (client_secret_post) |"
+        echo
+        echo "Send back: client ID and client secret (the secret over a secure channel)."
+        [[ "${type}" == "OIDC" ]] && echo "Keycloak (inside the install) calls your provider's token and JWKS endpoints: allow that egress."
+        ;;
+    esac
+    echo
+    echo "Users sign in at ${origin}. Allowed email domains: $(get_metadata "sso_domains")."
+  } > "${f}"
+  log "SSO hand-over sheet for the customer's IT: ${f}"
+}
+
 saas_auth_on() { [[ "$(get_metadata "saas_auth")" == "true" ]]; }
 # --saas-auth was on at some point: its security groups and secret containers exist and stay (state), even after --no-saas-auth.
 saas_auth_provisioned() { saas_auth_on || [[ -n "$(get_metadata "foundation_nlb_sg")" ]]; }
@@ -6622,8 +7724,8 @@ phase_external_secrets() {
   require_command kubectl
   ensure_k8s_ready_for_charts || return
 
-  helm repo add --force-update "${ESO_HELM_REPO_NAME}" "${ESO_HELM_REPO_URL}" >/dev/null
-  helm repo update "${ESO_HELM_REPO_NAME}" >/dev/null
+  local eso_chart
+  eso_chart="$(third_party_chart external-secrets "${ESO_VERSION}" "${ESO_HELM_REPO_NAME}" "${ESO_HELM_REPO_URL}")" || return
 
   # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only node is
   # the tainted system node: without this toleration the three pods stay Pending until Helm's wait times out. The artifact sync
@@ -6637,13 +7739,17 @@ phase_external_secrets() {
       --set-string "${eso_scope}[0].effect=NoSchedule"
     )
   done
-  helm upgrade --install "${ESO_RELEASE}" "${ESO_HELM_REPO_NAME}/external-secrets" \
+  release_preload_image external-secrets/external-secrets || return
+  local eso_image_args=() arg
+  while IFS= read -r arg; do eso_image_args+=("${arg}"); done < <(third_party_image_args external-secrets)
+  helm upgrade --install "${ESO_RELEASE}" "${eso_chart}" \
     --version "${ESO_VERSION}" \
     --namespace "${ESO_NAMESPACE}" \
     --create-namespace \
     --set "installCRDs=true" \
     --set "serviceAccount.name=${ESO_SERVICE_ACCOUNT}" \
     "${eso_toleration_args[@]}" \
+    ${eso_image_args[@]+"${eso_image_args[@]}"} \
     --wait \
     --timeout "${HELM_TIMEOUT}"
 
@@ -6825,7 +7931,11 @@ sso_preflight() {
       if [[ -n "${url}" ]]; then
         if ! curl -fsS --max-time 20 --proto '=https' -o "${tmp}" "${url}" 2>/dev/null; then
           rm -f "${tmp}"
-          mark_phase_blocked "The SAML metadata URL is not reachable from here (${url}). Cognito fetches it from AWS, so it must be public: use --sso-saml-metadata-file for a private provider, or --skip-sso-preflight if only this machine cannot reach it."
+          if identity_keycloak; then
+            mark_phase_blocked "The SAML metadata URL is not reachable from here (${url}). The installer reads it to configure Keycloak: use --sso-saml-metadata-file (download it from the provider) instead."
+          else
+            mark_phase_blocked "The SAML metadata URL is not reachable from here (${url}). Cognito fetches it from AWS, so it must be public: use --sso-saml-metadata-file for a private provider, or --skip-sso-preflight if only this machine cannot reach it."
+          fi
           return 1
         fi
       else
@@ -6869,7 +7979,11 @@ print("%d %s" % (days, last.date()))
     OIDC)
       if ! curl -fsS --max-time 20 --proto '=https' -o "${tmp}" "${issuer%/}/.well-known/openid-configuration" 2>/dev/null; then
         rm -f "${tmp}"
-        mark_phase_blocked "The OIDC discovery document is not reachable (${issuer%/}/.well-known/openid-configuration). Cognito fetches it from AWS, so the issuer must be public; use --skip-sso-preflight if only this machine cannot reach it."
+        if identity_keycloak; then
+          mark_phase_blocked "The OIDC discovery document is not reachable from here (${issuer%/}/.well-known/openid-configuration). The installer reads it to configure Keycloak; Keycloak itself must also reach the provider's token and JWKS URLs."
+        else
+          mark_phase_blocked "The OIDC discovery document is not reachable (${issuer%/}/.well-known/openid-configuration). Cognito fetches it from AWS, so the issuer must be public; use --skip-sso-preflight if only this machine cannot reach it."
+        fi
         return 1
       fi
       if ! out="$(python3 -c '
@@ -6902,20 +8016,39 @@ remember_sso_settings() {
   if [[ -z "${type}" ]]; then
     if [[ -n "${SSO_SAML_METADATA_URL}${SSO_SAML_METADATA_FILE}" ]]; then type=saml; elif [[ -n "${SSO_OIDC_ISSUER}" ]]; then type=oidc; fi
   fi
-  case "${type}" in
-    google) ctype=Google; name=Google ;;
-    facebook) ctype=Facebook; name=Facebook ;;
-    amazon) ctype=LoginWithAmazon; name=LoginWithAmazon ;;
-    apple) ctype=SignInWithApple; name=SignInWithApple ;;
-    saml) ctype=SAML; name="${SSO_NAME}" ;;
-    oidc) ctype=OIDC; name="${SSO_NAME}" ;;
-    *)
-      mark_phase_blocked "--sso-type must be one of google, facebook, amazon, apple, saml, oidc."
-      return 1
-      ;;
-  esac
+  if identity_keycloak; then
+    # Keycloak: the name is the provider's alias in the realm (built-ins keep Keycloak's own ids).
+    case "${type}" in
+      google) ctype=Google; name=google ;;
+      microsoft) ctype=Microsoft; name=microsoft ;;
+      github) ctype=GitHub; name=github ;;
+      facebook) ctype=Facebook; name=facebook ;;
+      saml) ctype=SAML; name="${SSO_NAME}" ;;
+      oidc) ctype=OIDC; name="${SSO_NAME}" ;;
+      *)
+        mark_phase_blocked "--sso-type with --identity keycloak must be one of saml, oidc, google, microsoft, github, facebook (Okta, Entra ID, PingOne, ADFS: saml or oidc)."
+        return 1
+        ;;
+    esac
+  else
+    case "${type}" in
+      google) ctype=Google; name=Google ;;
+      facebook) ctype=Facebook; name=Facebook ;;
+      amazon) ctype=LoginWithAmazon; name=LoginWithAmazon ;;
+      apple) ctype=SignInWithApple; name=SignInWithApple ;;
+      saml) ctype=SAML; name="${SSO_NAME}" ;;
+      oidc) ctype=OIDC; name="${SSO_NAME}" ;;
+      *)
+        mark_phase_blocked "--sso-type must be one of google, facebook, amazon, apple, saml, oidc."
+        return 1
+        ;;
+    esac
+  fi
   if [[ "${ctype}" == "SAML" || "${ctype}" == "OIDC" ]]; then
-    if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9-]{1,30}[A-Za-z0-9]$ ]] || [[ "${name}" =~ ^(COGNITO|Google|Facebook|LoginWithAmazon|SignInWithApple)$ ]]; then
+    # Keycloak's own social aliases are only reserved for --identity keycloak (Cognito accepts them as custom names).
+    local reserved='^(COGNITO|Google|Facebook|LoginWithAmazon|SignInWithApple)$'
+    identity_keycloak && reserved='^(COGNITO|Google|Facebook|LoginWithAmazon|SignInWithApple|google|microsoft|github|facebook)$'
+    if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9-]{1,30}[A-Za-z0-9]$ ]] || [[ "${name}" =~ ${reserved} ]]; then
       mark_phase_blocked "--sso-name is required for saml/oidc: 3-32 letters, digits or hyphens (no underscore), not a built-in provider name."
       return 1
     fi
@@ -7038,6 +8171,7 @@ remember_sso_settings() {
   set_metadata "sso_domains" "${SSO_DOMAINS}"
   set_metadata "sso_apple_team_id" "${SSO_APPLE_TEAM_ID}"
   set_metadata "sso_apple_key_id" "${SSO_APPLE_KEY_ID}"
+  set_metadata "sso_tenant_id" "${SSO_TENANT_ID}"
 }
 
 # JSON for Terraform's cognito_identity_providers from the remembered settings ({} when none). Secrets are read from
@@ -7462,6 +8596,93 @@ chart_ref() {
   fi
 }
 
+# Adds Straiker's published chart repo only when one of the named charts will come from it (--chart-version, or a
+# bundle without charts/<name>). Charts from charts/ or from ECR (--charts-from-ecr) need no internet, so an
+# air-gapped install never reaches HELM_REPO_URL.
+ensure_straiker_chart_repo() {
+  local name
+  for name in "$@"; do
+    if [[ "$(chart_ref "${name}")" == "${HELM_REPO_NAME}/"* ]]; then
+      helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
+      helm repo update "${HELM_REPO_NAME}" >/dev/null
+      return
+    fi
+  done
+}
+
+# ecr_mirror_repo <repo> <tag>: "<registry>/<prefix>/<repo>" when this install's ECR already holds <repo>:<tag> (loaded
+# from --release-dir, or copied by the artifacts-sync Job); empty otherwise, and the caller keeps the chart's public image.
+# Empty before phase aws-artifacts (no registry yet), so Karpenter on a fresh install still pulls its public image.
+ecr_mirror_repo() {
+  local repo=$1 tag=$2 registry
+  [[ "${CLOUD_PROVIDER}" == "gke" ]] && return 0
+  registry="$(get_metadata "ecr_registry")"
+  if airgap_on; then
+    # No public registry to fall back to: always this install's ECR. An image that is not there fails the pull by name, at once,
+    # instead of the chart quietly keeping a public image that waits out the Helm timeout.
+    if [[ -z "${registry}" ]]; then echo "ERROR: no ECR registry in the install state (phase aws-artifacts has not run), so ${repo} has no image source." >&2; return 1; fi
+    printf '%s' "$(docker_registry_with_prefix "${registry}")/${repo}"
+    return 0
+  fi
+  [[ -n "${registry}" ]] || return 0
+  aws ecr describe-images --repository-name "${TF_PREFIX}/${repo}" --image-ids "imageTag=${tag}" --region "${AWS_REGION}" \
+    >/dev/null 2>&1 || return 0
+  printf '%s' "$(docker_registry_with_prefix "${registry}")/${repo}"
+}
+
+# third_party_image_args <chart>: the --set flags that point a third-party chart at its image in this install's ECR, one per
+# line (read into an array with a while-read loop; bash 3.2 has no mapfile). Nothing when the image is not there yet.
+third_party_image_args() {
+  local repo=""
+  case "$1" in
+    karpenter)
+      repo="$(ecr_mirror_repo karpenter/controller "${KARPENTER_IMAGE_TAG}")"
+      # The chart pins the upstream digest; the ECR copy is addressed by tag.
+      [[ -z "${repo}" ]] || printf '%s\n' --set "controller.image.repository=${repo}" --set-string "controller.image.tag=${KARPENTER_IMAGE_TAG}" --set-string "controller.image.digest="
+      ;;
+    external-secrets)
+      repo="$(ecr_mirror_repo external-secrets/external-secrets "${ESO_IMAGE_TAG}")"
+      [[ -z "${repo}" ]] || printf '%s\n' --set "image.repository=${repo}" --set "webhook.image.repository=${repo}" --set "certController.image.repository=${repo}" \
+        --set-string "image.tag=${ESO_IMAGE_TAG}" --set-string "webhook.image.tag=${ESO_IMAGE_TAG}" --set-string "certController.image.tag=${ESO_IMAGE_TAG}"
+      ;;
+    aws-load-balancer-controller)
+      repo="$(ecr_mirror_repo eks/aws-load-balancer-controller "${ALB_CONTROLLER_IMAGE_TAG}")"
+      [[ -z "${repo}" ]] || printf '%s\n' --set "image.repository=${repo}" --set-string "image.tag=${ALB_CONTROLLER_IMAGE_TAG}"
+      ;;
+    external-dns)
+      repo="$(ecr_mirror_repo external-dns/external-dns "${EXTERNAL_DNS_IMAGE_TAG}")"
+      [[ -z "${repo}" ]] || printf '%s\n' --set "image.repository=${repo}" --set-string "image.tag=${EXTERNAL_DNS_IMAGE_TAG}"
+      ;;
+  esac
+  [[ -z "${repo}" ]] || log "${1}: image from this install's ECR (${repo})."
+  return 0
+}
+
+# Chart reference for a third-party chart (Karpenter, ESO, ALB controller, external-dns). With --release-dir it is the
+# .tgz the release carries (<release>/charts/<name>-<version>.tgz): no internet. Otherwise the public repo, added here,
+# or an oci:// reference used as is. Usage: chart="$(third_party_chart <name> <version> <repo-name> <repo-url>)" || return
+third_party_chart() {
+  local name=$1 version=$2 repo_name=$3 repo_url=$4
+  local tgz="${RELEASE_DIR:+${RELEASE_DIR}/charts/${name}-${version}.tgz}"
+  if [[ -n "${tgz}" && -f "${tgz}" ]]; then
+    log "Using ${name} ${version} from the release (${tgz})."
+    printf '%s' "${tgz}"
+    return 0
+  fi
+  if airgap_on; then
+    echo "ERROR: ${tgz} is not in the release, and an air-gapped install cannot reach ${repo_url}. Pull a complete release (scripts/straiker-release.sh pull)." >&2
+    return 1
+  fi
+  [[ -z "${RELEASE_DIR}" ]] || log "WARNING: ${tgz} is not in the release; using ${repo_url} (needs internet)."
+  if [[ "${repo_url}" == oci://* ]]; then
+    printf '%s' "${repo_url}"
+    return 0
+  fi
+  helm repo add --force-update "${repo_name}" "${repo_url}" >/dev/null || return 1
+  helm repo update "${repo_name}" >/dev/null || return 1
+  printf '%s' "${repo_name}/${name}"
+}
+
 # K8s Secret <name> (username/password of an Aurora cluster's RDS-managed master login) synced straight from
 # the RDS secret with an ExternalSecret, so it follows RDS's automatic password rotation.
 ensure_aurora_admin_secret() {
@@ -7623,7 +8844,7 @@ elif "config" in m:
           mi_url="$(aws ecr get-download-url-for-layer --region "${AWS_REGION}" --repository-name "${TF_PREFIX}/${mi_repo}" \
             --layer-digest "${mi_digest}" --query downloadUrl --output text 2>/dev/null || true)"
           mi_arch=""
-          [[ -n "${mi_url}" && "${mi_url}" != "None" ]] && mi_arch="$(curl -fsS "${mi_url}" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("architecture",""))' 2>/dev/null || true)"
+          [[ -n "${mi_url}" && "${mi_url}" != "None" ]] && mi_arch="$(curl -fsS --max-time 60 "${mi_url}" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("architecture",""))' 2>/dev/null || true)"
           if [[ "${mi_arch}" == "unknown" ]]; then
             # An attestation/artifact manifest rather than a runnable image: say so, but do not fail verification over an image that may
             # not be deployed.
@@ -8008,9 +9229,14 @@ load_s2s_gateway_client() {
   if saas_auth_on; then
     S2S_CLIENT_ID="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_id)"
     S2S_CLIENT_SECRET="$(secret_bundle_value "${CLUSTER_NAME}/cognito/s2s/api" client_secret)"
+  elif identity_keycloak; then
+    # The gateway signs its own client-credentials tokens (oauth.mode inmemory; any requested scope): its first client
+    # (Secret api-gateway-oauth, created by install_api_gateway) serves the suite, so no Cognito is needed.
+    S2S_CLIENT_ID="$(kubectl get secret api-gateway-oauth -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.client-id}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    S2S_CLIENT_SECRET="$(kubectl get secret api-gateway-oauth -n "${INFRA_NAMESPACE}" -o jsonpath='{.data.client-secret}' 2>/dev/null | base64 -d 2>/dev/null || true)"
   fi
   if [[ -z "${S2S_CLIENT_ID}" || -z "${S2S_CLIENT_SECRET}" ]]; then
-    log "WARNING: no gateway client for the pathfinder suite (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api); its calls to the gateway will be refused."
+    log "WARNING: no gateway client for the pathfinder suite (needs --saas-auth: ${CLUSTER_NAME}/cognito/s2s/api, or --identity keycloak with the api-gateway installed); its calls to the gateway will be refused."
   fi
 }
 
@@ -8899,13 +10125,12 @@ phase_straiker_core() {
     mark_phase_blocked "The console needs the AWS data layer (DynamoDB tables, Cognito): run with --data-layer (scripts/install-data-layer.sh)."
     return
   fi
-  if ! saas_auth_on; then
-    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>)."
+  if ! saas_auth_on && ! identity_keycloak; then
+    mark_phase_blocked "The console signs in through Cognito with the SaaS triggers: add --saas-auth (and --cognito-lambda-zip <foundation lambda.zip>), or sign in with Keycloak (--identity keycloak)."
     return
   fi
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${APP_CHART_NAME}"
 
   local cmd=(
     helm upgrade --install "${APP_RELEASE}" "$(chart_ref "${APP_CHART_NAME}")"
@@ -9033,7 +10258,47 @@ phase_straiker_core() {
     sync_console_artifacts
     local cg_secret cg_email
     cg_secret="$(get_metadata "cognito_secret_name")"
-    if [[ -n "${cg_secret}" ]]; then
+    if identity_keycloak; then
+      # Keycloak (phase identity) is the console's OIDC provider. The browser goes to <origin>/auth (through the edge); the
+      # console calls the token and JWKS endpoints in-cluster. Only email and expiry come from the token: the role and the
+      # organization are the console's own records (first admin seeded below; SSO and LDAP users are created on first
+      # sign-in as viewers, limited to the allowed domains). Keycloak shows its own sign-in page: email and password, the
+      # customer's provider as a button, "Forgot password?" with SMTP.
+      local kc_issuer kc_internal
+      kc_issuer="$(get_metadata "keycloak_issuer")"
+      if [[ -z "${kc_issuer}" ]]; then
+        mark_phase_blocked "Keycloak is not set up yet: run phase identity first (--phase identity)."
+        return
+      fi
+      cg_email="${ADMIN_EMAIL:-$(get_metadata "admin_email")}"
+      kc_internal="http://keycloak.${INFRA_NAMESPACE}.svc.cluster.local:8080/auth/realms/straiker/protocol/openid-connect"
+      seed_console_dynamodb "$(get_metadata "saas_dynamodb_table_name")" "${cg_email}" \
+        "${STRAIKER_CUSTOMER_NAME:-$(get_metadata "straiker_customer_name")}" || return
+      local kc_domains="${cg_email#*@}"
+      [[ -n "$(get_metadata "sso_domains")" ]] && kc_domains="$(get_metadata "sso_domains"),${kc_domains}"
+      cmd+=(
+        --set "straiker-frontend.dex.enabled=false"
+        --set "straiker-frontend.frontend.serviceAccount.create=true"
+        --set-string "straiker-frontend.frontend.oidc.issuer=${kc_issuer}"
+        --set-string "straiker-frontend.frontend.oidc.clientId=straiker-console"
+        --set-string "straiker-frontend.frontend.oidc.clientSecretSecret.name=straiker-identity"
+        --set-string "straiker-frontend.frontend.oidc.clientSecretSecret.key=CONSOLE_CLIENT_SECRET"
+        --set-string "straiker-frontend.frontend.oidc.authorizationEndpoint=${kc_issuer}/protocol/openid-connect/auth"
+        --set-string "straiker-frontend.frontend.oidc.tokenEndpoint=${kc_internal}/token"
+        --set-string "straiker-frontend.frontend.oidc.jwksUri=${kc_internal}/certs"
+        --set-string "straiker-frontend.frontend.oidc.displayName=Sign in"
+        --set "straiker-frontend.frontend.oidc.autoProvision=true"
+        --set-string "straiker-frontend.frontend.oidc.defaultRole=viewer"
+        --set-string "straiker-frontend.frontend.oidc.allowedDomains=${kc_domains//,/\\,}"
+        --set-string "straiker-frontend.frontend.bootstrap.adminEmail=${cg_email}"
+        # Hides the bundled Dex's "local admin" button and the console's own Cognito email form: Keycloak's page has both.
+        --set-string "straiker-frontend.frontend.bootstrap.disablePasswordLogin=true"
+      )
+      # Console invitations: no SES identity = the console sends nothing itself (Keycloak's SMTP does the password links).
+      local ses_from
+      ses_from="$(get_metadata "ses_sender")"
+      [[ -n "${ses_from}" ]] && cmd+=(--set-string "straiker-frontend.frontend.email.sourceEmail=Straiker <${ses_from}>")
+    elif [[ -n "${cg_secret}" ]]; then
       cg_email="${ADMIN_EMAIL:-$(get_metadata "admin_email")}"
       if [[ -z "${cg_email}" ]]; then
         mark_phase_blocked "Cognito is the login: pass --admin-email <address> (the first admin; remembered in install state)."
@@ -9858,6 +11123,7 @@ apply_gpu_time_slicing() {
   current="${current:-0}"
   [[ "${n}" == "${current}" ]] && return 0
   log "Setting NVIDIA device plugin time-slicing to ${n} servers per GPU (was ${current})."
+  ensure_straiker_chart_repo "${INFRA_CHART_NAME}"
   chart="$(chart_ref "${INFRA_CHART_NAME}")"
   [[ -d "${chart}" ]] && helm_dependency_build_if_needed "${chart}"
   helm upgrade "${INFRA_RELEASE}" "${chart}" --namespace "${INFRA_NAMESPACE}" \
@@ -10232,8 +11498,7 @@ phase_straiker_inference() {
     fi
   fi
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${INFERENCE_CHART_NAME}"
 
   # Same "<registry>/<prefix>" reasoning as phase_straiker_core/straiker_system.
   local ecr_registry_prefixed
@@ -10788,8 +12053,7 @@ phase_straiker_ascend() {
     "app.kubernetes.io/managed-by=Helm" \
     --overwrite >/dev/null
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${ASCEND_CHART_NAME}"
 
   # --data-layer: iris's DB is Aurora and its Redis is ElastiCache (TLS). Password from
   # straiker-data's DSN Secret; Aurora requires TLS (the DSNs use sslmode=require).
@@ -11032,23 +12296,36 @@ phase_alb_controller() {
   local cluster_name
   cluster_name="$(get_metadata "cluster_name")"
 
-  helm repo add --force-update "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}" >/dev/null
-  helm repo update "${ALB_CONTROLLER_HELM_REPO_NAME}" >/dev/null
+  local alb_chart
+  alb_chart="$(third_party_chart aws-load-balancer-controller "${ALB_CONTROLLER_VERSION}" "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}")" || return
 
   # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only nodes are
   # the tainted system nodes (CriticalAddonsOnly): without this toleration the controller pods stay Pending until Helm's wait times
   # out ("context deadline exceeded"). Same reason as the external-secrets phase.
-  helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${ALB_CONTROLLER_HELM_REPO_NAME}/aws-load-balancer-controller" \
+  local alb_image_args=() arg
+  while IFS= read -r arg; do alb_image_args+=("${arg}"); done < <(third_party_image_args aws-load-balancer-controller)
+  # Air-gapped: Shield and WAF have no VPC endpoint, so the controller must not call them (the installer attaches the WAF from this
+  # machine, airgap_associate_waf, instead of the controller). Region and VPC are given so it does not ask the EC2 metadata or the API for them.
+  local alb_airgap_args=()
+  if airgap_on; then
+    alb_airgap_args=(--set "enableShield=false" --set "enableWaf=false" --set "enableWafv2=false" --set "region=${AWS_REGION}")
+    local alb_vpc
+    alb_vpc="$(aws eks describe-cluster --name "${cluster_name}" --region "${AWS_REGION}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+    [[ -z "${alb_vpc}" || "${alb_vpc}" == None ]] || alb_airgap_args+=(--set "vpcId=${alb_vpc}")
+  fi
+  helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${alb_chart}" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
     --create-namespace \
     --set "clusterName=${cluster_name}" \
+    ${alb_airgap_args[@]+"${alb_airgap_args[@]}"} \
     --set "serviceAccount.create=true" \
     --set "serviceAccount.name=${ALB_CONTROLLER_SERVICE_ACCOUNT}" \
     --set-string "tolerations[0].key=CriticalAddonsOnly" \
     --set-string "tolerations[0].operator=Equal" \
     --set-string "tolerations[0].value=true" \
     --set-string "tolerations[0].effect=NoSchedule" \
+    ${alb_image_args[@]+"${alb_image_args[@]}"} \
     --wait \
     --timeout "${HELM_TIMEOUT}"
   gateway_adopt_lb_controller || return 0 # blocked: it says why
@@ -11069,6 +12346,14 @@ phase_external_dns() {
   if [[ "${private_dns}" != "true" && ( "${EDGE_TYPE}" != "xalb" || "$(get_metadata "xalb_route53_automation")" != "true" ) ]]; then
     log "Skipping ExternalDNS — only needed for edge type 'xalb' with Route53 automation enabled, or --dns-mode private with a zone in this account."
     set_phase_status "${CURRENT_PHASE}" "skipped" "Not applicable for this edge type/Route53 choice."
+    return
+  fi
+
+  if airgap_on; then
+    # Route 53 has no VPC endpoint: the ExternalDNS pod could not reach it. This installer writes the records itself, from this
+    # machine, in the final DNS check (airgap_write_private_dns_records).
+    log "Skipping ExternalDNS (air-gapped: Route 53 is not reachable from the cluster); the installer writes the DNS records itself."
+    set_phase_status "${CURRENT_PHASE}" "skipped" "Air-gapped: records are written by the installer."
     return
   fi
 
@@ -11094,8 +12379,8 @@ phase_external_dns() {
   local cluster_name
   cluster_name="$(get_metadata "cluster_name")"
 
-  helm repo add --force-update "${EXTERNAL_DNS_HELM_REPO_NAME}" "${EXTERNAL_DNS_HELM_REPO_URL}" >/dev/null
-  helm repo update "${EXTERNAL_DNS_HELM_REPO_NAME}" >/dev/null
+  local external_dns_chart
+  external_dns_chart="$(third_party_chart external-dns "${EXTERNAL_DNS_VERSION}" "${EXTERNAL_DNS_HELM_REPO_NAME}" "${EXTERNAL_DNS_HELM_REPO_URL}")" || return
 
   # Private DNS mode: only look at private zones, and only at ours (a customer may have other zones in the account).
   local zone_args=()
@@ -11103,8 +12388,11 @@ phase_external_dns() {
     zone_args=(--set "extraArgs[0]=--aws-zone-type=private" --set "extraArgs[1]=--zone-id-filter=$(get_metadata "private_zone_id")")
   fi
 
-  helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${EXTERNAL_DNS_HELM_REPO_NAME}/external-dns" \
+  local external_dns_image_args=() arg
+  while IFS= read -r arg; do external_dns_image_args+=("${arg}"); done < <(third_party_image_args external-dns)
+  helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${external_dns_chart}" \
     ${zone_args[@]+"${zone_args[@]}"} \
+    ${external_dns_image_args[@]+"${external_dns_image_args[@]}"} \
     --version "${EXTERNAL_DNS_VERSION}" \
     --namespace "${EXTERNAL_DNS_NAMESPACE}" \
     --create-namespace \
@@ -11408,6 +12696,10 @@ phase_straiker_edge() {
 
   if [[ "${EDGE_TYPE}" == "none" ]]; then
     log "Edge type is 'none' — skipping straiker-edge entirely. Point your own ingress/LoadBalancer at straiker-frontend-service and straiker-ascend-control-plane directly."
+    if identity_keycloak; then
+      log "NOTE  --identity keycloak: your ingress must also route <console host>/auth and /auth/* to Service keycloak:8080 (namespace ${INFRA_NAMESPACE}),"
+      log "      and answer 404 for /auth/admin and /auth/realms/master (Keycloak's own admin console stays off the network)."
+    fi
     return
   fi
 
@@ -11476,8 +12768,7 @@ phase_straiker_edge() {
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${EDGE_CHART_NAME}"
 
   if [[ ( "${EDGE_TYPE}" == "alb" || "${EDGE_TYPE}" == "xalb" ) && -z "$(get_metadata "waf_web_acl_arn")" ]]; then
     mark_phase_blocked "No AWS WAF Web ACL in install state for edge type ${EDGE_TYPE}. Re-run phase 'edge-infra' first (--phase edge-infra --rerun-phase)."
@@ -11498,6 +12789,14 @@ phase_straiker_edge() {
     --timeout "${HELM_TIMEOUT}"
     --set "edgeType=${EDGE_TYPE}"
   )
+  # --identity keycloak: <console>/auth goes to Keycloak (phase identity).
+  if identity_keycloak; then
+    cmd+=(--set "identity.enabled=true")
+    if [[ -n "${CHART_VERSION}" ]]; then
+      log "WARN  --identity keycloak with --chart-version ${CHART_VERSION}: straiker-edge comes from the published charts, and only"
+      log "      straiker-edge 0.9.0 and later route /auth to Keycloak. With an older one, console sign-in fails (404 on /auth)."
+    fi
+  fi
   ha_enabled && cmd+=(--set "replicas=2")
   if [[ "${EDGE_TYPE}" == "tailscale" ]]; then
     cmd+=(--set "tailscale.domain=$(get_metadata "custom_domain")")
@@ -11573,6 +12872,21 @@ phase_straiker_edge() {
     fi
     log "api-gateway is served by the edge ALB ${alb_host} (AWS WAF $(get_metadata "waf_web_acl_arn"))."
     gateway_dns_ensure
+  fi
+
+  # Air-gapped: the ALB controller cannot attach the Web ACL (no WAFv2 endpoint), so do it from here as soon as the ALB has an address:
+  # an ALB serving without it has no managed rules, rate limit or per-host source allowlists.
+  if airgap_on && [[ -n "$(get_metadata "waf_web_acl_arn")" ]]; then
+    local waf_alb=""
+    for _ in $(seq 1 30); do
+      waf_alb="$(kubectl get ingress -n "${INFRA_NAMESPACE}" -o jsonpath='{range .items[*]}{.status.loadBalancer.ingress[0].hostname}{"\n"}{end}' 2>/dev/null | awk 'NF {print; exit}')"
+      [[ -n "${waf_alb}" ]] && break
+      sleep 10
+    done
+    if [[ -z "${waf_alb}" ]] || ! airgap_associate_waf "${waf_alb}"; then
+      mark_phase_blocked "The AWS WAF Web ACL is not attached to the edge load balancer (${waf_alb:-it has no address yet}): it would serve traffic with no WAF rules and no per-host source allowlists. The installer attaches it from this machine (wafv2:AssociateWebACL, elbv2:DescribeLoadBalancers); fix the access or the load balancer (kubectl describe ingress -n ${INFRA_NAMESPACE}) and re-run this phase."
+      return
+    fi
   fi
 }
 
@@ -12041,9 +13355,15 @@ private_dns_report() {
 
   log ""
   log "Private DNS (--dns-mode private): internal load balancer ${alb_host:-<not ready yet: kubectl get ingress -n ${INFRA_NAMESPACE}>}"
+  # In every zone mode (also "external", the default): the Web ACL must be on the ALB whoever writes the DNS.
+  if airgap_on; then airgap_associate_waf "${alb_host}" || true; fi
   case "${zmode}" in
     create | existing)
-      log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
+      if airgap_on; then
+        airgap_write_private_dns_records "${zid}" "${alb_host}" "${hosts}"
+      else
+        log "The records are written into private zone ${zid} by ExternalDNS (allow about a minute after the install)."
+      fi
       ;;
     *)
       private_dns_handover "${alb_host}" "${vpc}" "${hosts}"
@@ -12115,6 +13435,8 @@ private_dns_report() {
 check_private_dns_only() {
   require_command kubectl
   require_command aws
+  # An air-gapped install writes its own DNS records (there is no ExternalDNS): this run has to know that, with no other flags.
+  if [[ "$(get_metadata "airgapped")" == "true" ]]; then AIRGAPPED=true; fi
   if ! dns_private; then
     echo "ERROR: --check-dns is for installs made with --dns-mode private (this one is not)." >&2
     exit 1
@@ -12838,7 +14160,9 @@ EOF
   # profile above rather than relying on its own truthiness. Applies to
   # either cloud provider — --install-eks provisions an EKS or GKE cluster
   # depending on cloud_provider above (see phase_eks_cluster).
-  if [[ "${INSTALL_EKS_EXPLICIT}" != true ]]; then
+  # --airgapped builds the cluster itself (private network, endpoints, node instance profile): there is no existing-cluster mode.
+  if airgap_on && [[ "${INSTALL_EKS_EXPLICIT}" != true ]]; then INSTALL_EKS=true; fi
+  if [[ "${INSTALL_EKS_EXPLICIT}" != true ]] && ! airgap_on; then
     if [[ "$(get_metadata "install_eks_set")" == "true" ]]; then
       [[ "$(get_metadata "install_eks")" == "true" ]] && INSTALL_EKS=true
     else
@@ -12846,6 +14170,10 @@ EOF
       mode="$(prompt_line 'Provision a new cluster, or use an existing one? [new/existing] (default: existing): ' || true)"
       [[ "${mode}" == "new" ]] && INSTALL_EKS=true
     fi
+  fi
+  if airgap_on && [[ "${INSTALL_EKS}" != true ]]; then
+    echo "ERROR: --airgapped installs the cluster itself (its private network, VPC endpoints and node instance profile): it cannot be used with --no-install-eks or an existing cluster." >&2
+    exit 1
   fi
   set_metadata "install_eks" "${INSTALL_EKS}"
   set_metadata "install_eks_set" "true"
@@ -12910,7 +14238,7 @@ EOF
       # A private-only endpoint with no allowed CIDRs is unreachable from
       # anywhere except the nodes themselves -- catch it here rather than
       # after a 15-minute apply that ends in a cluster nobody can kubectl to.
-      if [[ "${CLUSTER_PUBLIC_ACCESS}" == false && -z "${CLUSTER_API_ALLOWED_CIDRS}" ]]; then
+      if [[ "${CLUSTER_PUBLIC_ACCESS}" == false && -z "${CLUSTER_API_ALLOWED_CIDRS}" ]] && ! airgap_on; then
         echo "ERROR: --private-api-endpoint needs --api-allowed-cidrs <cidrs> — the CIDRs your operators reach the VPC from (Transit Gateway/Direct Connect/VPN). Without it the Kubernetes API is reachable from nothing but the cluster's own nodes." >&2
         exit 1
       fi
@@ -13047,16 +14375,29 @@ EOF
   if [[ -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
     STRAIKER_CUSTOMER_KEY="$(get_metadata "straiker_customer_key")"
   fi
-  if [[ -z "${STRAIKER_CUSTOMER_NAME}" || -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
-    cat >&2 <<'EOF'
+  # With --release-dir nothing calls Straiker's artifact broker (the images and models come from the release), so the key is not
+  # needed; only trial-key AI mode (never with --airgapped) still uses it.
+  local key_required=true
+  [[ -n "${RELEASE_DIR}" && "${AI_PROVIDER_MODE}" != "trial-key" ]] && key_required=false
+  if [[ -z "${STRAIKER_CUSTOMER_NAME}" || ( -z "${STRAIKER_CUSTOMER_KEY}" && "${key_required}" == true ) ]]; then
+    if [[ "${key_required}" == true ]]; then
+      cat >&2 <<'EOF'
 
 Straiker provides a per-customer name and API key (contact your Straiker
 rep if you don't have them).
 EOF
+    else
+      echo "" >&2
+      echo "Straiker provides a customer name (contact your Straiker rep). With --release-dir no customer key is needed." >&2
+    fi
     [[ -z "${STRAIKER_CUSTOMER_NAME}" ]] && STRAIKER_CUSTOMER_NAME="$(prompt_line 'Straiker customer name (required): ' || true)"
-    [[ -z "${STRAIKER_CUSTOMER_KEY}" ]] && STRAIKER_CUSTOMER_KEY="$(prompt_line 'Straiker customer key (required): ' || true)"
-    if [[ -z "${STRAIKER_CUSTOMER_NAME}" || -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
-      echo "ERROR: Both a Straiker customer name and key are required (--straiker-customer-name/--straiker-customer-key)." >&2
+    [[ -z "${STRAIKER_CUSTOMER_KEY}" && "${key_required}" == true ]] && STRAIKER_CUSTOMER_KEY="$(prompt_line 'Straiker customer key (required): ' || true)"
+    if [[ -z "${STRAIKER_CUSTOMER_NAME}" || ( -z "${STRAIKER_CUSTOMER_KEY}" && "${key_required}" == true ) ]]; then
+      if [[ "${key_required}" == true ]]; then
+        echo "ERROR: Both a Straiker customer name and key are required (--straiker-customer-name/--straiker-customer-key)." >&2
+      else
+        echo "ERROR: A Straiker customer name is required (--straiker-customer-name)." >&2
+      fi
       exit 1
     fi
   fi
@@ -13254,6 +14595,14 @@ EOF
           log "A trial virtual key is already present in '${SHARED_SECRETS_NAME}' — leaving as-is."
           AI_TRIAL_BIFROST_BASE_URL="$(get_metadata "bifrost_trial_base_url")"
         else
+          if [[ -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
+            STRAIKER_CUSTOMER_KEY="$(prompt_line 'Straiker customer key (required for the trial key): ' || true)"
+            if [[ -z "${STRAIKER_CUSTOMER_KEY}" ]]; then
+              echo "ERROR: --ai-provider-mode trial-key fetches the key from Straiker's broker and needs --straiker-customer-key." >&2
+              exit 1
+            fi
+            set_metadata "straiker_customer_key" "${STRAIKER_CUSTOMER_KEY}"
+          fi
           log "Fetching your Bifrost trial virtual key from the artifact broker..."
           local bifrost_trial_response
           bifrost_trial_response="$(curl -sf -H "Authorization: Bearer ${STRAIKER_CUSTOMER_KEY}" -H "X-Customer-Email: $(straiker_customer_email)" "${ARTIFACT_BROKER_BIFROST_TRIAL_URL}" || true)"
@@ -13381,6 +14730,7 @@ run_phase() {
     ingest) phase_ingest ;;
     verify-data-layer) phase_verify_data_layer ;;
     ai-provider-secrets) phase_ai_provider_secrets ;;
+    identity) phase_identity ;;
     straiker-core) phase_straiker_core ;;
     straiker-inference) phase_straiker_inference ;;
     straiker-argus-v3) phase_straiker_argus_v3 ;;
@@ -13511,11 +14861,13 @@ main() {
   check_state_matches_cluster
   restore_tf_prefix
   validate_cluster_name
+  remember_airgap || exit 1 # --airgapped: remembered; the release must carry the OpenTofu bundle; tools present
   capture_install_config
   require_defend_prereqs
   remember_inference_settings || exit 1 # after capture_install_config: it needs the selected products
   remember_connect_oauth_settings # optional connect Slack/Teams OAuth: nothing happens without its flags
   remember_saas_auth
+  remember_identity || exit 1 # --identity cognito|keycloak and the Keycloak settings: validated before anything is built
   # The gateway's domain/certificate choice is validated now, not 25 minutes into the install (same function, run without touching state).
   if [[ "${DATA_LAYER}" == "true" ]]; then
     ( mark_phase_blocked() { echo "ERROR: $1" >&2; return 1; }; set_metadata() { :; }; remember_gateway_settings ) || exit 1

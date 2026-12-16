@@ -15,6 +15,9 @@ metadata:
     {{- if .Values.waf.webAclArn }}
     alb.ingress.kubernetes.io/wafv2-acl-arn: {{ .Values.waf.webAclArn | quote }}
     {{- end }}
+    {{- if .Values.identity.enabled }}
+    {{- include "edge.identityAlbAction" . | nindent 4 }}
+    {{- end }}
     {{- if .Values.alb.subnets }}
     alb.ingress.kubernetes.io/subnets: {{ .Values.alb.subnets | quote }}
     {{- end }}
@@ -25,6 +28,9 @@ spec:
     - host: {{ printf "%s.%s" .albSubdomain $.Values.alb.domain | quote }}
       http:
         paths:
+          {{- if and $.Values.identity.enabled (eq .name "frontend") }}
+          {{- include "edge.identityAlbPaths" $ | nindent 10 }}
+          {{- end }}
           - path: /
             pathType: Prefix
             backend:

@@ -1,0 +1,23 @@
+apiVersion: v2
+name: straiker-identity
+description: >
+  The console's sign-in for on-prem installs (ENG-563): Keycloak, served under the console's own host at /auth, with
+  its database in the install's Postgres. Brokers the customer's identity provider (SAML 2.0, OIDC, Google, Microsoft,
+  GitHub, LDAP / Active Directory), keeps local users (password policy, lockout, first-login password, reset by email,
+  TOTP), and sends its email through the customer's SMTP relay. Replaces Amazon Cognito so the same install runs on any
+  cloud, on bare metal and with no internet. A post-install/upgrade Job applies the realm configuration the installer
+  renders (Secret config.secretName) with kcadm.sh, idempotently: re-runs update in place and never remove what users
+  created (federated links, users, credentials).
+type: application
+version: 0.1.0
+appVersion: "26.8.3"
+home: https://github.com/straiker-ai/onprem
+maintainers:
+  - name: Straiker Team
+    email: platform@straiker.ai
+keywords:
+  - straiker
+  - keycloak
+  - identity
+  - oidc
+  - saml

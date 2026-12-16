@@ -9,7 +9,10 @@ images:
   psql: postgres:16-alpine
   kafka: confluentinc/cp-kafka:7.7.1
   curl: curlimages/curl:8.11.0
-  # Needs outbound access to github.com at install time.
+  # Path of the aws-msk-iam-auth jar inside images.kafka, when that image already carries it (the installer sets both
+  # for confluentinc/cp-kafka-msk-iam from the install's ECR). Then the topics job downloads nothing. Empty: an init
+  # container downloads the jar from mskIamAuthJarUrl, which needs outbound access to github.com at install time.
+  kafkaIamAuthJar: ""
   mskIamAuthJarUrl: https://github.com/aws/aws-msk-iam-auth/releases/download/v2.3.7/aws-msk-iam-auth-2.3.7-all.jar
 
 aws:
