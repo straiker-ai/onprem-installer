@@ -135,6 +135,13 @@ ESO_RELEASE="external-secrets"
 ESO_NAMESPACE="external-secrets"
 ESO_SERVICE_ACCOUNT="external-secrets"
 ESO_VERSION="0.14.4"
+# Images of the third-party charts above (each chart's default for its pinned version). The release carries them
+# (charts/straiker-artifact/values.yaml imageMirror), so once they are in this install's ECR the charts are pointed
+# there (third_party_image_args) and need no public registry. Change them together with the chart versions.
+KARPENTER_IMAGE_TAG="1.14.0"
+ALB_CONTROLLER_IMAGE_TAG="v3.5.0"
+EXTERNAL_DNS_IMAGE_TAG="v0.21.0"
+ESO_IMAGE_TAG="v0.14.4"
 ESO_STORE_NAME="aws-sm"
 
 # --data-layer: Cognito is the frontend's only login. First admin = --admin-email (remembered in install state);
@@ -3610,6 +3617,8 @@ phase_karpenter() {
 
   local karpenter_chart
   karpenter_chart="$(third_party_chart karpenter "${KARPENTER_VERSION}" karpenter "oci://public.ecr.aws/karpenter/karpenter")" || return
+  local karpenter_image_args=() arg
+  while IFS= read -r arg; do karpenter_image_args+=("${arg}"); done < <(third_party_image_args karpenter)
   helm upgrade --install karpenter "${karpenter_chart}" \
     --version "${KARPENTER_VERSION}" \
     --namespace "${KARPENTER_NAMESPACE}" \
@@ -3621,6 +3630,7 @@ phase_karpenter() {
     --set "controller.resources.requests.memory=1Gi" \
     --set "controller.resources.limits.cpu=1" \
     --set "controller.resources.limits.memory=1Gi" \
+    ${karpenter_image_args[@]+"${karpenter_image_args[@]}"} \
     --wait --timeout "${HELM_TIMEOUT}"
 
 }
@@ -5395,6 +5405,10 @@ phase_data_bootstrap() {
   if [[ -n "${data_ecr}" ]]; then
     data_sets+=(--set-string "images.psql=$(docker_registry_with_prefix "${data_ecr}")/library/postgres:16-alpine")
   fi
+  # The MSK topics job's Kafka CLI image, when the release (or the mirror Job) has put it in this install's ECR.
+  local kafka_repo
+  kafka_repo="$(ecr_mirror_repo confluentinc/cp-kafka 7.7.1)"
+  [[ -z "${kafka_repo}" ]] || data_sets+=(--set-string "images.kafka=${kafka_repo}:7.7.1")
   # surveyor's database (Secret straiker-db-dsn key PRISM_DATABASE_CONNECTION_STRING; the role password comes from db/passwords).
   if [[ "$(get_metadata "surveyor")" == "true" ]]; then
     data_sets+=(--set-string "databases.prism.envKey=PRISM_DATABASE_CONNECTION_STRING")
@@ -6644,6 +6658,8 @@ phase_external_secrets() {
       --set-string "${eso_scope}[0].effect=NoSchedule"
     )
   done
+  local eso_image_args=() arg
+  while IFS= read -r arg; do eso_image_args+=("${arg}"); done < <(third_party_image_args external-secrets)
   helm upgrade --install "${ESO_RELEASE}" "${eso_chart}" \
     --version "${ESO_VERSION}" \
     --namespace "${ESO_NAMESPACE}" \
@@ -6651,6 +6667,7 @@ phase_external_secrets() {
     --set "installCRDs=true" \
     --set "serviceAccount.name=${ESO_SERVICE_ACCOUNT}" \
     "${eso_toleration_args[@]}" \
+    ${eso_image_args[@]+"${eso_image_args[@]}"} \
     --wait \
     --timeout "${HELM_TIMEOUT}"
 
@@ -7481,6 +7498,47 @@ ensure_straiker_chart_repo() {
       return
     fi
   done
+}
+
+# ecr_mirror_repo <repo> <tag>: "<registry>/<prefix>/<repo>" when this install's ECR already holds <repo>:<tag> (loaded
+# from --release-dir, or copied by the artifacts-sync Job); empty otherwise, and the caller keeps the chart's public image.
+# Empty before phase aws-artifacts (no registry yet), so Karpenter on a fresh install still pulls its public image.
+ecr_mirror_repo() {
+  local repo=$1 tag=$2 registry
+  [[ "${CLOUD_PROVIDER}" == "gke" ]] && return 0
+  registry="$(get_metadata "ecr_registry")"
+  [[ -n "${registry}" ]] || return 0
+  aws ecr describe-images --repository-name "${TF_PREFIX}/${repo}" --image-ids "imageTag=${tag}" --region "${AWS_REGION}" \
+    >/dev/null 2>&1 || return 0
+  printf '%s' "$(docker_registry_with_prefix "${registry}")/${repo}"
+}
+
+# third_party_image_args <chart>: the --set flags that point a third-party chart at its image in this install's ECR, one per
+# line (read into an array with a while-read loop; bash 3.2 has no mapfile). Nothing when the image is not there yet.
+third_party_image_args() {
+  local repo=""
+  case "$1" in
+    karpenter)
+      repo="$(ecr_mirror_repo karpenter/controller "${KARPENTER_IMAGE_TAG}")"
+      # The chart pins the upstream digest; the ECR copy is addressed by tag.
+      [[ -z "${repo}" ]] || printf '%s\n' --set "controller.image.repository=${repo}" --set-string "controller.image.tag=${KARPENTER_IMAGE_TAG}" --set-string "controller.image.digest="
+      ;;
+    external-secrets)
+      repo="$(ecr_mirror_repo external-secrets/external-secrets "${ESO_IMAGE_TAG}")"
+      [[ -z "${repo}" ]] || printf '%s\n' --set "image.repository=${repo}" --set "webhook.image.repository=${repo}" --set "certController.image.repository=${repo}" \
+        --set-string "image.tag=${ESO_IMAGE_TAG}" --set-string "webhook.image.tag=${ESO_IMAGE_TAG}" --set-string "certController.image.tag=${ESO_IMAGE_TAG}"
+      ;;
+    aws-load-balancer-controller)
+      repo="$(ecr_mirror_repo eks/aws-load-balancer-controller "${ALB_CONTROLLER_IMAGE_TAG}")"
+      [[ -z "${repo}" ]] || printf '%s\n' --set "image.repository=${repo}" --set-string "image.tag=${ALB_CONTROLLER_IMAGE_TAG}"
+      ;;
+    external-dns)
+      repo="$(ecr_mirror_repo external-dns/external-dns "${EXTERNAL_DNS_IMAGE_TAG}")"
+      [[ -z "${repo}" ]] || printf '%s\n' --set "image.repository=${repo}" --set-string "image.tag=${EXTERNAL_DNS_IMAGE_TAG}"
+      ;;
+  esac
+  [[ -z "${repo}" ]] || log "${1}: image from this install's ECR (${repo})."
+  return 0
 }
 
 # Chart reference for a third-party chart (Karpenter, ESO, ALB controller, external-dns). With --release-dir it is the
@@ -11078,6 +11136,8 @@ phase_alb_controller() {
   # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only nodes are
   # the tainted system nodes (CriticalAddonsOnly): without this toleration the controller pods stay Pending until Helm's wait times
   # out ("context deadline exceeded"). Same reason as the external-secrets phase.
+  local alb_image_args=() arg
+  while IFS= read -r arg; do alb_image_args+=("${arg}"); done < <(third_party_image_args aws-load-balancer-controller)
   helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${alb_chart}" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
@@ -11089,6 +11149,7 @@ phase_alb_controller() {
     --set-string "tolerations[0].operator=Equal" \
     --set-string "tolerations[0].value=true" \
     --set-string "tolerations[0].effect=NoSchedule" \
+    ${alb_image_args[@]+"${alb_image_args[@]}"} \
     --wait \
     --timeout "${HELM_TIMEOUT}"
   gateway_adopt_lb_controller || return 0 # blocked: it says why
@@ -11143,8 +11204,11 @@ phase_external_dns() {
     zone_args=(--set "extraArgs[0]=--aws-zone-type=private" --set "extraArgs[1]=--zone-id-filter=$(get_metadata "private_zone_id")")
   fi
 
+  local external_dns_image_args=() arg
+  while IFS= read -r arg; do external_dns_image_args+=("${arg}"); done < <(third_party_image_args external-dns)
   helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${external_dns_chart}" \
     ${zone_args[@]+"${zone_args[@]}"} \
+    ${external_dns_image_args[@]+"${external_dns_image_args[@]}"} \
     --version "${EXTERNAL_DNS_VERSION}" \
     --namespace "${EXTERNAL_DNS_NAMESPACE}" \
     --create-namespace \
