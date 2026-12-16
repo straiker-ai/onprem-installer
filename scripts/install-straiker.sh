@@ -4832,8 +4832,7 @@ phase_straiker_system() {
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${INFRA_CHART_NAME}"
 
   # Prefer the in-workspace chart (as the artifact chart does) so local chart changes apply at once, e.g. the
   # straiker-clickhouse node pool. A pinned --chart-version, or a bundle without charts/, uses the published chart.
@@ -7462,6 +7461,20 @@ chart_ref() {
   fi
 }
 
+# Adds Straiker's published chart repo only when one of the named charts will come from it (--chart-version, or a
+# bundle without charts/<name>). Charts from charts/ or from ECR (--charts-from-ecr) need no internet, so an
+# air-gapped install never reaches HELM_REPO_URL.
+ensure_straiker_chart_repo() {
+  local name
+  for name in "$@"; do
+    if [[ "$(chart_ref "${name}")" == "${HELM_REPO_NAME}/"* ]]; then
+      helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
+      helm repo update "${HELM_REPO_NAME}" >/dev/null
+      return
+    fi
+  done
+}
+
 # K8s Secret <name> (username/password of an Aurora cluster's RDS-managed master login) synced straight from
 # the RDS secret with an ExternalSecret, so it follows RDS's automatic password rotation.
 ensure_aurora_admin_secret() {
@@ -8904,8 +8917,7 @@ phase_straiker_core() {
     return
   fi
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${APP_CHART_NAME}"
 
   local cmd=(
     helm upgrade --install "${APP_RELEASE}" "$(chart_ref "${APP_CHART_NAME}")"
@@ -9858,6 +9870,7 @@ apply_gpu_time_slicing() {
   current="${current:-0}"
   [[ "${n}" == "${current}" ]] && return 0
   log "Setting NVIDIA device plugin time-slicing to ${n} servers per GPU (was ${current})."
+  ensure_straiker_chart_repo "${INFRA_CHART_NAME}"
   chart="$(chart_ref "${INFRA_CHART_NAME}")"
   [[ -d "${chart}" ]] && helm_dependency_build_if_needed "${chart}"
   helm upgrade "${INFRA_RELEASE}" "${chart}" --namespace "${INFRA_NAMESPACE}" \
@@ -10232,8 +10245,7 @@ phase_straiker_inference() {
     fi
   fi
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${INFERENCE_CHART_NAME}"
 
   # Same "<registry>/<prefix>" reasoning as phase_straiker_core/straiker_system.
   local ecr_registry_prefixed
@@ -10788,8 +10800,7 @@ phase_straiker_ascend() {
     "app.kubernetes.io/managed-by=Helm" \
     --overwrite >/dev/null
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${ASCEND_CHART_NAME}"
 
   # --data-layer: iris's DB is Aurora and its Redis is ElastiCache (TLS). Password from
   # straiker-data's DSN Secret; Aurora requires TLS (the DSNs use sslmode=require).
@@ -11476,8 +11487,7 @@ phase_straiker_edge() {
   require_file_inputs "${VALUES_FILES[@]+"${VALUES_FILES[@]}"}"
   ensure_k8s_ready_for_charts || return
 
-  helm repo add --force-update "${HELM_REPO_NAME}" "${HELM_REPO_URL}" >/dev/null
-  helm repo update "${HELM_REPO_NAME}" >/dev/null
+  ensure_straiker_chart_repo "${EDGE_CHART_NAME}"
 
   if [[ ( "${EDGE_TYPE}" == "alb" || "${EDGE_TYPE}" == "xalb" ) && -z "$(get_metadata "waf_web_acl_arn")" ]]; then
     mark_phase_blocked "No AWS WAF Web ACL in install state for edge type ${EDGE_TYPE}. Re-run phase 'edge-infra' first (--phase edge-infra --rerun-phase)."
