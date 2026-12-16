@@ -3608,7 +3608,9 @@ phase_karpenter() {
   local karpenter_replicas=2
   [[ "${PROVISION_STRATEGY}" == "min" ]] && karpenter_replicas=1
 
-  helm upgrade --install karpenter "oci://public.ecr.aws/karpenter/karpenter" \
+  local karpenter_chart
+  karpenter_chart="$(third_party_chart karpenter "${KARPENTER_VERSION}" karpenter "oci://public.ecr.aws/karpenter/karpenter")" || return
+  helm upgrade --install karpenter "${karpenter_chart}" \
     --version "${KARPENTER_VERSION}" \
     --namespace "${KARPENTER_NAMESPACE}" \
     --create-namespace \
@@ -6627,8 +6629,8 @@ phase_external_secrets() {
   require_command kubectl
   ensure_k8s_ready_for_charts || return
 
-  helm repo add --force-update "${ESO_HELM_REPO_NAME}" "${ESO_HELM_REPO_URL}" >/dev/null
-  helm repo update "${ESO_HELM_REPO_NAME}" >/dev/null
+  local eso_chart
+  eso_chart="$(third_party_chart external-secrets "${ESO_VERSION}" "${ESO_HELM_REPO_NAME}" "${ESO_HELM_REPO_URL}")" || return
 
   # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only node is
   # the tainted system node: without this toleration the three pods stay Pending until Helm's wait times out. The artifact sync
@@ -6642,7 +6644,7 @@ phase_external_secrets() {
       --set-string "${eso_scope}[0].effect=NoSchedule"
     )
   done
-  helm upgrade --install "${ESO_RELEASE}" "${ESO_HELM_REPO_NAME}/external-secrets" \
+  helm upgrade --install "${ESO_RELEASE}" "${eso_chart}" \
     --version "${ESO_VERSION}" \
     --namespace "${ESO_NAMESPACE}" \
     --create-namespace \
@@ -7479,6 +7481,27 @@ ensure_straiker_chart_repo() {
       return
     fi
   done
+}
+
+# Chart reference for a third-party chart (Karpenter, ESO, ALB controller, external-dns). With --release-dir it is the
+# .tgz the release carries (<release>/charts/<name>-<version>.tgz): no internet. Otherwise the public repo, added here,
+# or an oci:// reference used as is. Usage: chart="$(third_party_chart <name> <version> <repo-name> <repo-url>)" || return
+third_party_chart() {
+  local name=$1 version=$2 repo_name=$3 repo_url=$4
+  local tgz="${RELEASE_DIR:+${RELEASE_DIR}/charts/${name}-${version}.tgz}"
+  if [[ -n "${tgz}" && -f "${tgz}" ]]; then
+    log "Using ${name} ${version} from the release (${tgz})."
+    printf '%s' "${tgz}"
+    return 0
+  fi
+  [[ -z "${RELEASE_DIR}" ]] || log "WARNING: ${tgz} is not in the release; using ${repo_url} (needs internet)."
+  if [[ "${repo_url}" == oci://* ]]; then
+    printf '%s' "${repo_url}"
+    return 0
+  fi
+  helm repo add --force-update "${repo_name}" "${repo_url}" >/dev/null || return 1
+  helm repo update "${repo_name}" >/dev/null || return 1
+  printf '%s' "${repo_name}/${name}"
 }
 
 # K8s Secret <name> (username/password of an Aurora cluster's RDS-managed master login) synced straight from
@@ -11049,13 +11072,13 @@ phase_alb_controller() {
   local cluster_name
   cluster_name="$(get_metadata "cluster_name")"
 
-  helm repo add --force-update "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}" >/dev/null
-  helm repo update "${ALB_CONTROLLER_HELM_REPO_NAME}" >/dev/null
+  local alb_chart
+  alb_chart="$(third_party_chart aws-load-balancer-controller "${ALB_CONTROLLER_VERSION}" "${ALB_CONTROLLER_HELM_REPO_NAME}" "${ALB_CONTROLLER_HELM_REPO_URL}")" || return
 
   # This phase runs before Karpenter has any NodePool (straiker-system creates them later), so on a fresh cluster the only nodes are
   # the tainted system nodes (CriticalAddonsOnly): without this toleration the controller pods stay Pending until Helm's wait times
   # out ("context deadline exceeded"). Same reason as the external-secrets phase.
-  helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${ALB_CONTROLLER_HELM_REPO_NAME}/aws-load-balancer-controller" \
+  helm upgrade --install "${ALB_CONTROLLER_RELEASE}" "${alb_chart}" \
     --version "${ALB_CONTROLLER_VERSION}" \
     --namespace "${ALB_CONTROLLER_NAMESPACE}" \
     --create-namespace \
@@ -11111,8 +11134,8 @@ phase_external_dns() {
   local cluster_name
   cluster_name="$(get_metadata "cluster_name")"
 
-  helm repo add --force-update "${EXTERNAL_DNS_HELM_REPO_NAME}" "${EXTERNAL_DNS_HELM_REPO_URL}" >/dev/null
-  helm repo update "${EXTERNAL_DNS_HELM_REPO_NAME}" >/dev/null
+  local external_dns_chart
+  external_dns_chart="$(third_party_chart external-dns "${EXTERNAL_DNS_VERSION}" "${EXTERNAL_DNS_HELM_REPO_NAME}" "${EXTERNAL_DNS_HELM_REPO_URL}")" || return
 
   # Private DNS mode: only look at private zones, and only at ours (a customer may have other zones in the account).
   local zone_args=()
@@ -11120,7 +11143,7 @@ phase_external_dns() {
     zone_args=(--set "extraArgs[0]=--aws-zone-type=private" --set "extraArgs[1]=--zone-id-filter=$(get_metadata "private_zone_id")")
   fi
 
-  helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${EXTERNAL_DNS_HELM_REPO_NAME}/external-dns" \
+  helm upgrade --install "${EXTERNAL_DNS_RELEASE}" "${external_dns_chart}" \
     ${zone_args[@]+"${zone_args[@]}"} \
     --version "${EXTERNAL_DNS_VERSION}" \
     --namespace "${EXTERNAL_DNS_NAMESPACE}" \
